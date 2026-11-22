@@ -6,6 +6,12 @@
 --   SW_ONLY = "" or a comma list of building types and / or keys (type@x,y) to sweep (a smoke test); "" = all
 --   SW_SCREENS = "1" to also open the screens of SCREENS below (first run: each is tried, skipped and logged on error)
 --   SW_WAIT = steps (of SW_STEP ms) after an open or a tab change before the panel is read (default 5)
+--   SW_SCREENWAIT = steps after a screen job's action (TAB, REGION, DEV, ARMY, MAP) before the HUD is read (default 15).
+--             (lane 82e) The build menu reveals a tab's card groups one after another: each separator starts hidden and
+--             is shown in turn, the last one 0.47 to 0.88 s after switchTab (probe sep82, 25 cycles on each copy;
+--             the same on host and friend, both separators shown at the end of every cycle). Read at 0.5 s, the
+--             sweep caught one copy mid-way in 2 of 73 runs ("TAB 1": W_HUD_BuildingCardSeparatorV2_C#2 absent on the
+--             friend). A check artifact; the read now waits 1.5 s.
 -- The console call returns at once; a loop of the game thread (LoopInGameThreadWithDelay, as lanes/lane_s21_12's
 -- campwatch.lua) does one small step per call: open a panel, wait, read one tab (the whole tab inside one step), press
 -- the next tab, wait, ..., close it, go to the next. Nothing of the game is kept from one step to the next: a building
@@ -53,6 +59,7 @@ local alive, cname = WALK.alive, WALK.cname
 
 local STEP = tonumber(rawget(_G, "SW_STEP") or "") or 100
 local WAIT = tonumber(rawget(_G, "SW_WAIT") or "") or 5
+local SCREENWAIT = tonumber(rawget(_G, "SW_SCREENWAIT") or "") or 15
 local TRIES = 30
 local CLICK = "BndEvt__W_MaterialButton_Button_K2Node_ComponentBoundEvent_4_OnButtonClickedEvent__DelegateSignature"
 -- not compared: what depends on the camera or the pointer (floaters over buildings, map labels, minimap, tooltips),
@@ -369,7 +376,7 @@ local function stepScreen(J, e2, l2)
       ok, er = pcall(function() l2:setMapMode(true) end)
     end
     if not ok then emit("E\t" .. pk .. "\tOPENFAIL " .. tostring(er)); G.fails = G.fails + 1; G.phase = "undo"; return end
-    G.phase = "read"; G.wait = WAIT; return
+    G.phase = "read"; G.wait = SCREENWAIT; return
   end
   if G.phase == "read" then
     local h = hud()

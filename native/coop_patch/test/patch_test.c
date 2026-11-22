@@ -215,6 +215,10 @@ typedef struct {
     size_t jg_patch;                                                         /* lane 19: the JOBGATE je */
     size_t nt_patch;                                                         /* lane 66: the NOTHEFT call */
     size_t nm_patch;                                                         /* lane 64, round 5: the NOMOURN jle */
+    size_t md_patch, mkt_add, mkt_drift, tl_add;   /* lane 83: + the trade log's add (TLHOLD) */
+    size_t kc_zero, kc_ent, kc_conv, kc_wrap;      /* lane 88, round 13: KEEPCART (unequipAllTools, the partner's call, a wrapper) */
+                                        /* lane 83: the MKTHOLD dl byte, the supply add, the drift */
+    size_t nb_patch;                                                         /* lane 83: the NOBURN call */
     size_t p1_patch, p1_patch2, p2_patch, p3a_patch, p3b_patch;
     size_t helper, recount, refresh, addinv, konst;                          /* GOODS */
     size_t addlist, notify;                                                  /* TOTALS */
@@ -245,6 +249,8 @@ typedef struct {
     size_t fr_mk, fr_a, fr_b, fr_c, fr_sick;                                /* lane 71: a "person maker" that runs, three callers, the sickness roll */
     size_t nr_roll;                                                         /* lane 87: a "mercenary month roll" that runs */
     size_t bn_prog;                                                         /* lane 87: a "site's progress function" that runs */
+    size_t fn_tree, fn_edge, fn_site;                                       /* lane 88, round 8: FELL NOW (the fall, the edge swap, performHit's site) */
+    size_t am_take, am_rg10, am_rgday, am_cache;                            /* lane 88, round 9: AMT (the take's pattern, the two regrowths, the cache add) */
 } img_t;
 
 typedef struct {
@@ -280,6 +286,8 @@ typedef struct {
     int famroll;            /* lane 71: 0 = no FAMROLL routines, 1 = both, 2 = the maker twice, 3 = no sickness roll */
     int noroll;             /* lane 87: 0 = no month roll, 1 = one, 2 = two */
     int barnan;             /* lane 87: 0 = no progress function, 1 = one, 2 = two */
+    int fellnow;            /* lane 88, round 8: 0 = none of FELL NOW's routines, 1 = the fall, the edge swap and the site, 2 = the site's first call reaches another routine */
+    int amt;                /* lane 88, round 9: 0 = none of AMT's patterns, 1 = all four, 2 = the 10-day regrowth twice */
 } opts_t;
 
 static void emit_hex(img_t *m, const char *s)
@@ -386,6 +394,58 @@ static void emit_nomourn(img_t *m)
     emit_hex(m, "48 8B 11 8B 82 20 0F 00 00 85 C0");
     m->nm_patch = m->pos;
     emit_hex(m, "7E 08 FF C8 89 82 20 0F 00 00 48 83 C1 08 49 3B C8 75 E2 CC CC");
+}
+
+/* lane 83: the MKTHOLD site (the day block's call of the market drift with dl = 1), the patched byte at %8 == 3 as in
+ * the game (4d7897b, byte 4d78983). Emitted after NOMOURN. */
+static void emit_mkthold(img_t *m)
+{
+    align_to(m, 8, 0);
+    emit_hex(m, "4D 8D B7 A0 00 00 00 B2");
+    m->md_patch = m->pos;
+    emit_hex(m, "01 49 8B 0E E8 00 00 00 00 CC CC");
+    /* NOBURN: the day routine's fuel burn call (its rel32 as in the game: the bytes are the pattern; never run) */
+    align_to(m, 8, 2);
+    emit_hex(m, "48 8B CB E8 4E FD FC FF 84 C0 75 11 38 83 00 07 00 00 75 13 83 BB 30 10 00 00 00 7E 0A B2 01 48 8B CB");
+    m->nb_patch = m->pos;
+    emit_hex(m, "E8 5F 46 FD FF 48 83 C7 08 CC CC");
+    /* the supply add (MKTADD): the game's first 36 bytes, then a short body: the good's entry (18h a record, good +0)
+     * gets the delta; a good not in the list: nothing (the game appends one) */
+    align_to(m, 16, 0); m->mkt_add = m->pos;
+    emit_hex(m, "48 89 5C 24 20 57 48 83 EC 20 8B 3A 48 8D 99 00 14 00 00 48 89 6C 24 30 8B 6A 04 48 89 74 24 38 48 8B F1 85 ED");
+    emit_hex(m, "74 1E 4C 8B 03 48 63 4B 08 85 C9 74 13 41 39 38 75 06 41 01 68 04 EB 08 49 83 C0 18 FF C9 EB E9");
+    emit_hex(m, "48 8B 6C 24 30 48 8B 74 24 38 48 8B 5C 24 48 48 83 C4 20 5F C3");
+    /* the trade log's add (TLADD): the game's first 45 bytes, then [engine +1448h] + 1 (a marker), the game's epilogue */
+    align_to(m, 16, 0); m->tl_add = m->pos;
+    emit_hex(m, "48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 57 41 54 41 55 41 56 41 57 48 83 EC 20 81 B9 48 14 00 00 E8 03 00 00 48 8D 99 40 14 00 00");
+    emit_hex(m, "FF 81 48 14 00 00 48 83 C4 20 41 5F 41 5E 41 5D 41 5C 5F 48 8B 5C 24 08 48 8B 6C 24 10 48 8B 74 24 18 C3");
+    /* lane 88, round 13: KEEPCART. unequipAllTools (UNEQALL): the game's 48 bytes, its two calls aimed at a stand-in that
+     * clears [rcx] (so the second call is skipped), then a marker (inc dword [unit+10h]) and the game's epilogue. The
+     * conversation partner's call (CONVPART) reaches it; a wrapper (rcx = unit, rdx = a scratch buffer as rsi and rbp,
+     * which the site's own next instructions read and write) jumps to the site, which falls into the wrapper's end. */
+    {
+        int32_t rel;
+        align_to(m, 16, 0); m->kc_zero = m->pos;
+        emit_hex(m, "48 C7 01 00 00 00 00 C3");
+        align_to(m, 16, 0); m->kc_ent = m->pos;
+        emit_hex(m, "40 53 48 83 EC 30 48 8B D9 48 8D 15 00 00 00 00 48 8D 4C 24 20 E8 00 00 00 00 48 8B 4C 24 20 48 85 C9 74 05 E8 00 00 00 00 80 BB CC 07 00 00 00");
+        rel = (int32_t)((intptr_t)m->kc_zero - (intptr_t)(m->kc_ent + 26)); memcpy(m->text + m->kc_ent + 22, &rel, 4);
+        rel = (int32_t)((intptr_t)m->kc_zero - (intptr_t)(m->kc_ent + 41)); memcpy(m->text + m->kc_ent + 37, &rel, 4);
+        emit_hex(m, "FF 43 10 48 83 C4 30 5B C3");
+        align_to(m, 16, 0); m->kc_wrap = m->pos;
+        emit_hex(m, "56 57 55 41 56 48 83 EC 28 48 8B F9 48 8B F2 48 8B EA E9 00 00 00 00");
+        m->kc_conv = m->pos + 8;
+        rel = (int32_t)((intptr_t)m->kc_conv - (intptr_t)(m->kc_wrap + 23)); memcpy(m->text + m->kc_wrap + 19, &rel, 4);
+        emit_hex(m, "CC CC CC CC CC CC CC CC");
+        emit_hex(m, "48 8B CF E8 00 00 00 00 F2 0F 10 46 10 48 8D 55 A8 0F 10 16 44 88 B5 98 00 00 00 48 8B CF");
+        rel = (int32_t)((intptr_t)m->kc_ent - (intptr_t)(m->kc_conv + 8)); memcpy(m->text + m->kc_conv + 4, &rel, 4);
+        emit_hex(m, "48 83 C4 28 41 5E 5D 5F 5E C3");
+    }
+    /* the drift (MKTDRIFT): the game's first 28 bytes (up to "test dl,dl"), then: [engine +6E0h] = 1 + dl (a marker) */
+    align_to(m, 16, 0); m->mkt_drift = m->pos;
+    emit_hex(m, "4C 8B DC 49 89 5B 08 49 89 6B 18 49 89 73 20 57 48 81 EC A0 00 00 00 48 8B E9 84 D2");
+    emit_hex(m, "0F B6 C2 FF C0 89 85 E0 06 00 00");
+    emit_hex(m, "48 81 C4 A0 00 00 00 5F 48 8B 5C 24 08 48 8B 6C 24 18 48 8B 74 24 20 C3");
 }
 
 /* combat(unit rcx, args rdx): rsi = unit (health at +0x2E8), rbp = args (avoidKilling byte at +0x448), xmm15 = 0 */
@@ -1148,10 +1208,101 @@ static void emit_fell(img_t *m, int variant)
         emit_hex(m, "C3");
     }
     if (variant == 4) return;
-    align_to(m, 16, 0);
+    if (variant == 5) { align_to(m, 16, 0); emit_hex(m, "90 90 90 90 90 90 90"); }   /* lane 88: the stroke's subss on an 8-byte block, as in the game */
+    else align_to(m, 16, 0);
     emit_hex(m, variant == 3 ? "48 8D 14 BF 48 8B 80 D0 0C 00 00 F3 0F 10 44 D0 1C F3 0F 5C 05 00 00 00 00 F3 0F 11 44 D0 1C"
                              : "48 8D 14 BF 48 8B 80 D0 0C 00 00 F3 0F 10 44 D0 18 F3 0F 5C 05 00 00 00 00 F3 0F 11 44 D0 18");
     emit_hex(m, "C3");
+}
+
+/* lane 88, round 8: FELL NOW. A "fall of a tree" with FELLTREE's first bytes (its prologue, the index tests against
+ * the region's count, the engine's +E18h read) and a "forest-edge swap" with FORESTEDGE's, each then undone and a C
+ * recorder called with the routine's own arguments; a "fall branch" with FALLSITE's bytes whose calls reach them. The
+ * recorder does what the game's fall does to the lists the DLL looks at: the record out of the region's list, the
+ * felled tree onto the engine's FallingTrees, its region, feller, owner, type 257 and amount 20 set. */
+static volatile LONG g_ft_calls, g_fe_calls;
+static void *volatile g_ft_eng, *volatile g_ft_reg, *volatile g_ft_unit, *volatile g_fe_reg;
+static volatile int g_ft_idx, g_ft_ret = 1;
+static uint8_t *volatile g_ft_actor;
+static double g_fe_pos[3];
+__declspec(noinline) static uint8_t fake_felltree_impl(void *eng, void *reg, int idx, void *unit)
+{
+    uint8_t *r = (uint8_t *)reg, *E = (uint8_t *)eng, *a, **fa;
+    int32_t n, fnum;
+    InterlockedIncrement(&g_ft_calls); g_ft_eng = eng; g_ft_reg = reg; g_ft_idx = idx; g_ft_unit = unit;
+    if (!g_ft_ret) return 0;
+    a = *(uint8_t **)(r + 0xCD0); memcpy(&n, r + 0xCD8, 4);
+    memmove(a + (size_t)idx * 0x28, a + (size_t)(idx + 1) * 0x28, (size_t)(n - idx - 1) * 0x28); n--; memcpy(r + 0xCD8, &n, 4);
+    fa = *(uint8_t ***)(E + 0x7E8); memcpy(&fnum, E + 0x7F0, 4); fa[fnum] = g_ft_actor; fnum++; memcpy(E + 0x7F0, &fnum, 4);
+    *(void **)(g_ft_actor + 0x2D0) = reg; *(void **)(g_ft_actor + 0x2C8) = unit; *(uint64_t *)(g_ft_actor + 0x2D8) = 0x123450ULL;
+    *(int32_t *)(g_ft_actor + 0x30C) = 257; *(int32_t *)(g_ft_actor + 0x308) = 20;
+    return 1;
+}
+__declspec(noinline) static void fake_forestedge_impl(void *reg, const double *pos)
+{
+    InterlockedIncrement(&g_fe_calls); g_fe_reg = reg; memcpy(g_fe_pos, pos, 24);
+}
+static void emit_fellnow(img_t *m, int variant)
+{
+    size_t h1, h2, r1, r2, r3, r4, l0;
+    /* FELLTREE: the 109 bytes of the game (the two index tests jump to a "return 0" tail) */
+    align_to(m, 16, 0); m->fn_tree = m->pos;
+    emit_hex(m, "4C 8B DC 55 41 54 41 55 49 8D AB 58 FE FF FF 48 81 EC 90 02 00 00 48 8B 05 00 00 00 00 48 33 C4 48 89 85 10 01 00 00 49 63 C0 4C 8B E2 89 44 24 40 4C 8B E9 4C 89 4C 24 70 48 89 54 24 78 45 85 C0 0F 88");
+    h1 = emit_rel_hole(m);
+    emit_hex(m, "3B 82 D8 0C 00 00 0F 8D");
+    h2 = emit_rel_hole(m);
+    emit_hex(m, "49 89 5B E0 48 8D 0C 80 48 8B 82 D0 0C 00 00 49 89 7B D0 49 63 BD 18 0E 00 00");
+    /* undone: rdi back; the recorder with (engine, region, index, unit); the frame undone */
+    emit_hex(m, "49 8B 7B D0 49 8B CD 49 8B D4 4C 63 44 24 40 4C 8B 4C 24 70 48 B8");
+    emit_imm64(m, (uint64_t)(uintptr_t)&fake_felltree_impl);
+    emit_hex(m, "FF D0 48 81 C4 90 02 00 00 41 5D 41 5C 5D C3");
+    l0 = m->pos;
+    emit_hex(m, "48 81 C4 90 02 00 00 41 5D 41 5C 5D 31 C0 C3");
+    fix_rel(m, h1, l0); fix_rel(m, h2, l0);
+    /* FORESTEDGE: the 63 bytes of the game, undone (rdi, r15 back), the recorder with (region, place) */
+    align_to(m, 16, 0); m->fn_edge = m->pos;
+    emit_hex(m, "4C 8B DC 55 53 49 8D AB E8 FE FF FF 48 81 EC 08 02 00 00 48 8B 05 00 00 00 00 48 33 C4 48 89 45 60 F2 0F 10 05 00 00 00 00 49 89 73 10 49 89 7B 18 48 8B F9 4D 89 6B E8 4D 89 7B D8 45 33 FF");
+    emit_hex(m, "48 8B CF 49 8B 7B 18 4D 8B 7B D8 48 B8");
+    emit_imm64(m, (uint64_t)(uintptr_t)&fake_forestedge_impl);
+    emit_hex(m, "FF D0 48 81 C4 08 02 00 00 5B 5D C3");
+    /* FALLSITE: performHit's fall branch (never run): its calls reach the stub, FELLTREE (or the stub) and FORESTEDGE */
+    align_to(m, 16, 0); m->fn_site = m->pos;
+    emit_hex(m, "0F 2F 44 D0 18 0F 82"); r1 = emit_rel_hole(m);
+    emit_hex(m, "49 8D 96 E8 04 00 00 49 8B CE E8"); r2 = emit_rel_hole(m);
+    emit_hex(m, "49 8B 86 98 08 00 00 49 8B 9E 18 03 00 00 48 8B 88 98 00 00 00 48 81 C1 B8 02 00 00 48 8B 01 FF 50 10 4D 8B CE 44 8B C7 48 8B D0 48 8B CB E8"); r3 = emit_rel_hole(m);
+    emit_hex(m, "84 C0 0F 84"); r4 = emit_rel_hole(m);
+    emit_hex(m, "49 8B 86 98 08 00 00 48 8B 88 98 00 00 00 48 81 C1 B8 02 00 00 48 8B 01 FF 50 10 48 8B C8 49 8D 96 E8 04 00 00 E8");
+    fix_rel(m, emit_rel_hole(m), m->fn_edge);
+    emit_hex(m, "C3");
+    fix_rel(m, r1, m->stub); fix_rel(m, r2, m->stub); fix_rel(m, r3, variant == 2 ? m->stub : m->fn_tree); fix_rel(m, r4, m->stub);
+}
+
+/* lane 88, round 9: AMT. The take's pattern (never run: only its dec is patched), the two regrowth entries (their first
+ * byte patched), and a "storage cache add" with STORCACHE's first bytes, undone, then a C recorder with its arguments. */
+static volatile LONG g_sc_calls;
+static void *volatile g_sc_reg, *volatile g_sc_res;
+static volatile int g_sc_flag = -1;
+__declspec(noinline) static void fake_storcache_impl(void *reg, void *res, int flag)
+{
+    InterlockedIncrement(&g_sc_calls); g_sc_reg = reg; g_sc_res = res; g_sc_flag = flag;
+}
+static void emit_amt(img_t *m, int variant)
+{
+    int k;
+    align_to(m, 8, 4); m->am_take = m->pos;           /* as in the game (4dc990c): the dec at +47 is byte 3 of its block */
+    emit_hex(m, "48 8B 86 98 08 00 00 4C 8B B8 C0 00 00 00 41 8B 87 08 03 00 00 85 C0 7F 0F C7 86 84 09 00 00 E7 03 00 00 E9 00 00 00 00 49 8B 97 B8 02 00 00 FF C8 41 89 87 08 03 00 00 48 85 D2");
+    emit_hex(m, "C3");
+    for (k = 0; k < (variant == 2 ? 2 : 1); k++) {
+        align_to(m, 16, 0); if (k == 0) m->am_rg10 = m->pos;
+        emit_hex(m, "4C 8B DC 41 54 41 55 41 56 41 57 48 83 EC 58 48 8B 81 A0 00 00 00 4C 8B E9 44 0F B6 B9 78 01 00 00 4C 8B B0 E8 06 00 00 48 63 80 F0 06 00 00 4D 8D 24 C6 4D 3B F4 0F 84 00 00 00 00 C3");
+    }
+    align_to(m, 16, 0); m->am_rgday = m->pos;
+    emit_hex(m, "4C 8B DC 55 56 41 56 48 83 EC 60 48 8B 81 A0 00 00 00 48 8B E9 48 8B B0 E8 06 00 00 48 63 80 F0 06 00 00 4C 8D 34 C6 49 3B F6 0F 84 00 00 00 00 49 89 5B 08 49 89 7B 10 C3");
+    align_to(m, 16, 0); m->am_cache = m->pos;
+    emit_hex(m, "48 89 5C 24 18 48 89 54 24 10 48 89 4C 24 08 55 56 57 41 54 41 55 41 56 41 57 48 8B EC 48 83 EC 50 48 8B 99 E0 01 00 00 41 0F B6 F0 48 63 81 E8 01 00 00 4C 8B EA 4C 8B F1");
+    emit_hex(m, "49 8B CE 49 8B D5 44 0F B6 C6 48 B8");
+    emit_imm64(m, (uint64_t)(uintptr_t)&fake_storcache_impl);
+    emit_hex(m, "FF D0 48 83 C4 50 41 5F 41 5E 41 5D 41 5C 5F 5E 5D 48 8B 5C 24 18 C3");
 }
 
 /* lane 72: HIST TRYADD. The tracker's add routine with the game's first bytes (HADD: the prologue, the owner read at
@@ -1466,6 +1617,8 @@ static img_t *build_image(const opts_t *o)
         if (o->endtask) emit_endtask(m);                        /* lane 49, round four */
         if (o->guide) { emit_guide(m, o->guide); if (o->guide == 2) { size_t keep = m->guide; emit_guide(m, 1); m->guide = keep; } }   /* lane 49 */
         if (o->fell) emit_fell(m, o->fell);         /* lane 54 */
+        if (o->fellnow) emit_fellnow(m, o->fellnow);   /* lane 88, round 8 */
+        if (o->amt) emit_amt(m, o->amt);               /* lane 88, round 9 */
         if (o->nodeath) emit_nodeath(m, o->nodeath);   /* lane 64 */
         if (o->maint) emit_maint(m, o->maint);      /* lane 67 */
         if (o->hist) { emit_hadd(m); if (o->hist == 2) { size_t keep = m->hadd; emit_hadd(m); m->hadd = keep; } }   /* lane 72 */
@@ -1476,7 +1629,8 @@ static img_t *build_image(const opts_t *o)
         if (o->famroll) emit_famroll(m, o->famroll);        /* lane 71 */
         if (o->noroll) emit_noroll(m, o->noroll);           /* lane 87 */
         if (o->barnan) emit_barnan(m, o->barnan);           /* lane 87 (the bar's cure 2) */
-        emit_nomourn(m);                                    /* lane 64, round 5 (last) */
+        emit_nomourn(m);                                    /* lane 64, round 5 */
+        emit_mkthold(m);                                    /* lane 83 (last) */
         if (m->pos > TEXT_SIZE - 0x100) { printf("synthetic .text too small (%Iu bytes used)\n", m->pos); exit(3); }
     }
     memcpy(m->snapshot, m->text, TEXT_SIZE);
@@ -2221,6 +2375,20 @@ int main(void)
         check(bytes_are(m->text + m->nm_patch, "7E 08 FF C8 89 82") && status_line("NM off", 1), "NOMOURN OFF restored 7E 08");
         cmd("NOMOURN ON"); cmd("ALLOFF");
         check(bytes_are(m->text + m->nm_patch, "7E 08") && status_line("NM off", 1), "ALLOFF restores NM");
+
+        /* lane 83: MKTHOLD ON|OFF (the day block's market drift: mov dl,1 -> mov dl,0) */
+        check(status_line("MD off", 1), "MD found exactly once, off");
+        cmd("MKTHOLD ON");
+        check(bytes_are(m->text + m->md_patch - 1, "B2 01 49 8B 0E") && status_line("MD off", 1) && status_line("MKT unavailable another game build", 0),
+              "MKTHOLD ON on another build: refused (MKT unavailable), MD left as it was");
+        /* lane 83: NOBURN ON|OFF (the day routine's fuel burn call: E8 -> EB 03) */
+        check(status_line("NB off", 1), "NB found exactly once, off");
+        cmd("NOBURN ON");
+        check(bytes_are(m->text + m->nb_patch, "EB 03 46 FD FF 48 83 C7") && status_line("NB on", 1), "NOBURN ON wrote EB 03 over the call, status NB on");
+        cmd("NOBURN OFF");
+        check(bytes_are(m->text + m->nb_patch, "E8 5F 46 FD FF") && status_line("NB off", 1), "NOBURN OFF restored the call");
+        cmd("NOBURN ON"); cmd("ALLOFF");
+        check(bytes_are(m->text + m->nb_patch, "E8 5F") && status_line("NB off", 1), "ALLOFF restores NB");
 
         cmd("NOKILL ON"); cmd("NOROUT ON");
         cmd("TESTFAULT");
@@ -4740,7 +4908,7 @@ int main(void)
         *(uint8_t **)(reg + 0xCD0) = recs; memcpy(reg + 0xCD8, &n, 4);
         *(uint8_t **)(novt + 0xCD0) = recs; memcpy(novt + 0xCD8, &n, 4);
         start("F1: FELL (known build)", m, NULL, NULL, NULL);
-        check(status_line("FELL available fells=0 already=0 misses=0 bad=0 faults=0", 1), "FELL found: the lookup and the stroke once each, the list at +CD0h, what is left at +18h");
+        check(status_line("FELL available fells=0 already=0 misses=0 bad=0 faults=0 hold=off", 0), "FELL found: the lookup and the stroke once each, the list at +CD0h, what is left at +18h");
         cmd("FELL %llX 79761 -78288", (unsigned long long)(uintptr_t)reg); cmd("STATUS");
         memcpy(&f0, recs + 0x18, 4); memcpy(&f1, recs + 0x28 + 0x18, 4); memcpy(&f2, recs + 0x50 + 0x18, 4);
         check(f0 == 60.0f && f1 == 0.0f && f2 == -5.0f && status_has("fells=1 already=0 misses=0 "), "the tree at that place (rounded to cm) has 0 left; the others keep theirs");
@@ -4791,6 +4959,195 @@ int main(void)
         m = build_image(&o);
         start("F5: the lookup without the stroke", m, NULL, NULL, NULL);
         check(status_line("FELL unavailable FELLHIT signature has 0 hits", 0), "FELL unavailable: one of its two patterns is missing");
+    }
+    /* ======================================================== FH: FELL HOLD, a friend's stroke wears no tree down (lane 88) */
+    {
+        static const uint8_t pat[] = { 0x48,0x8D,0x14,0xBF,0x48,0x8B,0x80,0xD0,0x0C,0x00,0x00,0xF3,0x0F,0x10,0x44,0xD0,0x18,0xF3,0x0F,0x5C,0x05 };
+        static const uint8_t nop8[8] = { 0x0F,0x1F,0x84,0x00,0x00,0x00,0x00,0x00 };
+        opts_t o = { 1 };
+        img_t *m;
+        uint8_t *s = NULL, *sub;
+        size_t i;
+        o.known = 1; o.fell = 5;
+        m = build_image(&o);
+        for (i = 0; i + sizeof(pat) < TEXT_SIZE; i++) if (memcmp(m->text + i, pat, sizeof(pat)) == 0) { s = m->text + i; break; }
+        start("FH1: FELL HOLD (known build, the stroke's subss on one 8-byte block)", m, NULL, NULL, NULL);
+        check(s != NULL && (((uintptr_t)(s + 17)) & 7) == 0, "(setup) the stroke's subss sits on an 8-byte block");
+        sub = s + 17;
+        check(status_line("FELL available fells=0 already=0 misses=0 bad=0 faults=0 hold=off ons=0 offs=0 holdrefused=0 expired=0", 1), "FELL available, the hold off at the start");
+        cmd("FELL HOLD ON"); cmd("STATUS");
+        check(memcmp(sub, nop8, 8) == 0 && status_has("hold=on ons=1 "), "HOLD ON: the subss is an 8-byte no-op");
+        check(memcmp(m->text, m->snapshot, (size_t)(sub - m->text)) == 0 && memcmp(sub + 8, m->snapshot + (sub + 8 - m->text), TEXT_SIZE - (size_t)(sub + 8 - m->text)) == 0, "... and nothing else of .text is touched");
+        cmd("FELL HOLD ON"); cmd("STATUS");
+        check(memcmp(sub, nop8, 8) == 0 && status_has("ons=1 "), "a second ON writes nothing");
+        cmd("FELL HOLD OFF"); cmd("STATUS");
+        check(memcmp(m->text, m->snapshot, TEXT_SIZE) == 0 && status_has("hold=off ons=1 offs=1 "), "HOLD OFF: the game's bytes back, all of .text as before");
+        cmd("FELL HOLD ON"); cmd("ALLOFF"); cmd("STATUS");
+        check(memcmp(m->text, m->snapshot, TEXT_SIZE) == 0 && status_has("hold=off ons=2 offs=2 "), "ALLOFF takes the hold out");
+        cmd("FELL HOLD MAYBE"); cmd("STATUS");
+        check(status_has("holdrefused=1"), "a bad form is refused");
+        cmd("FELL HOLD LEASE 5"); cmd("STATUS");
+        check(status_has("holdrefused=2"), "a lease under 1 s is refused");
+        cmd("FELL HOLD LEASE 1000"); cmd("FELL HOLD ON"); cmd("STATUS");
+        check(memcmp(sub, nop8, 8) == 0 && status_has("hold=on "), "ON with a 1 s lease");
+        Sleep(600); cmd("FELL HOLD ON"); Sleep(600); cmd("STATUS");
+        check(memcmp(sub, nop8, 8) == 0 && status_has("hold=on ") && status_has("expired=0"), "an ON within the lease keeps the hold");
+        Sleep(1200); cmd("STATUS");
+        check(memcmp(m->text, m->snapshot, TEXT_SIZE) == 0 && status_has("hold=off ") && status_has("expired=1"), "no ON for the lease: the hold goes off by itself, the game's bytes back");
+        cmd("ALLOFF");
+    }
+    {
+        opts_t o = { 1 };
+        img_t *m;
+        o.known = 1; o.fell = 1;
+        m = build_image(&o);
+        start("FH2: FELL HOLD where the subss crosses an 8-byte block", m, NULL, NULL, NULL);
+        cmd("FELL HOLD ON"); cmd("STATUS");
+        check(memcmp(m->text, m->snapshot, TEXT_SIZE) == 0 && status_has("hold=off ons=0 offs=0 holdrefused=1"), "refused: nothing written");
+        cmd("ALLOFF");
+    }
+    {
+        opts_t o = { 1 };
+        img_t *m;
+        o.fell = 5;
+        m = build_image(&o);
+        start("FH3: FELL HOLD on another game build", m, NULL, NULL, NULL);
+        cmd("FELL HOLD ON"); cmd("STATUS");
+        check(memcmp(m->text, m->snapshot, TEXT_SIZE) == 0 && status_line("FELL unavailable", 0), "refused (FELL unavailable): nothing written");
+    }
+    /* ======================================================== FN: FELL NOW, the game's own fall of a tree (lane 88, round 8) */
+    {
+        static __declspec(align(16)) uint8_t reg[0x1000], eng[0x1000], unit[0xB00], actor[0x410], other[0xB00];
+        static __declspec(align(16)) uint8_t recs[3 * 0x28];
+        static uint8_t *falling[8];
+        opts_t o = { 1 };
+        img_t *m;
+        uint64_t vt, uvt, ea, ra, ua, oa;
+        double p[3][3] = { { 81947.0, -85327.0, 1970.0 }, { 79761.4, -78288.3, 2011.0 }, { 78687.0, -78058.0, 2017.0 } };
+        int i, n = 3, fz = 0, fmax = 8;
+        o.known = 1; o.fell = 5; o.fellnow = 1;
+        m = build_image(&o);
+        vt = (uint64_t)(uintptr_t)(m->text + 0x40); uvt = (uint64_t)(uintptr_t)(m->base + 0x7F5AFD0);
+        memset(reg, 0, sizeof(reg)); memset(eng, 0, sizeof(eng)); memset(unit, 0, sizeof(unit)); memset(actor, 0, sizeof(actor)); memset(recs, 0, sizeof(recs)); memset(falling, 0, sizeof(falling));
+        memcpy(reg, &vt, 8); memcpy(eng, &vt, 8); memcpy(actor, &vt, 8); memcpy(unit, &uvt, 8);
+        for (i = 0; i < 3; i++) memcpy(recs + i * 0x28, p[i], 24);
+        *(uint8_t **)(reg + 0xCD0) = recs; memcpy(reg + 0xCD8, &n, 4);
+        *(uint8_t ***)(eng + 0x7E8) = falling; memcpy(eng + 0x7F0, &fz, 4); memcpy(eng + 0x7F4, &fmax, 4);
+        ea = (uint64_t)(uintptr_t)eng; ra = (uint64_t)(uintptr_t)reg; ua = (uint64_t)(uintptr_t)unit; oa = (uint64_t)(uintptr_t)other;
+        *(uint64_t *)(unit + 0x318) = ea;
+        g_ft_actor = actor; g_ft_ret = 1; g_ft_calls = 0; g_fe_calls = 0;
+        start("FN1: FELL NOW (known build)", m, NULL, NULL, NULL);
+        check(status_line("FELLNOW available now=0 miss=0 half=0 bad=0 faults=0 edges=0 nofix=0", 1), "FELLNOW available: the fall, the edge swap and the branch whose calls reach them, once each");
+        cmd("FELL NOW %llX 79761 -78288 %llX %llX 237:15:1", ra, ua, ea); cmd("STATUS");
+        n = *(int32_t *)(reg + 0xCD8);
+        check(g_ft_calls == 1 && g_ft_eng == (void *)eng && g_ft_reg == (void *)reg && g_ft_idx == 1 && g_ft_unit == (void *)unit, "the game's fall called once with (engine, region, the record's index 1, the unit)");
+        check(n == 2 && *(int32_t *)(eng + 0x7F0) == 1 && falling[0] == actor, "(the fall took the record out and put the felled tree on FallingTrees)");
+        check(*(uint64_t *)(actor + 0x2C8) == 0 && *(uint64_t *)(actor + 0x2D8) == 0 && *(int32_t *)(actor + 0x30C) == 237 && *(int32_t *)(actor + 0x308) == 15,
+              "on the new felled tree: no feller, no owner, the host's type 237 and amount 15");
+        check(g_fe_calls == 1 && g_fe_reg == (void *)reg && g_fe_pos[0] == 79761.4 && g_fe_pos[1] == -78288.3 && g_fe_pos[2] == 2011.0, "the forest-edge swap called with the region and the record's place (x, y, z)");
+        check(status_has("FELLNOW available now=1 miss=0 half=0 bad=0 faults=0 edges=1 nofix=0"), "status: now=1 edges=1");
+        cmd("FELL NOW %llX 79761 -78288 %llX %llX 237:15:1", ra, ua, ea); cmd("STATUS");
+        check(g_ft_calls == 1 && status_has("miss=1 "), "the same place again: no record there now, nothing called");
+        memset(actor + 8, 0, sizeof(actor) - 8); fz = 0; memcpy(eng + 0x7F0, &fz, 4);
+        cmd("FELL NOW %llX 78687 -78058 %llX %llX -1:-1:0", ra, ua, ea); cmd("STATUS");
+        check(g_ft_calls == 2 && g_fe_calls == 1 && *(int32_t *)(actor + 0x30C) == 257 && *(int32_t *)(actor + 0x308) == 20 && *(uint64_t *)(actor + 0x2C8) == 0,
+              "type and amount -1: as the game set them; edge 0: no edge swap; the feller still cleared");
+        /* refusals: nothing is called */
+        memcpy(other, unit, sizeof(other));
+        *(uint64_t *)other = vt;                                  cmd("FELL NOW %llX 81947 -85327 %llX %llX 237:15:0", ra, oa, ea);   /* another class */
+        memcpy(other, unit, sizeof(other)); other[0x30C] = 1;     cmd("FELL NOW %llX 81947 -85327 %llX %llX 237:15:0", ra, oa, ea);   /* dead */
+        memcpy(other, unit, sizeof(other)); other[0xAB2] = 1;     cmd("FELL NOW %llX 81947 -85327 %llX %llX 237:15:0", ra, oa, ea);   /* the animal path */
+        memcpy(other, unit, sizeof(other)); *(uint32_t *)(other + 8) = 0x40000000u; cmd("FELL NOW %llX 81947 -85327 %llX %llX 237:15:0", ra, oa, ea);   /* the validity bit */
+        memcpy(other, unit, sizeof(other)); *(uint64_t *)(other + 0x318) = ra;  cmd("FELL NOW %llX 81947 -85327 %llX %llX 237:15:0", ra, oa, ea);   /* another engine */
+        cmd("FELL NOW %llX 81947 -85327 0 %llX 237:15:0", ra, ea); cmd("FELL NOW %llX 81947 -85327 %llX %llX 237:15", ra, ua, ea); cmd("FELL NOW %llX 81947", ra); cmd("STATUS");
+        check(g_ft_calls == 2 && status_has("bad=8 ") && *(int32_t *)(reg + 0xCD8) == 1, "8 refused (another class, dead, the animal path, the validity bit, another engine, a null unit, a short last word, too few words): nothing called");
+        /* half done: the game found no foliage instance; the place is not tried again */
+        g_ft_ret = 0;
+        cmd("FELL NOW %llX 81947 -85327 %llX %llX 237:15:1", ra, ua, ea); cmd("FELL NOW %llX 81947 -85327 %llX %llX 237:15:1", ra, ua, ea); cmd("STATUS");
+        check(g_ft_calls == 3 && g_fe_calls == 1 && status_has("half=1 bad=9 "), "a fall that came back 0: counted half, no edge swap, the place refused the next time");
+        check(memcmp(m->text, m->snapshot, TEXT_SIZE) == 0, "FELL NOW never writes to .text");
+        g_ft_ret = 1;
+        cmd("ALLOFF");
+    }
+    {
+        opts_t o = { 1 };
+        img_t *m;
+        o.fell = 5; o.fellnow = 1;
+        m = build_image(&o);
+        start("FN2: FELL NOW on another game build", m, NULL, NULL, NULL);
+        check(status_line("FELLNOW unavailable another game build", 0), "FELLNOW unavailable: another build");
+        cmd("FELL NOW 1000 1 1 1000 1000 1:1:0"); cmd("STATUS"); check(status_line("FELLNOW unavailable", 0) && g_ft_calls == 3, "a command is refused, nothing called");
+    }
+    {
+        opts_t o = { 1 };
+        img_t *m;
+        o.known = 1; o.fell = 5; o.fellnow = 2;
+        m = build_image(&o);
+        start("FN3: FELL NOW where the fall branch's call reaches another routine", m, NULL, NULL, NULL);
+        check(status_line("FELLNOW unavailable FALLSITE's call does not reach FELLTREE", 0), "FELLNOW unavailable: the branch's call goes elsewhere");
+    }
+    {
+        opts_t o = { 1 };
+        img_t *m;
+        o.known = 1; o.fellnow = 1;
+        m = build_image(&o);
+        start("FN4: FELL NOW without FELL's patterns", m, NULL, NULL, NULL);
+        check(status_line("FELLNOW unavailable FELL is unavailable", 0), "FELLNOW unavailable: FELL is");
+    }
+    /* ======================================================== AM: AMT HOLD, the amounts on the ground on the host's word (lane 88, round 9) */
+    {
+        static __declspec(align(16)) uint8_t reg[0x1000], res[0x400];
+        static const uint8_t take_hold[2] = { 0xEB, 0x07 }, take_orig[2] = { 0xFF, 0xC8 };
+        opts_t o = { 1 };
+        img_t *m;
+        uint64_t vt;
+        o.known = 1; o.amt = 1;
+        m = build_image(&o);
+        vt = (uint64_t)(uintptr_t)(m->text + 0x40);
+        memset(reg, 0, sizeof(reg)); memset(res, 0, sizeof(res)); memcpy(reg, &vt, 8); memcpy(res, &vt, 8);
+        start("AM1: AMT HOLD (known build)", m, NULL, NULL, NULL);
+        check(status_line("AMT available hold=off ons=0 offs=0 refused=0 expired=0 caches=0 cachebad=0 cachefaults=0", 1), "AMT available: the take, the two regrowths and the cache add, once each; the hold off");
+        cmd("AMT HOLD ON"); cmd("STATUS");
+        check(memcmp(m->text + m->am_take + 47, take_hold, 2) == 0 && m->text[m->am_rg10] == 0xC3 && m->text[m->am_rgday] == 0xC3 && status_has("hold=on ons=1 "),
+              "ON: the take's dec is a jump past the store; both regrowths return at once");
+        check(memcmp(m->text, m->snapshot, m->am_take + 47) == 0 && memcmp(m->text + m->am_take + 49, m->snapshot + m->am_take + 49, m->am_rg10 - m->am_take - 49) == 0 &&
+              memcmp(m->text + m->am_rg10 + 1, m->snapshot + m->am_rg10 + 1, m->am_rgday - m->am_rg10 - 1) == 0 &&
+              memcmp(m->text + m->am_rgday + 1, m->snapshot + m->am_rgday + 1, TEXT_SIZE - m->am_rgday - 1) == 0, "... and nothing else of .text is touched");
+        cmd("AMT HOLD ON"); cmd("STATUS");
+        check(status_has("ons=1 "), "a second ON writes nothing");
+        cmd("AMT HOLD OFF"); cmd("STATUS");
+        check(memcmp(m->text, m->snapshot, TEXT_SIZE) == 0 && status_has("hold=off ons=1 offs=1 "), "OFF: all three the game's bytes again");
+        cmd("AMT HOLD ON"); cmd("ALLOFF"); cmd("STATUS");
+        check(memcmp(m->text, m->snapshot, TEXT_SIZE) == 0 && status_has("hold=off ons=2 offs=2 "), "ALLOFF takes the hold out");
+        cmd("AMT HOLD LEASE 1000"); cmd("AMT HOLD ON"); Sleep(600); cmd("AMT HOLD ON"); Sleep(600); cmd("STATUS");
+        check(status_has("hold=on ") && status_has("expired=0"), "an ON within the lease keeps the hold");
+        Sleep(1200); cmd("STATUS");
+        check(memcmp(m->text, m->snapshot, TEXT_SIZE) == 0 && status_has("hold=off ") && status_has("expired=1"), "no ON for the lease: the hold goes off by itself");
+        cmd("AMT CACHE %llX %llX", (unsigned long long)(uintptr_t)reg, (unsigned long long)(uintptr_t)res); cmd("STATUS");
+        check(g_sc_calls == 1 && g_sc_reg == (void *)reg && g_sc_res == (void *)res && g_sc_flag == 0 && status_has("caches=1 "), "AMT CACHE: the game's cache add called once with (region, resource, 0)");
+        cmd("AMT CACHE 0 %llX", (unsigned long long)(uintptr_t)res); cmd("AMT CACHE %llX", (unsigned long long)(uintptr_t)reg); cmd("AMT CACHE %llX zz", (unsigned long long)(uintptr_t)reg);
+        cmd("AMT HOLD MAYBE"); cmd("STATUS");
+        check(g_sc_calls == 1 && status_has("cachebad=3 ") && status_has("refused=1 "), "bad forms refused (a null region, a missing resource, not a number; a bad HOLD word): nothing called");
+        (void)take_orig;
+        cmd("ALLOFF");
+    }
+    {
+        opts_t o = { 1 };
+        img_t *m;
+        o.amt = 1;
+        m = build_image(&o);
+        start("AM2: AMT HOLD on another game build", m, NULL, NULL, NULL);
+        check(status_line("AMT unavailable another game build", 0), "AMT unavailable: another build");
+        cmd("AMT HOLD ON"); cmd("STATUS");
+        check(memcmp(m->text, m->snapshot, TEXT_SIZE) == 0 && status_line("AMT unavailable", 0), "ON refused: nothing written");
+    }
+    {
+        opts_t o = { 1 };
+        img_t *m;
+        o.known = 1; o.amt = 2;
+        m = build_image(&o);
+        start("AM3: AMT HOLD with the 10-day regrowth twice", m, NULL, NULL, NULL);
+        check(status_line("AMT unavailable REGROW10 signature has 2 hits", 0), "AMT unavailable: two hits");
     }
     /* ======================================================== MC: MERCCUT, a friend's offer list as long as the host's (lane 88) */
     {
@@ -5512,6 +5869,100 @@ int main(void)
         check(status_line("TRK unavailable HADD signature has 2 hits", 0) && memcmp(m->text, m->snapshot, TEXT_SIZE) == 0, "two HADD hits: TRK refused, nothing written");
     }
 
+    /* ======================================================== MK: MKTHOLD, a friend's foreign market supply (lane 83) */
+    {
+        static __declspec(align(16)) uint8_t eng[0x2000], recs[0x60];
+        opts_t o = { 1 };
+        img_t *m;
+        typedef void (*addfn)(void *e, const int32_t *rec);
+        addfn fa;
+        int32_t sell13[2] = { 13, 50 }, buy27[2] = { 27, -5 }, new99[2] = { 99, 7 };
+        o.known = 1;
+        m = build_image(&o);
+        fa = (addfn)(void *)(m->text + m->mkt_add);
+        memset(eng, 0, sizeof(eng)); memset(recs, 0, sizeof(recs));
+        *(int32_t *)(recs + 0) = 13; *(int32_t *)(recs + 4) = 500; *(int32_t *)(recs + 0x18) = 27; *(int32_t *)(recs + 0x1C) = 520;
+        *(uint8_t **)(eng + 0x1400) = recs; *(int32_t *)(eng + 0x1408) = 2; *(int32_t *)(eng + 0x6D8) = 2;
+        start("MK1: MKTHOLD (known build)", m, NULL, L"friend", NULL);
+        check(status_line("MKT off skipped=0 newgood=0 other=0 factors=0 bad=0", 0) && status_line("MD off", 1), "MKT available (MKTADD, MKTDRIFT and MD found once each), off");
+        fa(eng, sell13);
+        check(*(int32_t *)(recs + 4) == 550, "off: the game's supply add runs (good 13 +50)");
+        cmd("MKTHOLD ON"); cmd("STATUS");
+        check(status_line("MKT on ", 0) && status_line("MD on", 1) && bytes_are(m->text + m->md_patch - 1, "B2 00 49 8B 0E") && m->text[m->mkt_add] == 0xE9,
+              "ON: MD writes mov dl,0 and the supply add's entry jumps to the stub");
+        fa(eng, sell13); fa(eng, buy27); cmd("STATUS");
+        check(*(int32_t *)(recs + 4) == 550 && *(int32_t *)(recs + 0x1C) == 520 && status_has("skipped=2 "), "ON: a trade of a good in the list changes nothing (skipped, counted)");
+        fa(eng, new99); cmd("STATUS");
+        check(status_has("newgood=1 "), "ON: a good not in the list goes through (the game appends it; the list keeps the host's length)");
+        cmd("MKTHOLD FACTORS %llX", (unsigned long long)(uintptr_t)eng); cmd("STATUS");
+        check(*(int32_t *)(eng + 0x6E0) == 1 && status_has("factors=1 "), "FACTORS: the drift routine runs with dl = 0 (the factors only), counted");
+        cmd("MKTHOLD FACTORS 12"); cmd("STATUS");
+        check(*(int32_t *)(eng + 0x6E0) == 1 && status_has("bad=1"), "FACTORS with no engine address: refused, counted");
+        cmd("MKTHOLD ON"); cmd("STATUS");
+        check(status_line("MKT on ", 0) && status_line("MD on", 1), "a repeated ON: still on, nothing else changed");
+        cmd("MKTHOLD OFF"); cmd("STATUS");
+        check(status_line("MKT off ", 0) && status_line("MD off", 1) && memcmp(m->text, m->snapshot, TEXT_SIZE) == 0, "OFF: MD and the entry's bytes back (.text as it was)");
+        fa(eng, sell13);
+        check(*(int32_t *)(recs + 4) == 600, "off again: the game's supply add runs");
+        cmd("MKTHOLD ON"); cmd("ALLOFF"); cmd("STATUS");
+        check(status_line("MKT off ", 0) && status_line("MD off", 1) && memcmp(m->text, m->snapshot, TEXT_SIZE) == 0, "ALLOFF takes MKTHOLD out (MD and the entry)");
+        /* lane 83: TLHOLD (the trade log's add) */
+        {
+            typedef void (*tlfn)(void *e, void *a, int b, int c, void *d, void *f, int g);
+            tlfn ft = (tlfn)(void *)(m->text + m->tl_add);
+            *(int32_t *)(eng + 0x1448) = 5;
+            check(status_line("TLHOLD off skipped=0 bad=0", 1), "TLHOLD available (TLADD found once), off");
+            ft(eng, NULL, 1, 2, NULL, NULL, 3);
+            check(*(int32_t *)(eng + 0x1448) == 6, "off: the game's add runs (the marker +1)");
+            cmd("TLHOLD ON"); ft(eng, NULL, 1, 2, NULL, NULL, 3); ft(eng, NULL, 1, 2, NULL, NULL, 3); cmd("STATUS");
+            check(*(int32_t *)(eng + 0x1448) == 6 && status_line("TLHOLD on skipped=2 bad=0", 1) && m->text[m->tl_add] == 0xE9, "ON: a call on the game thread returns at once (skipped, counted)");
+            cmd("TLHOLD OFF"); ft(eng, NULL, 1, 2, NULL, NULL, 3); cmd("STATUS");
+            check(*(int32_t *)(eng + 0x1448) == 7 && status_line("TLHOLD off skipped=2 bad=0", 1) && memcmp(m->text, m->snapshot, TEXT_SIZE) == 0, "OFF: the bytes back, the add runs");
+            cmd("TLHOLD ON"); cmd("ALLOFF"); cmd("STATUS");
+            check(status_line("TLHOLD off ", 0) && memcmp(m->text, m->snapshot, TEXT_SIZE) == 0, "ALLOFF takes TLHOLD out");
+        }
+        /* lane 88, round 13: KEEPCART (a listed carrier keeps its hand cart at a self-start's unequipAllTools) */
+        {
+            typedef void (*uafn)(void *unit);
+            typedef void (*wrfn)(void *unit, void *buf);
+            static __declspec(align(16)) uint8_t unit[0x1000], other[0x1000], buf[0x1000];
+            uafn ua = (uafn)(void *)(m->text + m->kc_ent);
+            wrfn wr = (wrfn)(void *)(m->text + m->kc_wrap);
+            char setl[64];
+            memset(unit, 0, sizeof(unit)); memset(other, 0, sizeof(other));
+            *(int32_t *)(unit + 0x948) = 218; *(int32_t *)(other + 0x948) = 218;
+            check(status_line("KEEPCART off skip=off sites=1 listed=0 calls=0 cart=0 skipped=0 other=0 faults=0 bad=0", 0), "KEEPCART available (UNEQALL once, the partner's call found; the guide's two not in this image), off");
+            ua(unit); wr(unit, buf);
+            check(*(int32_t *)(unit + 0x10) == 2, "off: unequipAllTools runs (called directly and from the partner's site)");
+            cmd("KEEPCART SKIP ON"); cmd("STATUS");
+            check(status_has("skip=on ") && status_line("KEEPCART off ", 0), "SKIP ON with the hook off: set, nothing hooked");
+            cmd("KEEPCART SKIP OFF");
+            cmd("KEEPCART ON"); ua(unit); wr(unit, buf); cmd("STATUS");
+            check(*(int32_t *)(unit + 0x10) == 4 && m->text[m->kc_ent] == 0xE9 && m->text[m->kc_ent + 5] == 0x90 && status_has("calls=2 cart=2 skipped=0 ") && status_line("KEEPCART count ", 0), "ON (count only): both calls run, counted, the entry jmp + nop; the line says count, never on (the host's off rule)");
+            _snprintf(setl, sizeof(setl), "%X/1x1", (unsigned)(TEXT_RVA + m->kc_conv + 8));
+            check(status_has(setl), "KCSEEN names the partner's return address, holding the cart");
+            _snprintf(setl, sizeof(setl), "KEEPCART SET %llX", (unsigned long long)(uintptr_t)unit);
+            cmd(setl); cmd("KEEPCART SKIP ON");
+            wr(unit, buf); cmd("STATUS");
+            check(*(int32_t *)(unit + 0x10) == 4 && status_line("KEEPCART on ", 0) && status_has("listed=1 ") && status_has("skipped=1 "), "SKIP ON: the listed carrier's call from the partner's site returns at once (skipped)");
+            ua(unit);
+            check(*(int32_t *)(unit + 0x10) == 5, "... a call from anywhere else (the job chooser's, a direct one) still runs");
+            wr(other, buf);
+            check(*(int32_t *)(other + 0x10) == 1, "... an unlisted unit from the partner's site runs");
+            *(int32_t *)(unit + 0x948) = 345; wr(unit, buf);
+            check(*(int32_t *)(unit + 0x10) == 6, "... a listed unit holding no hand cart (a timber cart) runs");
+            *(int32_t *)(unit + 0x948) = 218;
+            cmd("KEEPCART SET -"); wr(unit, buf); cmd("STATUS");
+            check(*(int32_t *)(unit + 0x10) == 7 && status_has("listed=0 "), "SET -: the list empty, the call runs");
+            cmd("KEEPCART SET 12,zz"); cmd("KEEPCART SET 0"); cmd("KEEPCART MAYBE"); cmd("STATUS");
+            check(status_has("bad=3"), "a bad list (not hex, unaligned, 0) and an unknown word: refused, counted");
+            cmd("KEEPCART OFF"); cmd("STATUS");
+            check(status_line("KEEPCART off ", 0) && memcmp(m->text, m->snapshot, TEXT_SIZE) == 0, "OFF: the entry's bytes back");
+            cmd(setl); cmd("KEEPCART ON"); cmd("ALLOFF"); cmd("STATUS");
+            check(status_line("KEEPCART off ", 0) && status_has("listed=0 ") && memcmp(m->text, m->snapshot, TEXT_SIZE) == 0, "ALLOFF takes KEEPCART out and empties the list");
+        }
+    }
+
     /* ======================================================== C: COLLAPSE, a building collapses on the host's word (lane 71) */
     {
         static __declspec(align(16)) uint8_t cbld[0x1000], novt[0x1000];
@@ -5757,6 +6208,43 @@ int main(void)
                 check(hit && nb != ob, "POLL reports a fraction whose bits changed (0.004 hp of about 1,600: far under the old 0.0005 threshold)");
                 cmd("SITEHP DROP %llu", (unsigned long long)(uintptr_t)big);
             }
+        }
+        /* (lane 87, 0.9.25) a new site whose part list is still empty and unallocated (no data pointer, count 0) */
+        {
+            static __declspec(align(16)) uint8_t nsite[0x1000], np0[0x400];
+            static uint8_t *nparts[1];
+            char want3[48];
+            float q = 0.25f; uint32_t qb3; long gone0, held0;
+            memset(nsite, 0, sizeof(nsite)); memset(np0, 0, sizeof(np0));
+            *(uint8_t **)nsite = m->base + 0x100; *(uint32_t *)(nsite + 0x0C) = 74; *(uint64_t *)(nsite + 0x18) = 0x7474;
+            *(uint8_t **)(nsite + 0x2C8) = reg;
+            *(uint8_t ***)(nsite + 0x2F8) = NULL; *(int32_t *)(nsite + 0x300) = 0; *(int32_t *)(nsite + 0x304) = 0;
+            DeleteFileW(outp); cmd("STATUS"); gone0 = sh_val("gone=");
+            cmd("SITEHP WATCH %llu", (unsigned long long)(uintptr_t)nsite); cmd("SITEHP POLL");
+            out = read_file(outp); _snprintf(want3, sizeof(want3), "%IX FFFFFFFF\r\n", (uintptr_t)nsite); hit = strstr(out, want3) != NULL; DeleteFileW(outp);
+            cmd("STATUS");
+            check(hit && sh_val("gone=") == gone0, "0.9.25: a new site with no part list yet is watched on: POLL says 'no parts' (FFFFFFFF), it is not dropped as gone");
+            cmd("SITEHP POLL"); out = read_file(outp); hit = out[0] == 0; DeleteFileW(outp);
+            check(hit, "... and says it once");
+            *(uint8_t **)np0 = m->base + 0x100; *(float *)(np0 + 0x318) = 40.0f; *(float *)(np0 + 0x314) = 10.0f;
+            nparts[0] = np0; *(uint8_t ***)(nsite + 0x2F8) = nparts; *(int32_t *)(nsite + 0x300) = 1; *(int32_t *)(nsite + 0x304) = 1;
+            cmd("SITEHP POLL"); out = read_file(outp); memcpy(&qb3, &q, 4); _snprintf(want3, sizeof(want3), "%IX %08X\r\n", (uintptr_t)nsite, qb3); hit = strstr(out, want3) != NULL; DeleteFileW(outp);
+            check(hit, "its parts come: POLL reports its fraction (10 / 40)");
+            cmd("SITEHP DROP %llu", (unsigned long long)(uintptr_t)nsite);
+            *(uint8_t ***)(nsite + 0x2F8) = NULL; *(int32_t *)(nsite + 0x300) = 0; *(int32_t *)(nsite + 0x304) = 0;
+            cmd("STATUS"); gone0 = sh_val("gone="); held0 = sh_val("held=");
+            cmd("SITEHP HOLDX %llu %08X", (unsigned long long)(uintptr_t)nsite, hb); g_tick(NULL); g_tick(NULL); cmd("STATUS");
+            check(sh_val("gone=") == gone0 && sh_val("held=") == held0 + 1, "a friend's exact hold of a site with no part list yet is kept and writes nothing");
+            nparts[0] = np0; *(float *)(np0 + 0x314) = 0.0f; *(uint8_t ***)(nsite + 0x2F8) = nparts; *(int32_t *)(nsite + 0x300) = 1; *(int32_t *)(nsite + 0x304) = 1;
+            g_tick(NULL);
+            check(*(float *)(np0 + 0x314) == 20.0f, "its parts come: the hold writes in that tick (half of 40)");
+            cmd("SITEHP DROP %llu", (unsigned long long)(uintptr_t)nsite);
+            *(uint8_t ***)(nsite + 0x2F8) = NULL; *(int32_t *)(nsite + 0x300) = 0; *(int32_t *)(nsite + 0x304) = 0;
+            *(uint8_t **)(nsite + 0x2C8) = NULL;                             /* no region: it left the game */
+            cmd("STATUS"); gone0 = sh_val("gone=");
+            cmd("SITEHP WATCH %llu", (unsigned long long)(uintptr_t)nsite); cmd("SITEHP POLL"); DeleteFileW(outp); cmd("STATUS");
+            check(sh_val("gone=") == gone0 + 1, "count 0 and no region: still dropped as gone");
+            *(uint8_t **)(nsite + 0x2C8) = reg;
         }
         check(memcmp(m->text, m->snapshot, TEXT_SIZE) == 0, "SITEHP never writes to .text");
     }

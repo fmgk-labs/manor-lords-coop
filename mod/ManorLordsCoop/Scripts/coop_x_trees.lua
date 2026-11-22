@@ -32,16 +32,29 @@ local A = C.api
 local valid = A.valid
 local T = C.trees or {}
 C.trees = T
-T.version = "0.2"
+T.version = "0.8"
 T.on = T.on or {}
 for k, v in pairs({ carry = true, remove = true, amount = true }) do if T.on[k] == nil then T.on[k] = v end end
+-- (round 8) FELL NOW: a pending release with no felled tree here gets the game's own fall (coop_patch FELL NOW); nowEdge:
+-- also the forest-edge swap; nowAfter: the wait for this copy's own stroke when one of its villagers fells that tree
+if T.on.now == nil then T.on.now = true end
 T.cfg = T.cfg or {}
-for k, v in pairs({ every = 0.25, hostEvery = 0.5, keyEvery = 10.0, siteNear = 2000.0, siteWait = 10.0, match = 200.0, pairMax = 1000.0, goneAfter = 0.5, neverAfter = 20.0, keep = 600.0, logEvery = 60.0, perTick = 4 }) do
+for k, v in pairs({ loadedFor = 5.0, nowPerTick = 4, nowReach = 800.0, nowAfter = 1.0, nowRetry = 1.0, nowTries = 3, nowEdge = true, nowNear = 300.0, every = 0.25, hostEvery = 0.5, keyEvery = 10.0, releaseWait = 30.0, siteNear = 2000.0, siteWait = 10.0, floor = 3, neverAfterTree = 20.0, askedFor = 10.0, match = 200.0, pairMax = 1000.0, goneAfter = 0.5, neverAfter = 20.0, keep = 600.0, logEvery = 60.0, perTick = 4 }) do
   if T.cfg[k] == nil then T.cfg[k] = v end
 end
 T.stats = T.stats or {}
 local function log(fmt, ...) A.log("trees: " .. fmt, ...) end
 local function bump(k, n) T.stats[k] = (T.stats[k] or 0) + (n or 1) end
+-- (round 13, the fish case of l88aq) every change of a fish amount, noted where this module meets it, with what the DLL
+-- says of AMT HOLD in the same line: on the host when its look sees its game's new value ("host game"); on a friend when
+-- the module writes the host's value ("written", with how old the host's change is) or when this copy's own game changed
+-- it between two looks ("THIS COPY'S GAME": with the hold on that is a writer the hold does not cover). cfg.fishNote = false: off.
+local function isFish(c) c = tostring(c or ""); return c == "F" or c:find("Fish", 1, true) ~= nil or c:find("Eel", 1, true) ~= nil end
+local function fishNote(e, how, from, to, extra)
+  if T.cfg and T.cfg.fishNote == false then return end
+  bump("fish_" .. how:gsub("[^%w]", "_"))
+  log("FISH %s %s: %s -> %s%s (AMT HOLD the DLL says %s)", how, tostring(e.key), tostring(from), tostring(to), extra or "", tostring(T.amtOn))
+end
 local CODE = { FallenTreeBP_C = "T", Resource_Stone_C = "S", Resource_Berries_C = "B", Resource_Fish_C = "F", Resource_Mushrooms_C = "M" }
 
 -- an item that is in the game: valid and not destroyed (a destroyed actor reads valid until the engine's next garbage
@@ -58,8 +71,18 @@ T.liveTree = liveItem
 -- (round 2, l88g: the module cost the host 2.7 to 5 ms a frame) an item's class and place do not change while it lies:
 -- they are kept by its address (plain values, no handle; the handle is taken from FindAllOf in each look and checked)
 -- and read again only for an address not seen in the last look (a new item, or one at a reused address)
+local toLog, toTree   -- (round 9, 10; set below)
+-- (round 10, L88c) only an object of class StaticMesh may be handed to SetStaticMesh (the game's own entry checks nothing)
+local function isMesh(o)
+  local ok, n = pcall(function() return o:GetClass():GetFName():ToString() end)
+  return ok and n == "StaticMesh"
+end
+-- (round 11) the wide check's rr count as coop_world.lua counts it (every live Resource by class, a retired cart at 0,0
+-- left out, the three cart classes always), from this look's scan: T.rrCounts
+local RR_CARTS = { "Resource_Handcart_C", "Resource_BigCart_C", "Resource_TimberCart_C" }
 local function items()
   local t, seen = {}, {}
+  local rr = {}; for _, n in ipairs(RR_CARTS) do rr[n] = 0 end
   local known, nextKnown = T.known or {}, {}
   for _, r in ipairs(FindAllOf("Resource") or {}) do
     if liveItem(r) then
@@ -74,20 +97,41 @@ local function items()
       -- filed under a wrong place: removed as "gone" while the host had it. Felled trees (about 100) are read at every
       -- look; the many berries, fish, mushrooms and stones keep their kept class and place.
       if okA0 and okC and type(cn) == "string" and ok and l and cn ~= "FallenTreeBP_C" then nextKnown[ad] = { cn = cn, l = l } end
+      -- (round 11) the rr count (a cart's place read live: a retired cart lies at 0,0)
+      if okC and type(cn) == "string" then
+        local n = cn:gsub("[%s;|]", "_")
+        local retired = false
+        if n:find("Cart", 1, true) or n:find("cart", 1, true) then pcall(function() local v = r:K2_GetActorLocation(); retired = math.abs(v.X) + math.abs(v.Y) <= 100 end) end
+        if not retired then rr[n] = (rr[n] or 0) + 1 end
+      end
       if okC and type(cn) == "string" and not cn:lower():find("cart") then
         if ok and l then
           local okA, amt = pcall(function() return r.amt end)
           local c = CODE[cn] or cn
-          local k = string.format("%s:%d,%d", c, math.floor(l.X / 10 + 0.5), math.floor(l.Y / 10 + 0.5))
+          local st
+          if cn == "FallenTreeBP_C" then                     -- (round 8) the standing tree's place (the same on every copy)
+            local okS, sx, sy = pcall(function() local tr = r.TreeFallingInitialTransform; return tr.Translation.X, tr.Translation.Y end)
+            if okS and type(sx) == "number" and (math.abs(sx) > 1 or math.abs(sy) > 1) then st = { x = sx, y = sy } end
+          end
+          -- (round 8, l88t) a felled tree is known by its standing place, not where it lies: two trees lying 19 cm apart
+          -- were paired the wrong way round (host A with friend B), and the friend's A went only by the 20 s rule
+          local px, py = st and st.x or l.X, st and st.y or l.Y
+          -- (l88u, then taken back: the standing place is not saved, so after a join or resync a friend's trees felled before
+          -- the load have none; the exact-key rule below covers the log that claimed a host tree; a felled tree lies at its standing place)
+          -- (no L class: a tree felled before a join or resync has no standing place on the friend after its load)
+          local k = string.format("%s:%d,%d", c, math.floor(px / 10 + 0.5), math.floor(py / 10 + 0.5))
           local base, j = k, 1
           while seen[k] do j = j + 1; k = base .. "#" .. j end
           seen[k] = true
-          t[#t + 1] = { r = r, ad = okA0 and ad or nil, c = c, x = l.X, y = l.Y, amt = (okA and type(amt) == "number") and math.floor(amt) or nil, key = k }
+          local ty
+          if c == "T" then local okT, v = pcall(function() return r.Type end); if okT and type(v) == "number" then ty = math.floor(v) end end
+          t[#t + 1] = { r = r, ad = okA0 and ad or nil, c = c, x = px, y = py, amt = (okA and type(amt) == "number") and math.floor(amt) or nil, key = k, st = st, ty = ty }
         end
       end
     end
   end
   T.known = nextKnown
+  T.rrCounts = rr
   return t
 end
 T.items = items
@@ -129,11 +173,63 @@ local function underSite(k, sites)
   for _, s0 in ipairs(sites) do if (s0.x - x) ^ 2 + (s0.y - y) ^ 2 <= r2 then return true end end
   return false
 end
+-- (round 11) the timing proof's dated rr rows from this look's scan (a test tool: W.cfg.proof is off for players), on
+-- both copies: the host's are its history for a friend's watch, a friend's its own series
+local function noteRR()
+  local W = rawget(C, "world")
+  if not (W and W.cfg and W.cfg.proof and W.proofNoteWorld and T.rrCounts) then return end
+  local n = 0
+  for cls, c in pairs(T.rrCounts) do if pcall(W.proofNoteWorld, "rr", cls, tostring(c)) then n = n + 1 end end
+  bump("rrNotes", n)
+end
 local function hostTick(S, clock)
   if not T.on.carry then return end
   local now = {}
-  for _, e in ipairs(items()) do now[e.key] = e.amt and tostring(e.amt) or "?" end
+  local il = items(); T.lastItems = il
+  noteRR()
+  -- (round 9) a felled tree's value carries its type ("amt/type"); a log (16) also its owner's key ("amt/16/owner"): a
+  -- friend turns its tree into a log on this word (AMT HOLD: its own game no longer does)
+  T.fishLast = T.fishLast or {}
+  for _, e in ipairs(il) do
+    local v = e.amt and tostring(e.amt) or "?"
+    if isFish(e.c) and e.amt then
+      local was = T.fishLast[e.key]
+      if was and was ~= e.amt then fishNote(e, "host game", was, e.amt) end
+      T.fishLast[e.key] = e.amt
+    end
+    if e.c == "T" and e.ty then
+      v = v .. "/" .. e.ty
+      -- (round 10) every felled tree's owner (a friend that turns its log back into the host's tree needs it), and a
+      -- log's height: the game drops a log it makes to the ground (a trace), so the friend's log takes the host's
+      local okB, bk = pcall(function() local b = e.r.belongsTo; if valid(b) then local l = b:K2_GetActorLocation(); return string.format("%d:%d:%d", A.btype(b), math.floor(l.X + 0.5), math.floor(l.Y + 0.5)) end end)
+      v = v .. "/" .. ((okB and bk) or "-")
+      if e.ty == 16 then
+        local okZ, z = pcall(function() return e.r:K2_GetActorLocation().Z end)
+        if okZ and type(z) == "number" then v = v .. "/" .. math.floor(z + 0.5) end
+      end
+    end
+    now[e.key] = v
+  end
   local sites = newSites(S)
+  -- (round 8, FELL HOLD) the standing place of every felled tree new since the last look, at once: a friend's tree falls
+  -- only on this word while its strokes are held (coop_patch FELL HOLD)
+  -- (FELL NOW) each with the felled tree's type, amount and owner (the building's key, ":" for ","), read in this look
+  local stand, byStand = {}, {}
+  for _, e in ipairs(T.lastItems or {}) do if e.st then local k = string.format("%.0f,%.0f", e.st.x, e.st.y); stand[k] = true; byStand[k] = e end end
+  T.lastItems = nil
+  if T.standPrev then
+    local nw = {}
+    for k in pairs(stand) do
+      if not T.standPrev[k] then
+        local e = byStand[k]
+        local okT, ty = pcall(function() return e.r.Type end)
+        local okB, bk = pcall(function() local b = e.r.belongsTo; if valid(b) then local l = b:K2_GetActorLocation(); return string.format("%d:%d:%d", A.btype(b), math.floor(l.X + 0.5), math.floor(l.Y + 0.5)) end end)
+        nw[#nw + 1] = string.format("%s/%d/%d/%s", k, (okT and type(ty) == "number") and ty or -1, e.amt or -1, (okB and bk) or "-")
+      end
+    end
+    if #nw > 0 then table.sort(nw); A.send("FT F " .. table.concat(nw, ";")); bump("sentFell", #nw) end
+  end
+  T.standPrev = stand
   -- the items gone under a new site go out first, as changes, whatever else this look sends
   if T.sentMap and #sites > 0 then
     local sp = {}
@@ -165,14 +261,17 @@ local function hostItem(k, a, now)
   if not c then return end
   local h = T.host[k]
   if not h then
-    h = { c = c, x = tonumber(x) * 10, y = tonumber(y) * 10 }; T.host[k] = h
+    h = { k = k, c = c, x = tonumber(x) * 10, y = tonumber(y) * 10 }; T.host[k] = h
     -- the index: class -> cell (cfg.match wide) -> keys
     local cs = T.cfg.match
     local cell = string.format("%d,%d", math.floor(h.x / cs), math.floor(h.y / cs))
     T.grid = T.grid or {}; T.grid[c] = T.grid[c] or {}; T.grid[c][cell] = T.grid[c][cell] or {}
     T.grid[c][cell][k] = true
   end
-  h.amt = tonumber(a); h.last = now; h.goneT = nil; h.site = nil
+  local am, ty, bk, z = tostring(a):match("^([^/]*)/?([^/]*)/?([^/]*)/?(.*)$")
+  local am0 = h.amt
+  h.amt = tonumber(am); h.ty = tonumber(ty); if h.amt ~= am0 then h.amtT = now end h.bk = (bk ~= "" and bk ~= "-") and bk or nil; h.z = tonumber(z)
+  h.last = now; h.goneT = nil; h.site = nil
   T.hostNow[k] = true
 end
 local function onHostLine(w)
@@ -183,6 +282,7 @@ local function onHostLine(w)
     T.hostNow = {}
     if w[6] and w[6] ~= "-" then for k, a in w[6]:gmatch("([^;=]+)=([^;]+)") do hostItem(k, a, now); cur[k] = true end end
     for k, h in pairs(T.host) do if not cur[k] and not h.goneT then h.goneT = now end end
+    if T.afterLoad and not T.hostWhole then T.firstWholeT = os.clock(); T.afterLoad = nil end
     T.hostWhole = true
   elseif w[4] == "D" and T.hostWhole then
     for k, a in (w[5] or ""):gmatch("([^;=]+)=([^;]+)") do
@@ -192,7 +292,7 @@ local function onHostLine(w)
       else hostItem(k, a, now) end
     end
   end
-  T.hostT = now
+  T.hostT = now; T.lastHostT = now   -- (round 10: lastHostT is kept across worlds)
   for k, h in pairs(T.host) do
     if now - (h.last or now) > T.cfg.keep then
       T.host[k] = nil; T.hostNow[k] = nil
@@ -236,7 +336,206 @@ local function removeItem(e)
 end
 
 local function busy() return rawget(C, "hold") or (C.join and C.join.state) end
+-- (round 8) FELL HOLD on while this copy follows the host's felled trees; out while the host is quiet, during a join, a
+-- resync or a load, or with the module switched off (then this copy's own strokes fell trees again)
+local function holdWanted(S)
+  return T.on.hold ~= false and T.on.carry ~= false and T.hostNow ~= nil and not busy() and os.clock() - (T.hostT or -99) <= 3 * T.cfg.keyEvery
+end
+local function setHold(on)
+  local P = rawget(C, "patch"); if not (P and P.fellHold) then return end
+  local ok, r = pcall(P.fellHold, on)
+  if ok and r and on ~= T.holdOn then T.holdOn = on; log("FELL HOLD %s (this copy's felling strokes %s)", on and "on" or "off", on and "wear no tree down: trees fall on the host's word" or "fell trees again") end
+end
+-- (FELL NOW) this copy's villagers of a region, read in this tick: the first one whose task fells the tree at x, y (within
+-- cfg.nowNear), and every live one (the stand-in feller); never a handle of an earlier tick
+local function villagers(rg, x, y)
+  local felling, all = nil, {}
+  local wf = select(2, pcall(function() return rg.workerFamilies end))
+  if not wf then return nil, all end
+  local nf = #wf
+  for f = 1, nf do
+    local okM, m = pcall(function() return wf[f].familyMembers end)
+    if okM and m then
+      local nm = #m
+      for j = 1, nm do
+        local u = A.un(m[j])
+        local okU, use = pcall(function() return valid(u) and u.bActorIsBeingDestroyed ~= true and u.dead ~= true end)
+        if okU and use then
+          all[#all + 1] = u
+          if not felling then
+            pcall(function()
+              local ts = u.Tasks
+              if #ts > 0 then
+                local t = ts[1]
+                if tonumber(t.Type) == 3 then
+                  local l = t.targetEntityLocation
+                  -- (n88a) only a feller within reach of its tree (its realPos; the actor's place lags) can strike soon
+                  if (l.X - x) ^ 2 + (l.Y - y) ^ 2 <= T.cfg.nowNear ^ 2 then
+                    local p = u.realPos
+                    if (p.X - x) ^ 2 + (p.Y - y) ^ 2 <= T.cfg.nowReach ^ 2 then felling = u end
+                  end
+                end
+              end
+            end)
+          end
+        end
+      end
+    end
+  end
+  return felling, all
+end
+-- the friend's building with the host's key (FT F's owner), read in this tick
+local function buildingByKey(S, bk)
+  local bs = S.eng.buildingArr
+  local n = #bs
+  for i = 1, n do
+    local b = A.un(bs[i])
+    if valid(b) then
+      local ok, k = pcall(function() local l = b:K2_GetActorLocation(); return string.format("%d:%d:%d", A.btype(b), math.floor(l.X + 0.5), math.floor(l.Y + 0.5)) end)
+      if ok and k == bk then return b end
+    end
+  end
+  return nil
+end
+-- FELL NOW for one pending release (the tree still stands here): the felling villager of this copy when there is one,
+-- else another villager of the tree's region (else of the first region with one); a try every cfg.nowRetry s, at most
+-- cfg.nowTries, each with the next stand-in
+local function fellNow(S, r, rg, P, now)
+  if T.on.now == false or not P.fellNow or (r.tries or 0) >= T.cfg.nowTries then return end
+  if r.nowT and now - r.nowT < T.cfg.nowRetry then return end
+  if (T.nowN or 0) >= T.cfg.nowPerTick then return end      -- at most cfg.nowPerTick calls a tick (each P.fellNow is its own native tick)
+  local felling, all = villagers(rg, r.x, r.y)
+  if felling and not r.waited then r.waited = now end
+  if felling and now - r.waited < T.cfg.nowAfter and not r.nowT then return end   -- this copy's own stroke may land first
+  if #all == 0 then
+    local regs = S.eng.regions
+    local n = #regs
+    for i = 1, n do local o = A.un(regs[i]); if valid(o) then local _, a2 = villagers(o, r.x, r.y); if #a2 > 0 then all = a2; break end end end
+  end
+  local u
+  if felling and (r.tries or 0) == 0 then u = felling; r.usedFelling = true    -- the first try: this copy's own feller
+  else u = all[(((r.tries or 0) - (r.usedFelling and 1 or 0)) % math.max(#all, 1)) + 1] end   -- then the others in turn
+  if not u then bump("now_nounit"); r.tries = T.cfg.nowTries; return end
+  local ok, ua, ea, ra = pcall(function() return u:GetAddress(), S.eng:GetAddress(), rg:GetAddress() end)
+  if not ok then bump("errors"); return end
+  r.nowT = now; r.tries = (r.tries or 0) + 1; T.nowN = (T.nowN or 0) + 1
+  local sent = P.fellNow(ra, r.x, r.y, ua, ea, r.ty, r.am, T.cfg.nowEdge == true)
+  bump(sent and (felling and "now_sent_felling" or "now_sent") or "now_unavailable")
+  log("FELL NOW at %.0f,%.0f (try %d, %.1f s after the host's word): %s %X, type %s amt %s: %s", r.x, r.y, r.tries, now - r.t0,
+    u == felling and "this copy's feller" or "a stand-in", ua, tostring(r.ty), tostring(r.am), sent and "sent" or "FELL NOW unavailable")
+end
+-- the host's new felled trees (FT F): FELL for each standing place every 0.2 s until a felled tree stands for it here;
+-- (round 8) and FELL NOW when this copy's own stroke does not land
+local function releases(S, list)
+  local R = T.release; if not R then return end
+  T.nowN = 0
+  local now = os.clock()
+  local here = {}
+  for _, e in ipairs(list) do if e.st then here[#here + 1] = e end end
+  local P = rawget(C, "patch")
+  for k, r in pairs(R) do
+    local done = nil
+    for _, e in ipairs(here) do if (e.st.x - r.x) ^ 2 + (e.st.y - r.y) ^ 2 <= 100 * 100 then done = e; break end end
+    if done then
+      R[k] = nil; bump(r.nowT and "release_done_now" or "release_done")
+      -- the owner as the host has it (FELL NOW cleared it; this copy's own fall set this copy's feller's workplace)
+      if r.nowT and r.bk and r.bk ~= "-" then
+        local okB, b = pcall(buildingByKey, S, r.bk)
+        if okB and b then local okW = pcall(function() done.r.belongsTo = b end); bump(okW and "now_owner" or "errors") else bump("now_owner_missing") end
+      end
+    elseif now - r.t0 > T.cfg.releaseWait then
+      R[k] = nil; bump("release_timeout")
+      local J = rawget(C, "jobs"); local at = "?"
+      if J and J.atPlace then local ok, s = pcall(J.atPlace, r.x, r.y, 300.0); at = ok and s or ("error " .. tostring(s)) end
+      log("release timeout at %.0f,%.0f after %.0f s, %d FELL sent; the board here: %s", r.x, r.y, now - r.t0, r.sent or 0, at)
+    elseif now - (r.tl or -99) >= 0.2 and P and P.fell then
+      r.tl = now
+      local ok, rg = pcall(function() local o = S.eng:getRegionByPos({ X = r.x, Y = r.y, Z = 0.0 }, false); if valid(o) then return o end end)
+      if ok and rg then
+        local okA, a = pcall(function() return rg:GetAddress() end)
+        if okA and a then pcall(P.fell, a, r.x, r.y); bump("release_sent"); r.sent = (r.sent or 0) + 1 end
+        local okN, er = pcall(fellNow, S, r, rg, P, now)
+        if not okN then bump("errors"); T.lastErr = "now: " .. tostring(er) end
+      end
+    end
+  end
+end
+-- (round 9) the host's felled tree became a log (the game's own conversion at its last take, 4dca148..47b): this copy's tree
+-- of the same key the same way (its own game no longer converts under AMT HOLD): the log's mesh and material, upright, unit
+-- scale, Type 16 and amount 1, the host's owner and that owner's region, then the game's storage-cache add (AMT CACHE)
+-- so that this copy's gatherers find it. Returns nil, or why it stopped (the tree then stays as it is, counted).
+toLog = function(S, e, h)
+  local mesh = S.eng.SM_storage_log
+  if not valid(mesh) then return "no log mesh" end
+  if not isMesh(mesh) then return "the log mesh is not a StaticMesh" end
+  local smc = e.r.StaticMeshComponent
+  if not valid(smc) then return "no mesh component" end
+  smc:SetStaticMesh(mesh)
+  pcall(function() smc:SetMaterial(0, mesh:GetMaterial(0)) end)
+  pcall(function() e.r:K2_SetActorRotation({ Pitch = 0, Yaw = 0, Roll = 0 }, false) end)
+  pcall(function() smc:SetWorldScale3D({ X = 1, Y = 1, Z = 1 }) end)
+  e.r.Type = 16; e.r.amt = 1; e.ty = 16; e.amt = 1
+  -- (round 10) on the ground as the host's log (the game traces a made log down to the ground)
+  if h.z then pcall(function() local l = e.r:K2_GetActorLocation(); e.r:K2_SetActorLocation({ X = l.X, Y = l.Y, Z = h.z }, false, {}, true) end) end
+  local b = h.bk and buildingByKey(S, h.bk)
+  local rg
+  if b then
+    e.r.belongsTo = b
+    local okR, x = pcall(function() return b:GetRegion() end); if okR and valid(x) then rg = x end
+  end
+  if not rg then local okR, x = pcall(function() return S.eng:getRegionByPos({ X = e.x, Y = e.y, Z = 0.0 }, false) end); if okR and valid(x) then rg = x end end
+  if not rg then return "no region" end
+  e.r.Region = rg
+  local P = rawget(C, "patch")
+  if not (P and P.amtCache) then return "no AMT CACHE" end
+  local okA, ra, ea = pcall(function() return rg:GetAddress(), e.r:GetAddress() end)
+  if not okA or not P.amtCache(ra, ea) then return "AMT CACHE unavailable" end
+  log("%s: the host's felled tree is a log now: this copy's turned into one (owner %s)", e.key, tostring(h.bk))
+  return nil
+end
+T.toLog = function(S, e, h) return toLog(S, e, h) end   -- (for the one-copy probe: probes/tolog_probe.lua)
+-- (round 10) a log of this copy back into the host's felled tree: the felled tree's own mesh (TreeFallingStaticMesh) and
+-- its material, the place and turn it lay in (TreeFallingToppledTransform), the host's type, amount, cut look and owner,
+-- then the game's storage-cache add (the cached log becomes the tree again). Returns nil, or why it stopped.
+toTree = function(S, e, h)
+  -- (L88c) TreeFallingStaticMesh is the actor's own StaticMeshComponent, not a mesh: handed to SetStaticMesh it crashed
+  -- the game (the read: amtread/crash_read.txt); no field keeps the tree's mesh after the turn into a log
+  local mesh = e.r.TreeFallingStaticMesh
+  if not valid(mesh) or not isMesh(mesh) then return "no tree mesh (StaticMesh) to turn back to" end
+  local smc = e.r.StaticMeshComponent
+  if not valid(smc) then return "no mesh component" end
+  smc:SetStaticMesh(mesh)
+  pcall(function() smc:SetMaterial(0, mesh:GetMaterial(0)) end)
+  local okT = pcall(function() e.r:K2_SetActorTransform(e.r.TreeFallingToppledTransform, false, {}, true) end)
+  if not okT then return "no toppled transform" end
+  e.r.Type = h.ty; e.r.amt = h.amt or 1; e.ty = h.ty; e.amt = h.amt or 1
+  if h.ty == 237 then pcall(function() smc:SetCustomPrimitiveDataFloat(2, (8 - (h.amt or 1)) * 0.25) end) end
+  local b = h.bk and buildingByKey(S, h.bk)
+  if b then e.r.belongsTo = b end
+  local okR, rg = pcall(function() return e.r.Region end)
+  local P = rawget(C, "patch")
+  if okR and valid(rg) and P and P.amtCache then
+    local okA, ra, ea = pcall(function() return rg:GetAddress(), e.r:GetAddress() end)
+    if okA then P.amtCache(ra, ea) end
+  end
+  log("%s: this copy's log is the host's felled tree again (type %s, amt %s)", e.key, tostring(h.ty), tostring(h.amt))
+  return nil
+end
+T.toTree = function(S, e, h) return toTree(S, e, h) end
+local function setAmt(on)
+  local P = rawget(C, "patch"); if not (P and P.amtHold) then T.amtOn = false; return end
+  local ok, r = pcall(P.amtHold, on)
+  local okN, n = pcall(P.amtOn); local was = T.amtOn; T.amtOn = okN and n == true
+  -- (round 12) every change of the DLL's own word on the hold, dated (l88aq's fish: was the hold off at that moment?)
+  if T.amtOn ~= was and was ~= nil then log("AMT HOLD the DLL says %s", T.amtOn and "on" or "off") end
+  if ok and r and on ~= T.amtWanted then T.amtWanted = on; T.amtWantT = os.clock(); log("AMT HOLD %s (this copy's takes and regrowth %s)", on and "on" or "off", on and "change no amount: the host's amounts are written both ways" or "change amounts again: the host's written up only") end
+end
 local function friendTick(S, clock)
+  setHold(holdWanted(S))
+  -- (round 10, L88c) AMT HOLD also through a join, a resync and a load, and across a world change: a friend's own game must
+  -- not use up an item or turn a tree into a log while it loads (the case cannot be turned back safely); off only when
+  -- the host is quiet (T.lastHostT is kept across worlds), the module is off, or the DLL's lease runs out
+  setAmt(T.on.amtHold ~= false and T.on.amount ~= false and T.on.carry ~= false and os.clock() - (T.lastHostT or -99) <= 3 * T.cfg.keyEvery)
   if not T.hostNow then
     if clock - (T.askT or -99) >= 5.0 then T.askT = clock; A.send("FT A") end   -- a friend that came later or reloaded
     return
@@ -244,6 +543,8 @@ local function friendTick(S, clock)
   if busy() then return end
   if os.clock() - (T.hostT or -99) > 3 * T.cfg.keyEvery then return end      -- the host has gone quiet: nothing is judged
   local list = items()
+  noteRR()
+  if T.on.release ~= false then pcall(releases, S, list) end   -- (the A/B switches: on.hold and on.release)
   T.alone = T.alone or {}; T.asked = T.asked or {}
   -- (round 2, p88d) an item of this copy with no host item of its class within cfg.match, and a host item with none of
   -- this copy's there: the same item lying elsewhere (seen after a load: two leftover logs of the friend 0.6 m apart where
@@ -289,36 +590,124 @@ local function friendTick(S, clock)
     end
   end
   local seen, removed = {}, 0
+  -- (round 6, advisor; p88d: two felled trees of the friend at 1065,778 against the host's one) one host item stands for
+  -- ONE item of this copy: the nearest claims it; the others are this copy's surplus and go by the "never had" rule
+  local claim = {}
+  -- (l88w) a felled tree is known by its standing place on both copies: the host's item with this copy's key is the same
+  -- tree, wherever another one stands. It claims its own; it is "gone" when that one went (not "never had": a tree whose
+  -- host twin was used up found the host's NEIGHBOUR 1.5 m off, lost the claim to the neighbour's twin, and waited 20 s)
+  local function exact(e)
+    local h = T.host and T.host[e.key]
+    if h and h.c == e.c then return h end   -- (h88e: logs and stone heaps too: a log 1.5 m from another went by the 20 s rule)
+  end
+  for _, e in ipairs(list) do
+    local ex = exact(e)
+    local cur = ex and T.hostNow[ex.k] and ex or (not ex and hostNear(e.c, e.x, e.y)) or nil
+    if ex and cur then claim[cur.k] = { key = e.key, d = -1 }
+    elseif cur and not (claim[cur.k] and claim[cur.k].d < 0) then
+      local d = (cur.x - e.x) ^ 2 + (cur.y - e.y) ^ 2
+      local c0 = claim[cur.k]
+      if not c0 or d < c0.d then claim[cur.k] = { key = e.key, d = d } end
+    end
+  end
+  T.fishLast = T.fishLast or {}
   for _, e in ipairs(list) do
     seen[e.key] = true
-    local cur, old = hostNear(e.c, e.x, e.y)
+    if isFish(e.c) and e.amt then
+      local was = T.fishLast[e.key]
+      if was and was ~= e.amt then fishNote(e, "THIS COPY'S GAME", was, e.amt) end
+      T.fishLast[e.key] = e.amt
+    end
+    local cur, old
+    local ex = exact(e)
+    if ex then
+      if T.hostNow[ex.k] then cur, old = ex, ex else cur, old = nil, ex end
+    else
+      cur, old = hostNear(e.c, e.x, e.y)
+      if cur and claim[cur.k] and claim[cur.k].key ~= e.key then cur, old = nil, nil; bump("surplus_" .. e.c) end
+    end
     if cur then
       T.alone[e.key] = nil
       -- (run l88f: written both ways, the friend's tree went down to the host's amount and its own villagers then finished it
       -- first: the host's trees the friend lacked rose to 16-24) only UP: this copy's item never runs out before the host's;
       -- one that lasts longer is removed 0.5 s after the host's went
-      if T.on.amount and cur.amt and e.amt and cur.amt > e.amt then
-        local ok = pcall(function() e.r.amt = cur.amt end)
-        bump(ok and ("amt_" .. e.c) or "amtFailed")
+      -- (round 6, p88e/p88f: 3 to 14 friend trees in 11 minutes still went more than 3 s before the host's: the friend's
+      -- villagers took the last piece inside one stroke, the game destroys an item at amt 0, before the next raise) while
+      -- the host has the item, this copy's never falls below cfg.floor either: it cannot be used up before the host's;
+      -- when the host's is gone, this copy's is removed 0.5 s later (below). The cost: in an item's last strokes this
+      -- copy's amt can stand up to cfg.floor - 1 above the host's.
+      if T.amtOn and T.on.amount and cur.amt and e.amt then
+        -- (round 9) AMT HOLD on (the DLL says so): this copy's own game changes no amount, so the host's is written both
+        -- ways, at once, with no floor; a felled tree the host turned into a log is turned here too
+        if cur.ty == 16 and e.ty and e.ty ~= 16 then local okC, why = pcall(toLog, S, e, cur); bump(okC and why == nil and "logMade" or "logFailed"); if not okC or why then T.lastErr = "log: " .. tostring(why) end
+        -- (round 10) this copy's tree became a log by its own game (its last take while the hold was off) and the host's
+        -- is still a tree: back into the host's tree
+        -- (L88c: the game crashed in it on one copy: OFF until it is read and probed; cfg.toTree = true for a probe only)
+        elseif T.cfg.toTree == true and e.ty == 16 and cur.ty and cur.ty ~= 16 then local okC, why = pcall(toTree, S, e, cur); bump(okC and why == nil and "treeBack" or "treeBackFailed"); if not okC or why then T.lastErr = "tree: " .. tostring(why) end
+        elseif e.amt ~= cur.amt then
+          local ok = pcall(function() e.r.amt = cur.amt end)
+          bump(ok and ((cur.amt < e.amt and "amtDown_" or "amt_") .. e.c) or "amtFailed")
+          if ok and isFish(e.c) then fishNote(e, "written", e.amt, cur.amt, string.format(", the host's change %.2f s old", os.clock() - (cur.amtT or cur.last or os.clock()))); T.fishLast[e.key] = cur.amt end
+          -- a felled tree's cut look follows its amount (the game sets it only at a take: (8 - amt) * 0.25, index 2)
+          if ok and e.ty == 237 then pcall(function() e.r.StaticMeshComponent:SetCustomPrimitiveDataFloat(2, (8 - cur.amt) * 0.25) end) end
+        end
+      else
+        local want = cur.amt and math.max(cur.amt, T.cfg.floor or 0) or nil
+        -- (round 13, l88F1) the hold asked for and the DLL not yet saying on (the first look after a join): the floor
+        -- wrote 8 fish the host had at 0 up to 3, and 0.38 s later the hold came on and wrote them back to 0: a value
+        -- the host never had. While the hold is wanted and at most cfg.holdWait s old, nothing is written up.
+        local waitHold = T.amtWanted == true and os.clock() - (T.amtWantT or -99) < (T.cfg.holdWait or 3.0)
+        if waitHold and want and e.amt and want > e.amt then bump("floorWaitHold"); want = nil end
+        if T.on.amount and want and e.amt and want > e.amt then
+          local ok = pcall(function() e.r.amt = want end)
+          bump(ok and ("amt_" .. e.c) or "amtFailed")
+          if ok and isFish(e.c) then fishNote(e, "written up (hold off)", e.amt, want); T.fishLast[e.key] = want end
+        end
       end
     else
       local since = T.alone[e.key]; if not since then since = clock; T.alone[e.key] = since end
       local why
       if old and old.site and clock - old.site < T.cfg.siteWait then why = nil; bump("leftForSite")   -- (round 7) its own placement of the site clears it
-      elseif old and old.goneT and clock - old.goneT >= T.cfg.goneAfter then why = "gone"
-      elseif not old and clock - since >= T.cfg.neverAfter then why = "never" end
+      -- (round 9) with AMT HOLD on this copy's item never goes by itself: the host's word is the only one, taken at once
+      elseif old and old.goneT and clock - old.goneT >= (T.amtOn and 0 or T.cfg.goneAfter) then why = "gone"
+      -- (round 9, r88b) right after this copy loaded the host's world, the host's first whole list lacks what the host
+      -- used up while this copy loaded: gone, not "never had" (20 s)
+      elseif not old and T.hostWhole and T.firstWholeT and clock - T.firstWholeT < T.cfg.loadedFor and since <= T.firstWholeT + 0.5 then why = "loaded"
+      -- (round 6, p88g 797,-800: the friend felled a tree 33 s before the host did; removed as "never had" after 20 s, the
+      -- host's felling then stood host-only) a felled tree waits cfg.neverAfterTree s: the host's felling of the same tree
+      -- usually follows (l88m with 60 s: 18 readings the host never had against 2: back to 20 s, as every other item)
+      elseif not old and clock - since >= (e.c == "T" and T.cfg.neverAfterTree or T.cfg.neverAfter) then why = "never" end
       local ra = (function() local okA, a = pcall(function() return e.r:GetAddress() end); return okA and a or nil end)()
-      if why and ra and T.asked[ra] then why = nil end
+      -- (round 6, p88g 1051,672: the host's tree went and this copy's stayed 392 s: its actor had the address of one removed
+      -- earlier; the engine reuses addresses) one call per actor within cfg.askedFor s only (a destroyed actor is left out
+      -- of the list anyway: bActorIsBeingDestroyed)
+      if why and ra and T.asked[ra] and clock - T.asked[ra] < T.cfg.askedFor then why = nil end
       -- (never a call on an item this copy cannot tell from a destroyed one: T.canTell)
       if why and T.on.remove and T.canTell and removed < T.cfg.perTick then
         T.asked[ra] = clock
+        local lyingOk, lyingX, lyingY = pcall(function() local v = e.r:K2_GetActorLocation(); return v.X, v.Y end)   -- (before the removal)
         local ok, err = removeItem(e)
         removed = removed + 1; T.alone[e.key] = nil
         bump(ok and ("removed_" .. why .. "_" .. e.c) or "removeFailed")
         if not ok then T.lastErr = tostring(err) end
         log("%s (amt %s): this copy's, the host %s: removed%s", e.key, tostring(e.amt),
-          why == "gone" and string.format("no longer has it (its line without it came %.1f s ago)", clock - old.goneT) or string.format("never had it (%.0f s)", clock - since),
+          -- (round 10, lane 86's dev3i16) "loaded" has no host item (old is nil): its own words, never old's fields
+          (why == "gone" and old and old.goneT) and string.format("no longer has it (its line without it came %.1f s ago)", clock - old.goneT)
+            or why == "loaded" and string.format("no longer has it (not in its first whole list after this copy's load, %.1f s ago)", clock - (T.firstWholeT or clock))
+            or string.format("never had it (%.0f s)", clock - since),
           ok and "" or (" FAILED " .. tostring(err)))
+        -- (l88w, a diagnostic) for a felled tree or log the host never had: its places here and the host's items near it
+        if why == "never" and (e.c == "T" or e.c == "L") then
+          local near = {}
+          for hk, h in pairs(T.host or {}) do
+            if (h.c == "T" or h.c == "L") and (h.x - e.x) ^ 2 + (h.y - e.y) ^ 2 <= 1500 * 1500 then
+              near[#near + 1] = string.format("%s%s %.1f m", hk, T.hostNow[hk] and "" or " (gone)", math.sqrt((h.x - e.x) ^ 2 + (h.y - e.y) ^ 2) / 100)
+            end
+          end
+          local okL, lx, ly = lyingOk, lyingX, lyingY
+          log("  %s: standing %s, lying %s; the host's felled trees and logs within 15 m: %s", e.key, e.st and string.format("%.0f,%.0f", e.st.x, e.st.y) or "none",
+            okL and string.format("%.0f,%.0f", lx, ly) or "?", #near > 0 and table.concat(near, "; ") or "none")
+        end
       end
     end
   end
@@ -350,9 +739,11 @@ local function tick(S, clock)
   if clock - (T.logT or -99) >= T.cfg.logEvery then T.logT = clock; log("%s", T.status()) end
 end
 local function onWorld(S)
-  T.grid = nil; T.known = nil
+  T.grid = nil; T.known = nil; T.fishLast = nil; T.release = nil; T.standPrev = nil; T.lastItems = nil; T.amtOn = false
+  if T.holdOn then setHold(false) end
+  -- (round 10) AMT HOLD stays on across a world change (see friendTick)
   T.host, T.hostNow, T.hostT, T.hostWhole, T.alone, T.sentMap, T.sentT, T.missing, T.asked, T.askT = nil, nil, nil, nil, nil, nil, nil, nil, nil, nil
-  T.wantAll = true
+  T.wantAll = true; T.afterLoad = true; T.firstWholeT = nil
 end
 local function onMessage(S, from, kind, w, line)
   if kind ~= "FT" then return false end
@@ -360,14 +751,27 @@ local function onMessage(S, from, kind, w, line)
   if S.role ~= "friend" or from ~= "host" then return true end
   if C.stale and C.stale("host", w) then bump("staleLine"); return true end
   if w[4] == "S" or w[4] == "D" then local ok, e = pcall(onHostLine, w); if not ok then bump("errors"); T.lastErr = tostring(e) end end
+  if w[4] == "F" then                                      -- (round 8) the host's new felled trees: their standing places
+    T.release = T.release or {}
+    -- each "x,y" or (FELL NOW) "x,y/type/amount/owner key"
+    for item in (w[5] or ""):gmatch("[^;]+") do
+      local x, y, rest = item:match("^(%-?[%d%.]+),(%-?[%d%.]+)(.*)$")
+      if x then
+        local ty, am, bk = rest:match("^/(%-?%d+)/(%-?%d+)/(%S+)$")
+        local k = x .. "," .. y
+        if not T.release[k] then T.release[k] = { x = tonumber(x), y = tonumber(y), t0 = os.clock(), ty = tonumber(ty), am = tonumber(am), bk = bk }; bump("release_in") end
+      end
+    end
+  end
   return true
 end
 function T.status()
   local st = {}
   for k, v in pairs(T.stats) do st[#st + 1] = k .. "=" .. tostring(v) end
   table.sort(st)
-  return string.format("ground %s carry=%s remove=%s amount=%s host's items this copy lacks=%s err=%s | %s", T.version, tostring(T.on.carry), tostring(T.on.remove),
-    tostring(T.on.amount), tostring(T.missing), tostring(T.lastErr), table.concat(st, " "))
+  local nr = 0; for _ in pairs(T.release or {}) do nr = nr + 1 end
+  return string.format("ground %s carry=%s remove=%s amount=%s hold=%s releases pending=%d host's items this copy lacks=%s err=%s | %s", T.version, tostring(T.on.carry), tostring(T.on.remove),
+    tostring(T.on.amount), tostring(T.holdOn), nr, tostring(T.missing), tostring(T.lastErr), table.concat(st, " "))
 end
 C.register("trees", { onWorld = onWorld, tick = tick, onMessage = onMessage })
 return "coop_x_trees " .. T.version .. " loaded"

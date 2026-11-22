@@ -446,6 +446,93 @@ fv(walkA)
 check(not st4.IsValid() and destroyed[#destroyed] == st4 and #lvMade == 1, "(82c) a stand-in off the engine's list (handle still valid): taken as gone, out of the unit list")
 for _ = 1, 6 do fv(walkA) end
 check(#lvMade == 2 and lvMade[2].IsValid(), "(82c) and made again after 2.5 s while the host's still walks")
+-- (82c) while his way is being found (a walk, no way yet), the tick puts him at the host's place moved on by its velocity
+lvFresh()
+for _ = 1, 4 do fv("530:120000,90000,40:93500,77900,10:-780,0:97,93200,77600:-") end
+local st5 = lvMade[1]; st5.Path = {}
+T = T + 0.25; merch.tick(S, T)
+check(st5 and math.abs(st5.realPos.X - (120000 - 780 * 0.25)) < 1, "(82c) no way yet: 0.25 s after the line the tick puts him 2 m on, where the host's is now (" .. tostring(st5 and st5.realPos.X) .. ")")
+st5.Path = { 1, 2, 3 }; local x5 = st5.realPos.X
+T = T + 0.25; merch.tick(S, T)
+check(st5.realPos.X == x5, "(82c) his way has come: the tick leaves him to walk it")
+st5.Path = {}; T = T + 1.5; merch.tick(S, T)
+check(st5.realPos.X == x5, "(82c) no line for over 1 s: no tick put (nothing is moved on past 1 s)")
+-- (lane 64, the lead's list of the night, item 4; l64pin20 and l64pin19) a stand-in made while the host's merchant stood
+-- at his way's end (handing over: a walk of 0 m), taken away by the game at his walk's end, and the host's merchant has
+-- a new way since: made again at the next line, not after 2.5 s
+lvFresh()
+local standL = "523:119800,90000,40:119800,90000,40:0,0:97,93200,77600:-"
+for _ = 1, 4 do fv(standL) end
+local st5 = lvMade[1]
+gameTakes(st5); fv(standL)
+check(st5 and #lvMade == 1, "(64) a stand-in made at the host's way end (0 m walk) and taken away: none made again while the host's still stands there")
+fv("523:119700,90000,40:95000,78000,10:-100,0:97,93200,77600:-")
+check(#lvMade == 2 and lvMade[2].IsValid() and lvMade[2].Tasks[1] and lvMade[2].Tasks[1].TargetLocation.Pos.X == 95000, "(64) the host's has a new way: made again at that line (0.5 s, not 2.5 s), walking to the new end")
+lvFresh(); C.m64lvNewWay = false; for _ = 1, 4 do fv(standL) end; local st6 = lvMade[1]; gameTakes(st6); fv(standL)
+fv("523:119700,90000,40:95000,78000,10:-100,0:97,93200,77600:-")
+check(#lvMade == 1, "(64) Coop.m64lvNewWay = false: the 2.5 s wait as before")
+C.m64lvNewWay = nil
+-- (lane 64, item 4 after 0.2.7: THE HOLD; sittings l64w1 to l64w3) a livestock merchant lives as long as he has a task;
+-- a stand-in near his walk's end is held there by his Speed (0.01, his walk kept) until the host's merchant has a new end
+lvFresh()
+for _ = 1, 4 do fv(walkA) end
+local sh = lvMade[1]; local recH = sh.Tasks[1]
+sh.realPos.X, sh.realPos.Y = 93500 + 250, 77900; T = T + 0.05; merch.tick(S, T)
+check(sh.Speed == 0.01 and sh.Tasks[1] == recH and S.stats.m64lvHold == 1, "(64 hold) a stand-in 2.5 m from his walk's end, at a tick: held (his Speed 0.01), his walk kept")
+T = T + 0.05; merch.tick(S, T)
+check(S.stats.m64lvHold == 1 and sh.Speed == 0.01, "(64 hold) held once, not again at every tick")
+fv("523:93600,77900,40:95000,78000,10:-100,0:97,93200,77600:-")
+check(sh.Speed == 15.625 and sh.Tasks[1] ~= recH and sh.Tasks[1].TargetLocation.Pos.X == 95000 and (S.stats.m64lvLetGo or 0) == 1,
+      "(64 hold) the host's merchant has a new end: let go (his own Speed back) and given the walk to it")
+lvFresh(); sh = lvMade[1]
+local standH = "523:119800,90000,40:119800,90000,40:0,0:97,93200,77600:-"
+for _ = 1, 4 do fv(standH) end
+sh = lvMade[1]
+local tl = sh and sh.Tasks[1] and sh.Tasks[1].TargetLocation.Pos
+local dd = tl and math.sqrt((tl.X - 119800) ^ 2 + (tl.Y - 90000) ^ 2) or -1
+check(sh and sh.Speed == 0.01 and tl and math.abs(dd - 400) < 1 and tl.X < 119800 and tl.Y < 90000 and (S.stats.m64lvHoldAtEnd or 0) == 1 and C.merch.lv["523"].e[1] == 119800,
+      "(64 hold) made while the host's merchant waits at the end of his way (l64w1's 704): the walk goes 4 m from him toward his building and he is held at once (" .. string.format("%.0f cm", dd) .. ")")
+fv("523:119700,90000,40:95000,78000,10:-100,0:97,93200,77600:-")
+check(sh.Speed == 15.625 and sh.Tasks[1].TargetLocation.Pos.X == 95000, "(64 hold) the host's long way comes: let go, walking to its end")
+lvFresh()
+for _ = 1, 4 do fv(walkA) end
+sh = lvMade[1]; sh.realPos.X, sh.realPos.Y = 93500 + 100, 77900; T = T + 0.05; merch.tick(S, T)
+check(sh.Speed == 0.01, "(64 hold) held near the end")
+fv("523:93500,79500,40:93500,77900,10:0,0:97,93200,77600:-"); fv("523:93500,79500,40:93500,77900,10:0,0:97,93200,77600:-")
+check(sh.Speed == 15.625 and sh.realPos.X == 93500 and sh.realPos.Y == 79500, "(64 hold) a held stand-in off the host's track in two lines: let go and put where the host's is")
+lvFresh(); C.m64lvHold = false
+for _ = 1, 4 do fv(standH) end
+sh = lvMade[1]
+check(sh and sh.Speed == nil and sh.Tasks[1].TargetLocation.Pos.X == 119800, "(64 hold) Coop.m64lvHold = false: made with the walk of before (0 m), not held")
+sh.realPos.X = 119800 + 50; T = T + 0.05; merch.tick(S, T)
+check(sh.Speed == nil, "(64 hold) switched off: no hold at a tick")
+C.m64lvHold = nil
+-- (after the advisor) a slow frame: three of his steps since the tick before, at most 6 m; the game setting his Speed
+-- again; the switch off and a role change let him go
+lvFresh()
+for _ = 1, 4 do fv(walkA) end
+sh = lvMade[1]
+sh.realPos.X, sh.realPos.Y = 93500 + 760, 77900; T = T + 0.05; merch.tick(S, T)
+check(sh.Speed == nil, "(64 hold) 7.6 m from the end: not held")
+sh.realPos.X = 93500 + 550; T = T + 0.05; merch.tick(S, T)
+check(sh.Speed == 0.01, "(64 hold) a step of 2.1 m since the tick before: held 5.5 m from the end (three steps, at most 6 m)")
+sh.Speed = 15.625; T = T + 0.05; merch.tick(S, T)
+check(sh.Speed == 0.01 and (S.stats.m64lvHoldAgain or 0) == 1, "(64 hold) the game set his Speed again: held again, counted")
+C.m64lvHold = false; T = T + 0.05; merch.tick(S, T)
+check(sh.Speed == 15.625 and not C.merch.lv["523"].held, "(64 hold) the switch turned off while he is held: let go")
+C.m64lvHold = nil; T = T + 0.05; merch.tick(S, T)
+local stillFree = sh.Speed == 15.625
+sh.realPos.X = 93500 + 250; T = T + 0.05; merch.tick(S, T)
+check(stillFree and sh.Speed == 0.01, "(64 hold) on again: standing 5.5 m off he is left free, 2.5 m off he is held again")
+S.role = "idle"; T = T + 0.05; merch.tick(S, T); S.role = "friend"
+check(sh.Speed == 15.625, "(64 hold) this copy no longer a friend: let go (the game's own rule ends him at his walk's end)")
+lvFresh()
+for _ = 1, 4 do fv(walkA) end
+sh = lvMade[1]
+sh.realPos.X, sh.realPos.Y = 93500 + 2000, 77900; T = T + 0.05; merch.tick(S, T)
+fv("523:93500,79500,40:93500,77900,10:0,0:97,93200,77600:-"); fv("523:93500,79500,40:93500,77900,10:0,0:97,93200,77600:-")
+T = T + 0.05; merch.tick(S, T)
+check(sh.Speed == nil and sh.realPos.Y == 79500, "(64 hold) a put's jump is not a step: put 16 m away, then 16 m from the end: not held")
 -- lines that must do nothing
 lvFresh()
 S.replay = { n = 0 }; for _ = 1, 6 do fv(walkA) end; S.replay = nil
@@ -574,7 +661,7 @@ local PA = { { 151000, 90000 }, { 149000, 90000 }, { 140000, 90000 } }
 an.Path = { 1, 2, 3 }; an.PathPoint = 0; an.getTargetPos = function(self) local q = PA[self.PathPoint + 1]; return { X = q[1], Y = q[2], Z = 10 } end
 local recAn = an.Tasks[1]; local hxA, putsA = 149900, 0
 for _ = 1, 8 do hxA = hxA - 390; an.realPos.X = hxA + 600; fv(string.format("525:%d,90000,40:87800,84300,10:-780,0:97,93200,77600:%d,90000,40,15", hxA - 700, hxA)); if an.realPos.X == hxA then putsA = putsA + 1 end end
-check(putsA >= 2 and putsA <= 4 and an.Tasks[1] == recAn and an.PathPoint == 2, "I: (82c) the animal 6 m behind on its host animal's track: caught up (an animal at most every 1 s: " .. putsA .. " in 4 s), its walk and way kept (PathPoint " .. tostring(an.PathPoint) .. ")")
+check(putsA >= 4 and putsA <= 8 and an.Tasks[1] == recAn and an.PathPoint == 2, "I: (82c) the animal 6 m behind on its host animal's track: caught up (82d: an animal after one line, at most every 0.5 s: " .. putsA .. " in 4 s), its walk and way kept (PathPoint " .. tostring(an.PathPoint) .. ")")
 an.Path = nil; an.getTargetPos = nil
 local anX = an.realPos.X
 fv("-"); for _ = 1, 4 do T = T + 0.5; merch.tick(S, T) end
@@ -586,6 +673,41 @@ lvFresh(); C.m82lvanimal = false; an.realPos.X = 104189; C.facts = C.facts or {}
 for _ = 1, 5 do fv("526:150000,90000,40:87800,84300,10:-780,0:97,93200,77600:150700,90000,40,15") end
 check(an.realPos.X == 104189, "I: Coop.m82lvanimal = false: the animal is not touched")
 C.m82lvanimal = nil; stable.getRegion = nil
+-- (82d) the facts module makes the animal after the line: it is taken on the next tick, not the next line
+lvFresh(); C.facts = C.facts or {}; C.facts.made = {}; stable.getRegion = function() return regA end
+for _ = 1, 5 do fv("529:150000,90000,40:87800,84300,10:-780,0:97,93200,77600:150700,90000,40,15") end
+local an3 = mk(0x7D20, 620, 0, 104189, 97373, 15); an3.Tasks = {}; an3.setTask = function(self, rec) self.Tasks = { rec } end
+S.eng.unitArr[#S.eng.unitArr + 1] = an3; C.facts.made = { { u = an3, role = 15, r = regA } }
+T = T + 0.1; merch.tick(S, T)
+check(an3.realPos.X == 150700, "I: (82d) the animal the facts module made after the line is taken and put at the host animal's place on the next tick")
+check(C.merch.leadPlace(15) == nil, "I: (82d) leadPlace: the stand-in has its animal: none asked for")
+lvFresh()
+fv("531:150000,90000,40:87800,84300,10:-780,0:97,93200,77600:150700,90000,40,15")
+local lp = C.merch.leadPlace(15)
+check(lp and lp.X == 150700 and C.merch.leadPlace(12) == nil, "I: (82d) leadPlace: a host merchant who leads a mule (no stand-in yet): the facts module makes the missing mule at his animal's place; none for another kind")
+-- (lane 64, the oxen of l82r) asked for a region: only the region of the building he leads the animal to
+local lpA, lpB = C.merch.leadPlace(15, regA, S), C.merch.leadPlace(15, regB, S)
+check(lpA and lpA.X == 150700 and lpB == nil, "I: (lane 64) leadPlace for a town: the place for the town of the stable he leads the mule to; none for another town's make (l82r: the player's ox at a rival merchant's place)")
+stable.getRegion = nil
+check(C.merch.leadPlace(15, regA, S) == nil and C.merch.leadPlace(15) ~= nil, "I: (lane 64) leadPlace for a town whose building's region cannot be read: none (made beside one of its kind); asked without a town: as before")
+stable.getRegion = function() return regA end
+-- (lane 64, the lead's call: lane 82's open hole) the led animal's region from the named building only; a line with
+-- no building: the region at the end of his way; none known: no made animal is taken
+do
+  local function trial(line, region, ad)
+    lvFresh()
+    S.eng.getRegionByPos = function(self, pos) if pos.X < 100000 then return regB end; return regA end   -- (lvFresh makes the engine anew)
+    local a = mk(ad, 630, 0, 104189, 97373, 15); a.Tasks = {}; a.setTask = function(self, rec) self.Tasks = { rec } end
+    S.eng.unitArr[#S.eng.unitArr + 1] = a; C.facts = C.facts or {}; C.facts.made = { { u = a, role = 15, r = region } }
+    for _ = 1, 5 do fv(line) end
+    return a.realPos.X ~= 104189
+  end
+  check(not trial("541:150000,90000,40:87800,84300,10:-780,0:97,11111,22222:150700,90000,40,15", regA, 0x7C10), "I: (lane 64) the line names a building this copy has not: no made animal is taken (before: any building's region)")
+  check(not trial("542:150000,90000,40:50000,84300,10:-780,0:-:150700,90000,40,15", regA, 0x7C20), "I: (lane 64) no building named, his way ends in town B: a made animal of town A is not taken")
+  check(trial("543:150000,90000,40:50000,84300,10:-780,0:-:150700,90000,40,15", regB, 0x7C30), "I: (lane 64) no building named, his way ends in town B: a made animal of town B is taken")
+  S.eng.getRegionByPos = nil
+end
+stable.getRegion = nil
 -- (82c) after the delivery: the host names the animal as "A<merchant id>" with its way's end; this copy's animal of that
 -- merchant follows it (the merchant gone or not)
 lvFresh(); C.facts = C.facts or {}
@@ -603,6 +725,19 @@ fv("A528:87850,84400,40,15:87000,83000,40")
 check(an2.realPos.X == 87900 and an2.Tasks[1] == recA2, "I: (82c) on the host animal's track: left alone, its walk kept")
 fv("A528:87700,84300,40,15:86000,82000,40")
 check(an2.Tasks[1] ~= recA2 and an2.Tasks[1].TargetLocation.Pos.X == 86000, "I: (82c) the host animal's way has a new end: a new walk to it")
+-- (82d) the host's animal stands (its way's end is where it is): this copy's is given a walk to that place (a stop)
+an2.realPos.X = 86300; an2.realPos.Y = 84300
+fv("A528:86600,84300,40,15:86600,84300,40")
+check(an2.Tasks[1] and an2.Tasks[1].TargetLocation.Pos.X == 86600 and an2.Tasks[1].TargetLocation.Pos.Y == 84300, "I: (82d) the host's animal stands: this copy's is given a walk to the host animal's place")
+local recH = an2.Tasks[1]; an2.realPos.X = 86560
+fv("A528:86600,84300,40,15:86600,84300,40")
+check(an2.Tasks[1] == recH, "I: (82d) within 1 m of it: no new walk")
+an2.realPos.X = 86000; fv("A528:86600,84300,40,15:86600,84300,40")
+check(an2.Tasks[1] == recH, "I: (82d) the stop walk is given once while the host's stands")
+an2.realPos.X = 86100; T = T + 0.1; merch.tick(S, T)
+check(an2.realPos.X == 86600, "I: (82d) while the host's stands, the tick pins this copy's at its place (5 m off: put)")
+an2.realPos.X = 86650; T = T + 0.1; merch.tick(S, T)
+check(an2.realPos.X == 86650, "I: (82d) within 1 m: left")
 stable.getRegion = nil
 -- the host's side: the animal he leads (role 15, first task of type 41, the nearest within 40 m) goes out with him
 do
@@ -635,6 +770,31 @@ do
   check(l[#l] and not l[#l]:find("A524", 1, true), "I: host: (82c) a delivered animal that has stood still 30 s is named no more (" .. tostring(l[#l]) .. ")")
   a41.currentUnitRole = 12; a41.Tasks = { { Type = 41 } }; T = T + 2.5; hm.tick(HS, T); l = lines()
   check(l[#l] and l[#l]:sub(-19) == ":150700,90000,40,12", "I: host: an ox (kind 12, a player's order) he leads is named with its kind (" .. tostring(l[#l]) .. ")")
+end
+-- ================================================================ J  (lane 83, round 8/9) the merchant and his animal in one step
+-- The host makes a livestock merchant and the animal he leads in one frame. This copy makes his stand-in AND his
+-- animal in the same tick (the animal through the facts module's F.makeAnimal, in the region of his building), and,
+-- when the host's line names his animal, after LV_FAST (0.5 s) instead of 1.5 s. Before (int24) the stand-in came alone
+-- at 1.5 s and the animal later, from the facts module's own count (run 35: the unit list one in between).
+do
+  local regP = { IsValid = function() return true end, GetAddress = function() return 0xCC end }
+  stable.getRegion = function() return regP end
+  lvFresh()
+  local madeA = {}
+  local keepFacts = C.facts
+  C.facts = { made = {}, makeAnimal = function(S0, r, role, pos)
+    local a = mk(0x9100 + #madeA * 0x100, 900 + #madeA, 0, pos.X, pos.Y, role); a.Tasks = {}; a.setTask = function(self, rec) self.Tasks = { rec } end
+    madeA[#madeA + 1] = { u = a, r = r, role = role }; S.eng.unitArr[#S.eng.unitArr + 1] = a
+    return a
+  end }
+  fv("526:150000,90000,40:157500,101300,10:-780,0:97,93200,77600:150700,90000,40,12")
+  fv("526:149610,90000,40:157500,101300,10:-780,0:97,93200,77600:150310,90000,40,12")
+  check(#lvMade == 1 and #madeA == 1 and madeA[1].r == regP and madeA[1].role == 12 and (function() for _, L in pairs(C.merch.lv or {}) do if L.an == madeA[1].u then return true end end; return false end)(),
+        "J: a host livestock merchant with his animal named: after 0.5 s his stand-in AND his animal (kind 12, in his building's region) made in the same line (" .. #lvMade .. " merchant(s), " .. #madeA .. " animal(s))")
+  fv("526:149220,90000,40:157500,101300,10:-780,0:97,93200,77600:149920,90000,40,12")
+  check(#lvMade == 1 and #madeA == 1, "J: and no second animal at the next line")
+  check(C.merch.leadPending(12, regP, S) == false, "J: the facts module is no longer held for him (his stand-in is made)")
+  C.facts = keepFacts
 end
 -- ================================================================ H  (82b) the minute line compares like with like
 -- The session check l82b: the friend's minute line said "livestock merchants 1 / 0 ... DIFFERENT" against the host's

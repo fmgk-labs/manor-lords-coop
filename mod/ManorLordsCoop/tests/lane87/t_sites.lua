@@ -174,6 +174,7 @@ do
   -- the finish: the game takes the goods and marks it finished in one tick
   sent = {}; site.Inventory = {}; site.Data.constructed = true; T = T + 1.0; pass1()
   check(entry(sk) == sk .. "|17=0,cn=1", "host: the pass that sees it finished: the goods after the finish and cn=1 in ONE entry (" .. tostring(entry(sk)) .. ")")
+  check(F.t.lv == -1e9, "host (lane 87, the house level): the building's level line goes out in the next tick, not up to 2 s later (F.t.lv " .. tostring(F.t.lv) .. ")")
   sent = {}; T = T + 1.0; pass1()
   check(#sent == 0, "host: cn=1 once")
   F.keyframe(); sent = {}; T = T + 1.0; pass1()

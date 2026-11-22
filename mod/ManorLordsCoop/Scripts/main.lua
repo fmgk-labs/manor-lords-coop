@@ -60,6 +60,8 @@ if load("coop_guard.lua") and _G.COOP_GUARD and _G.COOP_GUARD.check then
 end
 
 if not load("coop.lua") then return end
+-- (lane 86) the rule for walking a game list over several ticks (Coop.walk), before the modules that walk one
+do local t = io.open(scripts .. "/coop_walk.lua", "r"); if t then t:close(); load("coop_walk.lua") end end
 -- optional modules: present in a full install, absent in a core-only test
 -- coop_x_*.lua: actions added per area in their own files (they use the town module's api and load after it)
 for _, m in ipairs({ "coop_town.lua", "coop_world.lua", "coop_join.lua", "coop_realm.lua", "coop_patch.lua", "coop_snap.lua", "coop_sites.lua", "coop_ui.lua", "coop_steam.lua", "coop_session.lua", "coop_focus.lua",

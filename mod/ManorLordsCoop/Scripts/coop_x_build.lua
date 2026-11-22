@@ -126,6 +126,12 @@ end
 --   PLAN <manor> <type,x,y,z,yaw>
 local function checkPlan(S, Pd, h, waited)
   if valid(h) and h.requestBuild and waited < 3.0 then return nil end
+  -- (lane 88, round 13) the helper took the request (its flag cleared) but the part can come a tick later, as a
+  -- building did in l88ap: looked for each tick up to cfg.buildSeen s, before the helper leaves planning mode
+  if valid(h) and not h.requestBuild and valid(Pd.m) and T.lateWait then
+    local seen = bpAt(Pd.m, Pd.e.x, Pd.e.y, 60) ~= nil or #Pd.m.blueprints > Pd.n0
+    if T.lateWait(S, Pd, seen) then return nil end
+  end
   if not valid(h) then return "helper gone" end
   local timedOut = h.requestBuild == true
   if timedOut then h.requestBuild = false end

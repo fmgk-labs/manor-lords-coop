@@ -1,11 +1,11 @@
 # Known issues and limitations
 
-Manor Lords Co-op **0.2.7** (beta for testing with friends). Game version **0.8.117** only.
+Manor Lords Co-op **0.2.8** (beta for testing with friends). Game version **0.8.117** only.
 
-Checked against the project's test records on 2026-11-20. Every number here comes from a recorded test run.
+Checked against the project's test records on 2026-11-21. Every number here comes from a recorded test run.
 Where nothing was run, this page says "never tested".
 
-**0.2.7 was tested on test copies** (two or three copies of the game on one PC) by the lead and helpers. It was not tested over real Steam between two PCs.
+**0.2.8 was tested on test copies** (two or three copies of the game on one PC) by the lead and helpers. It was not tested over real Steam between two PCs.
 
 ## How to read this page
 
@@ -211,6 +211,13 @@ The mod carries these, but nobody clicked them in the game on two copies. The ow
 - **Basis:** helper's runs on test copies. Cause not proven; 0.2.7 adds two safeguards (a villager is never handed a tree that was just removed; a friend leaves trees under a new host site for its own placement of that site).
 - **Workaround:** the friend joins again. **Report** it with the Co-op menu's bug report.
 
+### F8. One frame of about 4 seconds on the host (0.2.8)
+
+- **You see:** the host's game stands still for about 4 seconds once.
+- **Numbers:** seen once, in one helper's test session; most of that frame was spent in the visit-mode part of the mod. Not seen in the lead's session checks.
+- **Basis:** helper's run on test copies. Being worked on.
+- **Workaround:** none needed; the game goes on by itself.
+
 ## G. Smaller open items
 
 ### G1. Region grant into storage, and livestock goods
@@ -376,8 +383,7 @@ The mod carries these, but nobody clicked them in the game on two copies. The ow
 - **You see (0.2.6 and before):** when a rival lord orders an animal, the host sees a merchant walk from the map's edge to the rival's town (about 100 s at speed 4), with the animal he brings walking beside him. A friend does not see that man, and sees the animal already standing at the rival's stable.
 - **In 0.2.7:** a friend shows him about 2 s after he appears on the host, walking the same way, and takes him out within a second after the host's is gone. The animal walks beside him as on the host. Nothing is ordered, paid or delivered on the friend's copy.
 - **Numbers (0.2.7's livestock code, one test run with one rival order):** the merchant: after his first 10 s, at speed 4 median 0.2 m from the host's at the same moment (90 % 0.5 m, 3 of 126 readings over 3 m, largest 4.4 m); at speed 8 median 0.8 m (90 % 1.4 m, 1 of 103 over 3 m, largest 4.8 m). By the 3-second measure (the nearest place the host's had in the last 3 s) never over 2.6 m. In his first 4 s he is up to 11 m behind (he stands while his way is found). The animal: during the walk median 1.5 m from the host's (90 % 2.3 m, 3 of 334 readings over 3 m, largest 4.6 m).
-- **Still different:** in the merchant's first seconds he can be up to about 8 m from the host's for a moment (once in four test merchants; by the 3-second measure never over 2.6 m). The animal after its delivery: up to about 9 m for its first 2 s while the host's turns to its stable. A friend's ox walks a little slower than the host's and is moved up about once a second.
-- **After a friend's long load:** a friend shows the save's merchants until it has caught up with what the host sent meanwhile (about 1.5 to 2.5 s after that on a fast PC; 6 s once on a busy one).
+- **Still different (the version after 0.2.7; test runs lvE9 to lvE11, measured against the host's place as sent):** the animal he leads is within 3 m by the 3-second measure in 355 to 365 of about 370 readings a walk; the rest are short runs of under a second, up to 7.4 m (0.2.7: 8 of 361, up to 6 m). After the delivery, the animal walking to its stable is within 3 m at every reading (0.2.7: 8 of 165 over, up to 7.2 m).
 - **A player's own order:** each copy's game makes its own merchant and animal; one test order (oxen, through the stable's panel): the friend's merchant came 0.01 s after the host's, median 0.2 m from it (4 of 535 readings over 3 m by the 3-second measure, largest 4.1 m). The ox itself was not measured.
 - **Basis:** helper's runs on test copies (lane 82, runs lvB1 and lvD1). One pair of screenshots with the same view (an earlier build of 0.2.7, before the animal was added) shows a figure drawn at the merchant's place on both copies; it is a few pixels in a small test window. No picture yet shows the animal beside him on a friend.
 - **Workaround:** none needed; nothing is counted wrong.
@@ -395,20 +401,21 @@ The mod carries these, but nobody clicked them in the game on two copies. The ow
 - **Basis:** helper's runs on test copies, scripts only. Needs a real mouse.
 - **Workaround:** none known. **Report** a tooltip row on a friend that the host lacks.
 
-### G26. A house can lack small pieces on a friend while it is being upgraded (0.2.7)
+### G26. A house can lack small pieces on a friend while it is being upgraded (0.2.7; changed in 0.2.8)
 
 - **You see:** on a friend, a house (often in another lord's town, often just after it was upgraded) can lack a door, stairs, hay bales, stones or grass at its foot that the host's copy of the same house shows.
 - **Numbers:** in the check's drawn-parts comparison, 1 to 5 of 20 to 32 buildings a pause have a piece only on the host; one upgraded cottage lacked 25 pieces (3 doors, stairs, bales, a bag, stones, grass, 9 ground pieces) in two sessions in a row. Cause found for a door on one house: where a friend shows the host's house part instead of its own, it draws only the part's main mesh, so a door fixed to that part as a second mesh is left out. The upgraded cottage is likely the same, together with ground pieces the mod does not copy on purpose (not looked at piece by piece).
 - **0.2.7:** a friend now draws a house part's other pieces (doors included) with it, and a door's or a tool's turn is no longer compared (it swings by itself on each copy). In the last checks 0 buildings differed in all three phases. Left: while a house's artisan upgrade is under way, a friend can draw only some of its pieces (seen at one house: 28 pieces on the host, 4 on the friend); after the upgrade both match.
 - **Basis:** helper's runs on test copies (lane 83: sessions l83r3b, l83r3c, l83r4a; run 21 read one house actor by actor; lane 87: sessions l87e, l87f, l87g). Being worked on. No screenshot shows it yet: at the test views a door is a few pixels.
+- **0.2.8:** a friend carries out each building's plan in one step, and a building that changes its type at an upgrade's start keeps being read. In the last checks drawn parts were 0 different in all three phases. Left: a market stall's hidden part list differs (each copy's game picks its own); what is drawn is the same.
 - **Workaround:** none. Nothing is counted wrong; it is only what is drawn.
 
-### G27. A friend a day behind while the game is paused at a day change (0.2.7)
+### G27. A friend a day behind while the game is paused at a day change (0.2.7; fixed in 0.2.8)
 
 - **You see:** the game is paused right as a new day starts. On a friend the date and the region panel's day labels can show the day before, as long as the pause lasts. They catch up when the game goes on.
 - **Numbers:** a friend's day normally follows the host's 0.39 to 0.61 s later; a pause inside that moment keeps the friend on the old day. Seen once in the lead's release checks (host day 294, friend 293).
-- **Basis:** lead's run on test copies. Being worked on.
-- **Workaround:** unpause for a moment.
+- **Basis:** lead's run on test copies. **0.2.8:** a friend takes the host's new day while paused too (helper's runs).
+- **Workaround:** none needed.
 
 ### G28. Plots, markets, roads and moves on ground the host has just built on (0.2.7)
 
@@ -444,12 +451,12 @@ The mod carries these, but nobody clicked them in the game on two copies. The ow
 - **Basis:** helper's runs on test copies. **0.2.7:** the leftover squad of a failed camp is removed at once, and short-lived rival squads leave a friend 0.4 to 0.9 s after the host's (before: 4.1 to 4.5 s). The failed camp cannot be made on purpose, so that part is proven by a desk test only.
 - **Workaround:** none needed.
 
-### G33. Felled trees and logs on the ground can be a few seconds late on a friend (0.2.7)
+### G33. Felled trees and logs on the ground can be a few seconds late on a friend (0.2.7; fixed in 0.2.8)
 
 - **You see:** a felled tree, or the logs beside it, can appear or go on a friend a few seconds after the host, or a friend's woodcutter can fell a tree a moment before the host's does.
 - **Numbers:** in session checks 74 to 147 readings past 3 s and 2 to 3 the host never had, out of many thousands; most within a few seconds.
-- **Basis:** helper's runs on test copies. Being worked on (the game makes a felled tree only at a woodcutter's stroke, so the fix is in the mod's native part).
-- **Workaround:** none needed; it catches up by itself.
+- **Basis:** helper's runs on test copies. **0.2.8:** a friend's game no longer fells, takes from or regrows trees, berries, mushrooms, fish or stone by itself; it shows the host's amounts. In the lead's last five session checks: 0 readings past 3 s.
+- **Workaround:** none needed.
 
 ### G34. The foreign market's supply list for a moment on a friend (0.2.7)
 
@@ -461,6 +468,38 @@ The mod carries these, but nobody clicked them in the game on two copies. The ow
 ### G35. Roads and moves over a host building stay on both copies (0.2.7)
 
 - See G28. Both copies stay the same, so nothing differs between players; it is an overlap the game would not allow one player to make.
+
+### G36. After a friend's long load, it shows the save until it has caught up (a limit of the core)
+
+- **You see:** when a friend's load takes long (a slow PC, or a big town), the friend first works through every line the host sent while it loaded. Until then it shows the town as the save had it: for merchants, the save's merchants and places.
+- **Numbers (test runs, lane 82):** loads of 9 to 10 s (rich save, speed 8): the host's merchants shown 1.5 to 2.2 s after the load. Loads held 50 s on purpose (3 times): 52 to 53 s after the load, of which the friend caught up 1.3 to 2.4 s after the hold ended (that catch-up took one frame of 1.4 to 2.0 s). One real 61 s load on a busy PC (8 game copies at once): 12.6 s, of which 6 s were the catch-up.
+- **Basis:** helper's runs on test copies (lvF1, lvF2, w15b). Older host lines are not used on purpose: they would show values the host had more than 3 s before.
+- **Workaround:** none needed; it settles by itself.
+
+### G37. Hand carts right after a friend joins (0.2.8)
+
+- **You see:** in the first seconds after a friend joins, a villager carrying a hand cart on the host can be shown without it on the friend for a few seconds. Later, a friend's carrier can take a cart about 1.7 s after the host's.
+- **Numbers:** twice in test runs, 3.6 and 5.5 s past the 3 s bar, both just after a join.
+- **Basis:** helper's runs on test copies. Being worked on.
+- **Workaround:** none needed; it catches up by itself.
+
+### G38. Moving a family to another workplace on a friend (0.2.8)
+
+- **You see:** nothing in normal play. After a friend presses a family's move button, the free market stall places in that town are held for up to 90 s; a host's new stall there in that time shows on the friend a moment later.
+- **Basis:** helper's runs on test copies, with real clicks (the game has no cancel for that button).
+- **Workaround:** none needed.
+
+### G39. Which animal lives in which building, after a friend's own loss (0.2.8)
+
+- **You see:** after a friend's game lost an animal by itself (the mod then makes a stand-in), the number of animals in each building matches the host, but a different animal of the same kind can stand in a building.
+- **Basis:** helper's runs on test copies. Being worked on.
+- **Workaround:** none needed; counts and goods match.
+
+### G40. Units the host makes in one moment can reach a friend in two steps (0.2.8)
+
+- **You see:** nothing in normal play. A friend's hidden unit count can show a number between two of the host's for under a second, for example when an army and two other units are made in the same moment.
+- **Basis:** helper's runs on test copies. Being worked on.
+- **Workaround:** none needed.
 
 ---
 

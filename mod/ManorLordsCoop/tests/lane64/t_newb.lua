@@ -153,5 +153,87 @@ CH = { [site9.GetAddress()] = true }; sent = {}; T = T + 0.02; hostFast(S, T)
 check(all():find("91@9232,7438!|", 1, true) and all():find("cn=0", 1, true) and all():find("wq=1056964608", 1, true) and all():find("bp=3", 1, true),
   "host, lane 87's bar on: the new site's first line has cn=0, the tick's work fraction and its priority (" .. all() .. ")")
 Coop.values = nil; F.on.bar = false
+-- 10. (item 2) the people module hands its new site over in the tick it makes it (F.newHere): the host's line came first,
+--     the priority is written in that call, before any native record of the site
+setup("friend")
+hostLine("91@9265,7493!|bp=1")
+local made = newOne(91, 92650, 74930, rival, 4)
+local r10 = F.newHere(made)
+check(r10 == true and made.buildPriority == 1 and F.idx.map["91@9265,7493"] and (F.stats.newHere or 0) == 1, "friend: the site handed over as it is made: the host's priority 1 at once, no native record needed (" .. tostring(made.buildPriority) .. ")")
+CH = { [made.GetAddress()] = true }; T = T + 0.02; friendTick(S, T)
+check((F.stats.newFriend or 0) == 1 and #F.idx.list == 7, "... and its native record after it adds no second entry")
+-- 11. no host line yet: in the list, nothing written; the line then: written in its tick
+setup("friend")
+local made2 = newOne(93, 92490, 74030, rival, 4)
+check(F.newHere(made2) == false and F.idx.map["93@9249,7403"] and made2.buildPriority == 4, "friend: handed over before the host's line: in the list, nothing to write yet")
+hostLine("93@9249,7403!|bp=1"); T = T + 0.01; friendFast(T)
+check(made2.buildPriority == 1, "... the host's line then: written in its tick (" .. tostring(made2.buildPriority) .. ")")
+-- 12. the host: newHere does nothing there; the switch off: nothing
+setup("host")
+local made3 = newOne(91, 92000, 74000, rival, 2)
+check(F.newHere(made3) == false and F.idx.map["91@9200,7400"] == nil, "host: F.newHere does nothing (the host has its fast path)")
+setup("friend"); F.on.newHere = false
+local made4 = newOne(91, 92000, 74000, rival, 4); hostLine("91@9200,7400!|bp=2")
+check(F.newHere(made4) == false and made4.buildPriority == 4, "Coop.facts.on.newHere = false: nothing at once")
+F.on.newHere = nil
+-- 13. (item 2, l64d10) a building the game itself made (a house lot's plot piece), no make job and no native record yet:
+--     the list's new tail is read in the tick it came; the host's line held already: written in that tick
+setup("friend"); F.tailN = nil
+T = T + 0.02; friendTick(S, T)                                    -- the list's length seen once
+hostLine("93@9260,7421!|bp=1")
+local piece = building(93, 92600, 74210, rival, true, 4); arr[#arr + 1] = piece    -- (no native record: not in recs)
+T = T + 0.02; friendTick(S, T)
+check(F.idx.map["93@9260,7421"] and piece.buildPriority == 1 and (F.stats.newTail or 0) == 1, "friend: a building the game made, read from the list's new tail: the host's priority 1 in that tick (" .. tostring(piece.buildPriority) .. ")")
+setup("friend"); F.tailN = nil; F.on.newTail = false
+T = T + 0.02; friendTick(S, T); hostLine("93@9260,7421!|bp=1")
+local piece2 = building(93, 92600, 74210, rival, true, 4); arr[#arr + 1] = piece2
+T = T + 0.02; friendTick(S, T)
+check(piece2.buildPriority == 4, "Coop.facts.on.newTail = false: not read from the tail")
+F.on.newTail = nil
+-- 14. (item 2's residue after 0.2.7, l64d11's 93@9265,7493) a building the game made in the tick another left the list:
+--     the length did not grow; the list's last entries are looked at in every tick, so it is taken in that tick
+setup("friend"); F.tailN = nil
+T = T + 0.02; friendTick(S, T)
+hostLine("93@9265,7493!|bp=1")
+local gone14 = table.remove(arr, 1); if gone14 then gone14.IsValid = function() return false end end
+local piece14 = building(93, 92650, 74930, rival, true, 4); arr[#arr + 1] = piece14
+T = T + 0.02; friendTick(S, T)
+check(F.idx.map["93@9265,7493"] and piece14.buildPriority == 1, "friend: a new building in the tick another left (the length the same): read from the list's last entries, the host's priority 1 in that tick (" .. tostring(piece14.buildPriority) .. ")")
+local n14 = F.stats.newTail or 0; T = T + 0.02; friendTick(S, T); T = T + 0.02; friendTick(S, T)
+check((F.stats.newTail or 0) == n14, "... and the same entries looked at again add nothing")
+setup("friend"); F.tailN = nil; F.on.tailEvery = false
+T = T + 0.02; friendTick(S, T); hostLine("93@9265,7493!|bp=1")
+local gone15 = table.remove(arr, 1); if gone15 then gone15.IsValid = function() return false end end
+local piece15 = building(93, 92650, 74930, rival, true, 4); arr[#arr + 1] = piece15
+T = T + 0.02; friendTick(S, T)
+check(piece15.buildPriority == 4, "Coop.facts.on.tailEvery = false: only when the length grew, as before")
+F.on.tailEvery = nil
+-- 15. (item 2's residue, step 2: sitting l64d12) a plot piece the game makes WHILE the facts tick writes a house's own
+--     values (after the tick's first look at the list's end): looked at again after the tick's writes, it gets the
+--     host's priority in that same tick
+setup("friend"); F.tailN = nil
+T = T + 0.02; friendTick(S, T)
+hostLine("3@8981,7789!|bp=2"); hostLine("93@9260,7421!|bp=1")
+local piece15 = building(93, 92600, 74210, rival, true, 4)
+local house15 = building(3, 89810, 77890, rival, true, 4)
+local store15 = { buildPriority = rawget(house15, 'buildPriority') }; house15.buildPriority = nil
+setmetatable(house15, { __index = store15, __newindex = function(t, k, v) if k == 'buildPriority' and not store15.spawned then store15.spawned = true; arr[#arr + 1] = piece15 end; store15[k] = v end })
+arr[#arr + 1] = house15
+T = T + 0.02; friendTick(S, T)
+check(house15.buildPriority == 2 and F.idx.map["93@9260,7421"] and piece15.buildPriority == 1 and (F.stats.tailAgain or 0) == 1,
+  "friend: a piece the game makes while this tick writes a house: looked at again after the writes, the host's priority 1 in that tick (" .. tostring(piece15.buildPriority) .. ")")
+setup("friend"); F.tailN = nil; F.on.tailAgain = false
+T = T + 0.02; friendTick(S, T)
+hostLine("3@8981,7789!|bp=2"); hostLine("93@9260,7421!|bp=1")
+local piece16 = building(93, 92600, 74210, rival, true, 4)
+local house16 = building(3, 89810, 77890, rival, true, 4)
+local store16 = { buildPriority = rawget(house16, 'buildPriority') }; house16.buildPriority = nil
+setmetatable(house16, { __index = store16, __newindex = function(t, k, v) if k == 'buildPriority' and not store16.spawned then store16.spawned = true; arr[#arr + 1] = piece16 end; store16[k] = v end })
+arr[#arr + 1] = house16
+T = T + 0.02; friendTick(S, T)
+local p16 = piece16.buildPriority
+T = T + 0.02; friendTick(S, T)
+check(p16 == 4 and piece16.buildPriority == 1, "Coop.facts.on.tailAgain = false: as before, the piece waits for the next tick (4, then " .. tostring(piece16.buildPriority) .. ")")
+F.on.tailAgain = nil
 print(string.format("RESULT: %d passed, %d failed", pass, fail))
 return fail == 0

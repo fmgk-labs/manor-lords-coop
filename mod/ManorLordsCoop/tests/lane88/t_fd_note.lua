@@ -120,6 +120,30 @@ hostRun(false)
 local readsB = observations()[id]
 local okB, pastB, foreignB = judge(readsB)
 ok(foreignB == true, "without the note the same reading is a value the host never had (the fault the lead's runs counted)")
+-- (round 11) the rr section kept by the ground module's notes (W.proofNoteWorld, its own scan): not read by the rounds,
+-- each note dated and sent to a friend's watch of the row; the rounds' end-of-round "not found" does not touch it
+do
+  S.worlds = S.worlds + 1; S.role = "host"; rows, sent = {}, {}; t = 200
+  Coop.world.prepare(S); Coop.world.me = lord.GetAddress(); Coop.world.day = 372
+  Coop.world.cfg.proof = true
+  local rid = "rr~Resource_Stone_C~count"
+  local asked = false
+  for i = 0, 80 do
+    t = 200 + i * 0.05
+    if not asked and t >= 202.0 then asked = true; mod.onMessage(S, "friend1", "W", { "1", tostring(t), "W", "WATCH", "372", rid }) end
+    if i % 10 == 0 then Coop.world.proofNoteWorld("rr", "Resource_Stone_C", (t < 202.6) and "7" or "6") end   -- the ground module's look every 0.5 s
+    check.tick(S)
+  end
+  local Pr = Coop.world.wd.proof
+  local inRounds = false; for _, x in ipairs(Pr.secs.world) do if x == "rr" then inRounds = true end end
+  ok(not inRounds and Pr.secOn.rr == true, "rr is kept by notes only: the rounds do not read it (cfg.proofNoted)")
+  local h = Pr.hist["rr~Resource_Stone_C"]
+  local falseRows, seen = 0, false; for i = h.i, h.n do if h.v[i] then seen = true elseif seen then falseRows = falseRows + 1 end end   -- (before its first note: "not there", as for every new row)
+  ok(h and h.n - h.i + 1 >= 8 and falseRows == 0, "every note kept, none turned into \"not found\" by a round's end (" .. (h and (h.n - h.i + 1) or 0) .. " reads)")
+  local by = observations()[rid] or {}
+  local saw6 = false; for _, r in ipairs(by) do if r.v == "6" then saw6 = true end end
+  ok(saw6, "a note after the friend named the row goes to its watch (W OBS)")
+end
 Coop.world.cfg.proof = false
 ok(Coop.world.proofNote(garden, nil, "fd") == false, "with the proof off no note is taken (players' builds)")
 print(string.format("ALL %d PASS", pass))

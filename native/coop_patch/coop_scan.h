@@ -43,7 +43,7 @@ typedef struct {
 } sig_def;
 
 /* Indexes used by the DLL. Keep the order: entries first (the patches point at them). */
-enum { S_TSR = 0, S_REFORM, S_P1, S_P2, S_P3A, S_P3B, S_NF1, S_NF2, S_JG /* lane 19 */, S_NT /* lane 66 */, S_NM /* lane 64, round 5 */, S_FINISH, S_BURN, S_FIREOUT, S_RECOUNT, S_REFRESH, S_ADDINV,
+enum { S_TSR = 0, S_REFORM, S_P1, S_P2, S_P3A, S_P3B, S_NF1, S_NF2, S_JG /* lane 19 */, S_NT /* lane 66 */, S_NM /* lane 64, round 5 */, S_MD /* lane 83 (MKTHOLD) */, S_NB /* lane 83 (NOBURN) */, S_FINISH, S_BURN, S_FIREOUT, S_RECOUNT, S_REFRESH, S_ADDINV,
        S_ADDLIST /* lane 22 */, S_NOTIFY, S_TS1, S_TS2, S_TS3, S_TS4, S_TS5, S_TS6,
        S_CURSOR /* lane 26 */, S_LMBDOWN, S_LMBUP, S_RMBDOWN, S_RMBUP /* lane 26 */,
        S_CHOOSE /* lane 23 */,
@@ -71,10 +71,14 @@ enum { S_TSR = 0, S_REFORM, S_P1, S_P2, S_P3A, S_P3B, S_NF1, S_NF2, S_JG /* lane
        S_MRDAY /* lane 71 (MROLL) */, S_MRACC /* lane 71 */,
        S_GROWMK /* lane 71 (FAMROLL) */, S_SICKROLL /* lane 71 */,
        S_MERCROLL /* lane 87 (NOROLL) */, S_SITEPROG /* lane 87 (BARNAN) */,
-       S_TADD1 /* lane 83 (TRK: the tracker's two time adds) */, S_TADD2 /* lane 83 */, S_DLL_COUNT };
+       S_TADD1 /* lane 83 (TRK: the tracker's two time adds) */, S_TADD2 /* lane 83 */,
+       S_MKTADD /* lane 83 (MKTHOLD) */, S_MKTDRIFT /* lane 83 */,
+       S_FELLTREE /* lane 88, round 8 (FELL NOW) */, S_FORESTEDGE, S_FALLSITE /* lane 88 */,
+       S_TAKEANY /* lane 88, round 9 (AMT) */, S_REGROW10, S_REGROWDAY, S_STORCACHE /* lane 88 */,
+       S_TLADD /* lane 83 (TLHOLD) */, S_UNEQALL /* lane 88, round 13 (KEEPCART) */, S_CONVPART, S_FOLLOWOX, S_FOLLOWGD, S_RETPART, S_DLL_COUNT };
 #define HOLD_GATES 10                   /* lane 31: S_HAPPR .. S_HPREM and S_HPRMALL are hooked at their entry; S_HWMON is a store site; lane 36: S_HEMIG */
 #define TOTALS_SITES 6
-#define S_PATCH_LAST S_NM      /* the patch sites are S_P1..S_PATCH_LAST */
+#define S_PATCH_LAST S_NB      /* the patch sites are S_P1..S_PATCH_LAST */
 
 static const sig_def SIGS[] = {
     /* report 5 / sigs5 "FUNCTION ENTRY": TriggerSquadRetreat(USquadComponent*, int handle), void */
@@ -143,6 +147,29 @@ static const sig_def SIGS[] = {
     { "NM", "no own mourning count (the engine's daily routine)",
       "48 8B 11 8B 82 20 0F 00 00 85 C0 7E 08 FF C8 89 82 20 0F 00 00 48 83 C1 08 49 3B C8 75 E2",
       K_FIXED, 11, 2, {0x7E, 0x08}, {0xEB, 0x08}, -1, 0x4d78350, 1 },
+    /* ---- lane 83 (MKTHOLD): the temporal component's day block calls 4c9b4a0 (engine rcx, bool dl) with dl = 1:
+     * every entry of the foreign market's supply (engine +1400h) drifts toward 500 by a step of its own distance (no
+     * random number), then the price factors (+1420h) are recomputed from the list. It runs in the block that also
+     * rolls next month's drought (5 drifts in about 160 days of run 30): each copy drifts at its own day change of that
+     * day; a friend's comes after the host's, so when the host's new list is already in, the friend drifts it a
+     * second time: a list the host never had until the next write (l83r10a, days 364 and 395). "mov dl,1" becomes
+     * "mov dl,0" on a friend: no drift of its own; the factors are still recomputed. The only other caller (4c8d607,
+     * after a trade) passes 0 already. Design: research/2026-11-10-game-probe/lanes/lane_s21_83/design_mkthold.txt. */
+    { "MD", "no own market drift (the day block's supply drift)",
+      "4D 8D B7 A0 00 00 00 B2 01 49 8B 0E E8",
+      K_FIXED, 8, 1, {0x01}, {0x00}, -1, 0x4d7897b, 1 },
+    /* ---- lane 83 (NOBURN): the day routine's fuel burn. For each building with refueled (+E72h) = 1 whose refuel day
+     * comes today (+168h equals min(refuelDay, the month's days)), a house or a workplace that needs fuel, it calls
+     * 4d4c2e0 (building, dl = 1): with firewood (0Dh) or D8h in the inventory it takes one off, sets refueled = 1 and
+     * refuelDay = today and warms the families; with none it sets refueled = 0. A friend's inventory is the host's,
+     * whose own burn took the fuel 0.2-1.8 s before: its burn found none and showed refueled 0 against the host's 1
+     * (hv's only never-had field, l83r9a-r11a; run 32). On a friend the call becomes "jmp +3" (EB 03 over the E8 and
+     * its rel32's first byte): refueled, refuelDay, the fuel and the families' cold are the host's (the facts module).
+     * The pattern holds the call's rel32, so its target is pinned. The villager's delivery burn (4dcb332) stays.
+     * Design: research/2026-11-10-game-probe/lanes/lane_s21_83/design_noburn.txt. */
+    { "NB", "no own fuel burn at the day change (the day routine's burn)",
+      "48 8B CB E8 ?? ?? ?? ?? 84 C0 75 11 38 83 00 07 00 00 75 13 83 BB 30 10 00 00 00 7E 0A B2 01 48 8B CB E8 5F 46 FD FF",
+      K_FIXED, 34, 2, {0xE8, 0x5F}, {0xEB, 0x03}, -1, 0x4d77c5a, 1 },
     /* lanes\lane_w\report_W.txt answer 1: finishConstruction(SMBuildingMaster*), called by the builder's hammer
      * handler 4dc5270 and the async construction callback 4cbdb1e */
     { "FINISH", "finishConstruction entry",
@@ -669,6 +696,73 @@ static const sig_def SIGS[] = {
     { "TADD2", "the production tracker's time add for a unit (hooked by TRKHOLD ON)",
       "41 80 B9 B0 0A 00 00 05 44 0F B6 C2 48 8B 91 20 01 00 00 4C 8B D9 48 63 81 28 01 00 00 75 ?? 4C 8D 04 40 49 C1 E0 04 4C 03 C2 49 3B D0 0F 84 ?? ?? ?? ?? 80 7A 18 07",
       K_ENTRY, -1, 0, {0}, {0}, -1, 0x4bcf7f0, 1 },
+    /* ---- lane 83 (MKTHOLD): 4c85900 (engine rcx, rdx -> { int good, int delta }) adds a trade's delta to a good's
+     * entry of the foreign market supply (+1400h) or appends one, then marks the property changed; void, 7 callers.
+     * Its first instruction (5 bytes) is moved into a stub by MKTHOLD ON. 4c9b4a0 (engine rcx, bool dl): with dl the
+     * month block's drift of every entry toward 500; always the price factors (+1420h) from the list (called by
+     * MKTHOLD FACTORS with dl = 0). Design: research/2026-11-10-game-probe/lanes/lane_s21_83/design_mkthold.txt. */
+    { "MKTADD", "the foreign market supply's add for a trade (hooked by MKTHOLD ON)",
+      "48 89 5C 24 20 57 48 83 EC 20 8B 3A 48 8D 99 00 14 00 00 48 89 6C 24 30 8B 6A 04 48 89 74 24 38 48 8B F1 85",
+      K_ENTRY, -1, 0, {0}, {0}, -1, 0x4c85900, 1 },
+    { "MKTDRIFT", "the foreign market's drift and price factors (called by MKTHOLD FACTORS)",
+      "4C 8B DC 49 89 5B 08 49 89 6B 18 49 89 73 20 57 48 81 EC A0 00 00 00 48 8B E9 84 D2",
+      K_ENTRY, -1, 0, {0}, {0}, -1, 0x4c9b4a0, 1 },
+    /* ---- lane 88, round 8 (FELL NOW; research\2026-11-10-game-probe\lanes\lane_s21_88\design_fell_now.txt, the read in
+     * fallread\). FELLTREE = the game's fall of a tree (4ceecf0: engine rcx, region rdx, record index r8d, unit r9 ->
+     * al): its entry through "movsxd rdi,[r13+E18h]" (the record count +CD8h at +73, the records +CD0h at +94).
+     * FORESTEDGE = the forest-edge swap the game runs after a fall (4c5a750: region rcx, place rdx = 3 doubles).
+     * FALLSITE = performHit's fall branch (4dc5c73: "comiss 0,[rec+18h]; jb"), trimmed to 127 bytes: its calls at +72
+     * and +122 must reach FELLTREE and FORESTEDGE (the DLL checks both). Never patched. */
+    { "FELLTREE", "the game's fall of a tree (entry; called by FELL NOW)",
+      "4C 8B DC 55 41 54 41 55 49 8D AB 58 FE FF FF 48 81 EC 90 02 00 00 48 8B 05 ?? ?? ?? ?? 48 33 C4 48 89 85 10 01 00 00 49 63 C0 4C 8B E2 89 44 24 40 4C 8B E9 4C 89 4C 24 70 48 89 54 24 78 45 85 C0 0F 88 ?? ?? ?? ?? 3B 82 D8 0C 00 00 0F 8D ?? ?? ?? ?? 49 89 5B E0 48 8D 0C 80 48 8B 82 D0 0C 00 00 49 89 7B D0 49 63 BD 18 0E 00 00",
+      K_ENTRY, -1, 0, {0}, {0}, -1, 0x4ceecf0, 1 },
+    { "FORESTEDGE", "the forest-edge swap after a fall (entry; called by FELL NOW when asked)",
+      "4C 8B DC 55 53 49 8D AB E8 FE FF FF 48 81 EC 08 02 00 00 48 8B 05 ?? ?? ?? ?? 48 33 C4 48 89 45 60 F2 0F 10 05 ?? ?? ?? ?? 49 89 73 10 49 89 7B 18 48 8B F9 4D 89 6B E8 4D 89 7B D8 45 33 FF",
+      K_ENTRY, -1, 0, {0}, {0}, -1, 0x4c5a750, 1 },
+    { "FALLSITE", "performHit's fall branch (its calls of FELLTREE and FORESTEDGE are checked by FELL NOW)",
+      "0F 2F 44 D0 18 0F 82 ?? ?? ?? ?? 49 8D 96 E8 04 00 00 49 8B CE E8 ?? ?? ?? ?? 49 8B 86 98 08 00 00 49 8B 9E 18 03 00 00 48 8B 88 98 00 00 00 48 81 C1 B8 02 00 00 48 8B 01 FF 50 10 4D 8B CE 44 8B C7 48 8B D0 48 8B CB E8 ?? ?? ?? ?? 84 C0 0F 84 ?? ?? ?? ?? 49 8B 86 98 08 00 00 48 8B 88 98 00 00 00 48 81 C1 B8 02 00 00 48 8B 01 FF 50 10 48 8B C8 49 8D 96 E8 04 00 00 E8 ?? ?? ?? ??",
+      K_ENTRY, -1, 0, {0}, {0}, -1, 0x4dc5c73, 1 },
+    /* ---- lane 88, round 9 (AMT; research/2026-11-10-game-probe/lanes/lane_s21_88/design_amount_hold.txt, the read in amtread/).
+     * TAKE = the unit's take (inside 4dc93a0, from 4dc990c): "mov eax,[r15+308h]; test; jg take ... dec eax; mov [r15+308h],eax":
+     * the dec at +47 (wildcarded: found with the hold on or off). REGROW10 / REGROWDAY = the regrowth every 10 days (4d712b0)
+     * and the daily growth (4d74700) from their SECOND byte (the first is the one AMT HOLD writes). STORCACHE = Region::
+     * addBuildingToStorageCache (4c49280, called by AMT CACHE). */
+    { "TAKE", "the unit's take of a resource (its dec patched by AMT HOLD)",
+      "48 8B 86 98 08 00 00 4C 8B B8 C0 00 00 00 41 8B 87 08 03 00 00 ?? ?? ?? ?? C7 86 84 09 00 00 E7 03 00 00 E9 ?? ?? ?? ?? 49 8B 97 B8 02 00 00 ?? ?? 41 89 87 08 03 00 00 48 85 D2",
+      K_ENTRY, -1, 0, {0}, {0}, -1, 0x4dc990c, 1 },
+    { "REGROW10", "the regrowth every 10 days, from its second byte (its first patched by AMT HOLD)",
+      "8B DC 41 54 41 55 41 56 41 57 48 83 EC 58 48 8B 81 A0 00 00 00 4C 8B E9 44 0F B6 B9 78 01 00 00 4C 8B B0 E8 06 00 00 48 63 80 F0 06 00 00 4D 8D 24 C6 4D 3B F4 0F 84 ?? ?? ?? ??",
+      K_ENTRY, -1, 0, {0}, {0}, -1, 0x4d712b1, 1 },
+    { "REGROWDAY", "the daily growth, from its second byte (its first patched by AMT HOLD)",
+      "8B DC 55 56 41 56 48 83 EC 60 48 8B 81 A0 00 00 00 48 8B E9 48 8B B0 E8 06 00 00 48 63 80 F0 06 00 00 4C 8D 34 C6 49 3B F6 0F 84 ?? ?? ?? ?? 49 89 5B 08 49 89 7B 10",
+      K_ENTRY, -1, 0, {0}, {0}, -1, 0x4d74701, 1 },
+    { "STORCACHE", "Region::addBuildingToStorageCache (entry; called by AMT CACHE)",
+      "48 89 5C 24 18 48 89 54 24 10 48 89 4C 24 08 55 56 57 41 54 41 55 41 56 41 57 48 8B EC 48 83 EC 50 48 8B 99 E0 01 00 00 41 0F B6 F0 48 63 81 E8 01 00 00 4C 8B EA 4C 8B F1",
+      K_ENTRY, -1, 0, {0}, {0}, -1, 0x4c49280, 1 },
+    /* ---- lane 83 (TLHOLD): 4cd4080 (engine rcx; six arguments and more): one record onto the engine's trade log (+1440h,
+     * the oldest dropped at 1000); its 9 callers do not read its result. Its first 5 bytes are moved into a stub by
+     * TLHOLD ON (coop_tlhold.h): a friend's own trades no longer enter its log; the host's is carried. */
+    { "TLADD", "the trade log's add (hooked by TLHOLD ON)",
+      "48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 57 41 54 41 55 41 56 41 57 48 83 EC 20 81 B9 48 14 00 00 E8 03 00 00 48 8D 99 40 14 00 00",
+      K_ENTRY, -1, 0, {0}, {0}, -1, 0x4cd4080, 1 },
+    /* ---- lane 88, round 13 (KEEPCART; amtread/handcart_read.txt): UNEQALL = SMUnit::unequipAllTools (4e273d0, rcx = the
+     * unit; hooked by KEEPCART ON); the three self-start calls of it: the conversation partner's (in NewTask_Conversation
+     * 4dc22c0) and the ox guide's two (in 4e15ab0 and 4e11600). */
+    { "UNEQALL", "SMUnit::unequipAllTools (entry; hooked by KEEPCART ON)",
+      "40 53 48 83 EC 30 48 8B D9 48 8D 15 ?? ?? ?? ?? 48 8D 4C 24 20 E8 ?? ?? ?? ?? 48 8B 4C 24 20 48 85 C9 74 05 E8 ?? ?? ?? ?? 80 BB CC 07 00 00 00",
+      K_ENTRY, -1, 0, {0}, {0}, -1, 0x4e273d0, 1 },
+    { "CONVPART", "a conversation partner's unequipAllTools call (KEEPCART's self-start site)",
+      "48 8B CF E8 ?? ?? ?? ?? F2 0F 10 46 10 48 8D 55 A8 0F 10 16 44 88 B5 98 00 00 00 48 8B CF",
+      K_SITE, 3, 0, {0}, {0}, S_UNEQALL, 0x4dc2736, 1 },
+    { "FOLLOW_OX", "an ox guide's unequipAllTools call in 4e15ab0 (KEEPCART's self-start site)",
+      "83 BB A0 08 00 00 00 7E 0C 48 8B 83 98 08 00 00 80 38 0A 74 08 48 8B CF E8 ?? ?? ?? ?? 0F 10 93 E8 04 00 00 33 C0 C6 45 28 00",
+      K_SITE, 24, 0, {0}, {0}, S_UNEQALL, 0x4e15afd, 1 },
+    { "FOLLOW_GUIDE", "an ox guide's unequipAllTools call in 4e11600 (KEEPCART's self-start site)",
+      "48 3B 9F 30 03 00 00 74 07 48 89 9F 30 03 00 00 48 8B CF E8 ?? ?? ?? ?? 0F 10 93 E8 04 00 00 33 C0 C6 45 28 00",
+      K_SITE, 19, 0, {0}, {0}, S_UNEQALL, 0x4e117d6, 1 },
+    { "RETINUE_PARTNER", "a retinue member's conversation partner's unequipAllTools call in 4e148b0 (KEEPCART's self-start site)",
+      "49 8B CE E8 ?? ?? ?? ?? F2 0F 10 46 10 48 8D 55 B0 0F 10 16 88 9D A8 00 00 00",
+      K_SITE, 3, 0, {0}, {0}, S_UNEQALL, 0x4e14f9f, 1 },
 
     /* ---- below: only checked by the offline tool (sigs5.txt lists them; the DLL does not use them) ---- */
     { "ALT-A", "arrows pass avoidKilling=1 (updateProj)",

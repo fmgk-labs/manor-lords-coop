@@ -118,5 +118,11 @@ check(read("1 2 D 77 3") and m4.dead and m4.currentRegion == sel, "a line withou
 local n1 = unit(31, sel, "Hans"); local n2 = unit(32, sel, "Otto")
 setSquad({ n1, n2 })
 check(read("1 2 D 77 1 3.Otto hof") and n2.dead and not n1.dead and n2.currentRegion == hof, "a named man found by his mark (3.Otto) takes his own region (hof)")
+-- 4. (item 1) the death line names the host's unit ids sixth: kept by the body's address for the corpse rule's pairing
+local i1 = unit(41, sel, "")
+setSquad({ i1 })
+check(read("1 2 D 77 1 - wald 501") and i1.dead and C.bodyHostId and C.bodyHostId[i1.GetAddress()] == 501, "the line D 77 1 - wald 501: the man dies in wald and his body is kept as the host's 501")
+local i2 = unit(42, sel, ""); setSquad({ i2 })
+check(read("1 2 D 77 1") and i2.dead and C.bodyHostId[i2.GetAddress()] == nil, "a line without ids: nothing kept for that body")
 print(string.format("RESULT: %d passed, %d failed", pass, fail))
 return fail == 0

@@ -40,7 +40,7 @@
 #include <limits.h>
 #include "coop_scan.h"
 
-#define COOP_PATCH_VERSION "0.9.19"   /* 0.9.19 (lane 74, round 8; renumbered by the lead): PICK TIMBER 0 and PICK HANDCART 0 also drop the kept records (a new world, the module not ruling: no record of an old world is given); 0.9.18 (lane 83): TRK also skips a friend's own work-time adds (TADD1 4bcf780, TADD2 4bcf7f0: the time pie); 0.9.17 (lane 74, round 7; renumbered by the lead): HANDCART in PICK (a friend's villager takes a hand cart only on the host's word: PICK HANDCART); 0.9.16 (lane 87): BARNAN (a friend's site with no parts yet reads the game's own bar with no work done, not 0/0); 0.9.15 (lane 83): TRK (TRKHOLD ON|OFF: a friend's own production entries skipped, the host's carried; coop_trk.h); 0.9.14 (lane 87): NOROLL (a friend's own mercenary month roll returns at once; one call through on PASS for the realm module); 0.9.13 (lane 87): SITEHP takes a site of up to 1024 parts (was 64: every church, manor, tavern and large house was refused), HOLDX (the exact hold, the parts filled in list order), POLL by the fraction's bits, FILL (a site's parts full ahead of its finish); 0.9.12 (lane 74, round 3): OXCART in PICK (a friend's ox takes a timber cart only on the board's word: PICK OXEN, PICK TIMBER); 0.9.11 (lane 88): MERCCUT (a friend's mercenary offer count set to the host's); 0.9.10 (lane 64, round 5): NOMOURN (site NM: a friend's game no longer counts a home's mourning days itself); 0.9.9 (lane 83): the fertility history sends only the cells that differ (coop_hist.h); 0.9.8 (lane 76): GOODS pile rule (a new pile is not frozen at the game's first call; switch GOODS PILERULE); 0.9.7 (lane 71): COLLAPSE, SITEHP, MROLL, FAMROLL (coop_rolls.h); FIELD's audit puts the counted numbers back; status buffers 16 KB
+#define COOP_PATCH_VERSION "0.9.28"   /* 0.9.28 (lane 88, round 13; the lead may renumber): KEEPCART (a friend's carrier keeps its hand cart when its own game makes it a conversation partner; coop_keepcart.h); 0.9.27 (lane 83): TLHOLD (a friend's own trades no longer enter its trade screen's log; the host's is carried; coop_tlhold.h); 0.9.26 (lane 88, round 9; the lead's number, 0.9.25 is lane 87's stall bar): AMT HOLD (a friend's takes and regrowth change no amount on the ground; the host's are written) and AMT CACHE; 0.9.25 (lane 87): SITEHP keeps a site whose part list is still empty (a new site in its first tick: no data pointer, count 0); it was dropped as gone at its first poll, so the host read a site named in its first tick only at the next naming, 10 s later (l87i: a stall built in 3.4 s, never read), and a friend's hold was dropped the same way; 0.9.24 (lane 88, round 8; the lead's number, 0.9.23 is lane 83's NOBURN): FELL NOW (a friend's tree falls at the host's word by the game's own fall, FELLTREE, with no stroke); 0.9.23 (lane 83): NOBURN (site NB: a friend's game no longer burns a building's fuel at its own day change; refueled, refuelDay and the fuel are the host's); 0.9.22 (lane 83): MKTHOLD (a friend's game no longer changes the foreign market's supply itself: site MD, the month block's drift, and MKTADD, its own trades; FACTORS recomputes the price factors from the carried list; coop_mkt.h); 0.9.20 (lane 88, round 8): FELL HOLD (a friend's felling stroke wears no tree down; FELL fells it at the host's word; a 90 s lease); 0.9.19 (lane 74, round 8; renumbered by the lead): PICK TIMBER 0 and PICK HANDCART 0 also drop the kept records (a new world, the module not ruling: no record of an old world is given); 0.9.18 (lane 83): TRK also skips a friend's own work-time adds (TADD1 4bcf780, TADD2 4bcf7f0: the time pie); 0.9.17 (lane 74, round 7; renumbered by the lead): HANDCART in PICK (a friend's villager takes a hand cart only on the host's word: PICK HANDCART); 0.9.16 (lane 87): BARNAN (a friend's site with no parts yet reads the game's own bar with no work done, not 0/0); 0.9.15 (lane 83): TRK (TRKHOLD ON|OFF: a friend's own production entries skipped, the host's carried; coop_trk.h); 0.9.14 (lane 87): NOROLL (a friend's own mercenary month roll returns at once; one call through on PASS for the realm module); 0.9.13 (lane 87): SITEHP takes a site of up to 1024 parts (was 64: every church, manor, tavern and large house was refused), HOLDX (the exact hold, the parts filled in list order), POLL by the fraction's bits, FILL (a site's parts full ahead of its finish); 0.9.12 (lane 74, round 3): OXCART in PICK (a friend's ox takes a timber cart only on the board's word: PICK OXEN, PICK TIMBER); 0.9.11 (lane 88): MERCCUT (a friend's mercenary offer count set to the host's); 0.9.10 (lane 64, round 5): NOMOURN (site NM: a friend's game no longer counts a home's mourning days itself); 0.9.9 (lane 83): the fertility history sends only the cells that differ (coop_hist.h); 0.9.8 (lane 76): GOODS pile rule (a new pile is not frozen at the game's first call; switch GOODS PILERULE); 0.9.7 (lane 71): COLLAPSE, SITEHP, MROLL, FAMROLL (coop_rolls.h); FIELD's audit puts the counted numbers back; status buffers 16 KB
                                        * 0.9.6 (lane 72; lane 66 adds the NOLOG site LOGPOP, the event window): HIST items, TRYADD/MAPADD (test copies) */
 /* 0.9.5 (lane 64): NODEATH */
 /* 0.9.4 and before: 0.9.2 (lane 62): a bug report takes the Steam piece's log and status; 0.9.3 (lane 66, provisional): NOTHEFT, NOLOG
@@ -284,7 +284,14 @@ static void men_tick(void);
 static int guide_status(char *buf, size_t len);      /* lane 49: the GUIDE line */
 static int guide_scan(void);
 static int fell_status(char *buf, size_t len);       /* lane 54: the FELL line */
+static int fell_now_status(char *buf, size_t len);   /* lane 88, round 8: the FELLNOW line */
+static int amt_status(char *buf, size_t len);        /* lane 88, round 9: the AMT line */
+static void amt_off(const char *why);
+static void amt_tick(void);
+static void amt_scan(int known);
 static int fell_scan(void);
+static void fell_hold_off(const char *why);
+static void fell_hold_tick(void);          /* lane 88: FELL HOLD out (ALLOFF, the DLL off) */
 static int merc_status(char *buf, size_t len);       /* lane 88: the MERCCUT line */
 static int merc_scan(void);
 static int endhold_status(char *buf, size_t len);    /* lane 49, round four: the ENDHOLD line */
@@ -316,6 +323,15 @@ static int noroll_scan(void);
 static void noroll_off(const char *why);
 static void noroll_tick(void);
 static int barnan_status(char *buf, size_t len);     /* lane 87 (the bar's cure 2): the BARNAN line (coop_rolls.h) */
+static int mkt_status(char *buf, size_t len);        /* lane 83: the MKT line (coop_mkt.h) */
+static int tlhold_status(char *buf, size_t len);     /* lane 83: the TLHOLD line (coop_tlhold.h) */
+static int keepcart_status(char *buf, size_t len);   /* lane 88, round 13: the KEEPCART lines (coop_keepcart.h) */
+static int keepcart_scan(void);
+static void keepcart_off(const char *why, int clear);
+static int tlhold_scan(void);
+static void tlhold_off(const char *why);
+static int mkt_scan(void);
+static void mkt_off(const char *why);
 static int barnan_scan(void);
 static void barnan_off(const char *why);
 static int report_status(char *buf, size_t len);     /* lane 61: the REPORT line (coop_report.h) */
@@ -367,6 +383,8 @@ static int write_status(void)              /* lane 45: 0 = not written yet (only
     n += snap_status(buf + n, sizeof(buf) - (size_t)n);     /* lane 47 */
     n += guide_status(buf + n, sizeof(buf) - (size_t)n);    /* lane 49 */
     n += fell_status(buf + n, sizeof(buf) - (size_t)n);     /* lane 54 */
+    n += fell_now_status(buf + n, sizeof(buf) - (size_t)n); /* lane 88, round 8 */
+    n += amt_status(buf + n, sizeof(buf) - (size_t)n);      /* lane 88, round 9 */
     n += merc_status(buf + n, sizeof(buf) - (size_t)n);     /* lane 88 */
     n += endhold_status(buf + n, sizeof(buf) - (size_t)n);  /* lane 49, round four */
     n += nodeath_status(buf + n, sizeof(buf) - (size_t)n);  /* lane 64 */
@@ -381,6 +399,9 @@ static int write_status(void)              /* lane 45: 0 = not written yet (only
     n += report_status(buf + n, sizeof(buf) - (size_t)n);   /* lane 61 */
     n += hist_status(buf + n, sizeof(buf) - (size_t)n);     /* lane 72 */
     n += trk_status(buf + n, sizeof(buf) - (size_t)n);      /* lane 83 */
+    n += mkt_status(buf + n, sizeof(buf) - (size_t)n);      /* lane 83 (MKTHOLD) */
+    n += tlhold_status(buf + n, sizeof(buf) - (size_t)n);   /* lane 83 (TLHOLD) */
+    n += keepcart_status(buf + n, sizeof(buf) - (size_t)n); /* lane 88, round 13 (KEEPCART) */
     n += _snprintf(buf + n, sizeof(buf) - (size_t)n, "process %lu version %s\r\n", GetCurrentProcessId(), COOP_PATCH_VERSION);
 have_text:
     if (n < 0 || n > (int)sizeof(buf)) n = (int)strlen(buf);
@@ -593,6 +614,9 @@ static void scan_end(void)
     if (famroll_scan()) any = 1;   /* lane 71 */
     if (noroll_scan()) any = 1;    /* lane 87 */
     if (barnan_scan()) any = 1;    /* lane 87 (the bar's cure 2) */
+    if (mkt_scan()) any = 1;       /* lane 83 (MKTHOLD; after the sites: it needs MD) */
+    if (tlhold_scan()) any = 1;    /* lane 83 (TLHOLD) */
+    if (keepcart_scan()) any = 1;  /* lane 88, round 13 (KEEPCART) */
     if (!any) {
         g_off = 1;
         _snprintf(g_off_reason, sizeof(g_off_reason), "nothing matches this game build (timestamp %X)", g_stamp);
@@ -705,10 +729,20 @@ static void restore_all(void)
     __except (EXCEPTION_EXECUTE_HANDLER) { log_line("MROLL restore raised exception %08lX", GetExceptionCode()); }
     __try { famroll_off("all patches off"); }   /* lane 71 */
     __except (EXCEPTION_EXECUTE_HANDLER) { log_line("FAMROLL restore raised exception %08lX", GetExceptionCode()); }
+    __try { fell_hold_off("all patches off"); } /* lane 88 */
+    __except (EXCEPTION_EXECUTE_HANDLER) { log_line("FELL HOLD restore raised exception %08lX", GetExceptionCode()); }
+    __try { amt_off("all patches off"); }       /* lane 88, round 9 */
+    __except (EXCEPTION_EXECUTE_HANDLER) { log_line("AMT HOLD restore raised exception %08lX", GetExceptionCode()); }
     __try { noroll_off("all patches off"); }    /* lane 87 */
     __except (EXCEPTION_EXECUTE_HANDLER) { log_line("NOROLL restore raised exception %08lX", GetExceptionCode()); }
     __try { barnan_off("all patches off"); }    /* lane 87 (the bar's cure 2) */
     __except (EXCEPTION_EXECUTE_HANDLER) { log_line("BARNAN restore raised exception %08lX", GetExceptionCode()); }
+    __try { tlhold_off("all patches off"); }     /* lane 83 (TLHOLD) */
+    __except (EXCEPTION_EXECUTE_HANDLER) { log_line("TLHOLD restore raised exception %08lX", GetExceptionCode()); }
+    __try { keepcart_off("all patches off", 1); }   /* lane 88, round 13 (KEEPCART): the list emptied too */
+    __except (EXCEPTION_EXECUTE_HANDLER) { log_line("KEEPCART restore raised exception %08lX", GetExceptionCode()); }
+    __try { mkt_off("all patches off"); }        /* lane 83 (MKTHOLD) */
+    __except (EXCEPTION_EXECUTE_HANDLER) { log_line("MKT restore raised exception %08lX", GetExceptionCode()); }
     __try { trk_off("all patches off"); }        /* lane 83 */
     __except (EXCEPTION_EXECUTE_HANDLER) { log_line("TRK restore raised exception %08lX", GetExceptionCode()); }
     for (k = S_P1; k <= S_PATCH_LAST; k++) {
@@ -4529,6 +4563,7 @@ static void regset_cmd(int argc, char **argv)
 #include "coop_guide.h"
 /* ------------------------------------------------------------------ FELL (lane 54): its own file */
 #include "coop_fell.h"
+#include "coop_amt.h"      /* lane 88, round 9 */
 /* ------------------------------------------------------------------ MERCCUT (lane 88): its own file */
 #include "coop_mercs.h"
 /* ------------------------------------------------------------------ MAINT (lane 67): its own file */
@@ -4549,6 +4584,9 @@ static void regset_cmd(int argc, char **argv)
 /* ------------------------------------------------------------------ HIST (lane 72): the first-run probes, its own file */
 #include "coop_hist.h"
 #include "coop_trk.h"                      /* lane 83: TRK (TRKHOLD), after coop_hist.h (HADD, g_trk_native) */
+#include "coop_mkt.h"                      /* lane 83: MKTHOLD (the market drift site MD and the trade add) */
+#include "coop_tlhold.h"                   /* lane 83: TLHOLD (a friend's own trades out of its trade log) */
+#include "coop_keepcart.h"                 /* lane 88, round 13: KEEPCART (a carrier keeps its cart at a self-start) */
 
 /* ------------------------------------------------------------------ DIST (lane 42): a house's market goods on the host's word
  * (research/2026-11-10-game-probe/lanes/lane_s21_42/report.txt)
@@ -4880,6 +4918,12 @@ static void command(char *line)
     if (_stricmp(argv[0], "NOTHEFT") == 0 && argc == 2 && on_off(argv[1], &v)) { set_site(S_NT, v); return; }
     /* lane 64, round 5: NOMOURN ON|OFF (site NM): a friend's copy never takes a day off a home's mourning itself */
     if (_stricmp(argv[0], "NOMOURN") == 0 && argc == 2 && on_off(argv[1], &v)) { set_site(S_NM, v); return; }
+    /* lane 83: MKTHOLD ON|OFF|FACTORS <engine>: a friend's game no longer changes the foreign market's supply itself */
+    if (_stricmp(argv[0], "MKTHOLD") == 0) { mkt_cmd(argc, argv); return; }
+    if (_stricmp(argv[0], "TLHOLD") == 0) { tlhold_cmd(argc, argv); return; }   /* lane 83 */
+    if (_stricmp(argv[0], "KEEPCART") == 0) { keepcart_cmd(argc, argv); return; }   /* lane 88, round 13 */
+    /* lane 83: NOBURN ON|OFF (site NB): a friend's game no longer burns a building's fuel at its own day change */
+    if (_stricmp(argv[0], "NOBURN") == 0 && argc == 2 && on_off(argv[1], &v)) { set_site(S_NB, v); return; }
     /* lane 23: CHOOSE ON|OFF, CHOOSE SET <hex address>,<hex address>,... | CHOOSE SET - (the job chooser, per villager) */
     if (_stricmp(argv[0], "CHOOSE") == 0) { choose_cmd(argc, argv); return; }
     /* the lead: NOREGION ON|OFF (a work hit at a building without a region no longer reads through null) */
@@ -4899,6 +4943,7 @@ static void command(char *line)
     if (_stricmp(argv[0], "GUIDE") == 0) { guide_cmd(argc, argv); return; }
     /* lane 54: FELL <region> <x> <y> (the tree being felled at that place falls at this copy's next stroke) */
     if (_stricmp(argv[0], "FELL") == 0) { fell_cmd(argc, argv); return; }
+    if (_stricmp(argv[0], "AMT") == 0) { amt_cmd(argc, argv); return; }      /* lane 88, round 9 */
     /* lane 88: MERCCUT <engine> <array> <count now> <count wanted> (a friend's offer list as long as the host's) */
     if (_stricmp(argv[0], "MERCCUT") == 0) { merc_cmd(argc, argv); return; }
     /* lane 67: MAINT READ <c>,... | SET <c> <status> <goods>=<left>,... | DROP <c>,... | FORGET (a building's maintenance) */
@@ -5084,6 +5129,8 @@ static void tick_body(void)
     totals_tick();
     hold_tick();
     {   unsigned long long co0 = co_now(); poll_commands(); co_add(CO_POLL, co0); }   /* lane 45 */
+    fell_hold_tick();       /* lane 88: the FELL HOLD lease */
+    amt_tick();             /* lane 88, round 9: the AMT HOLD lease */
     report_tick();          /* lane 61: a finished bug report */
     field_tick();           /* lane 40: queued plant drawings, audits */
     men_tick();             /* lane 43: a faulted hook taken out */

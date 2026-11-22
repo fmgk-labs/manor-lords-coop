@@ -76,6 +76,7 @@ end
 -- With asks = { key = true } it also says what each asked building is on this copy: { key = "b" | "s" | "f" }.
 local function sites(S, asks)
   local t, ans = {}, asks and {} or nil
+  local ups = {}                                             -- (lane 87, round 3) key -> the record's upgradesDone
   -- (lane 47, round two) with the native building table (coop_snap.lua) only the buildings it shows unbuilt are read
   -- (live, as below); a finished one costs no read of the game. A site that appeared in the last 0.1 s (the table's
   -- age) waits for the next pass. Asked buildings are all read live as before.
@@ -88,12 +89,12 @@ local function sites(S, asks)
           local ok, built = pcall(function() return b.Data.constructed end)
           if ok and built == false then
             local okK, k = pcall(bkey, b)
-            if okK and stateOf(b) == "s" then t[k] = b end
+            if okK and stateOf(b) == "s" then t[k] = b; ups[k] = r.ups end
           end
         end
       end
     end
-    return t, ans
+    return t, ans, ups
   end
   local arr = S.eng.buildingArr
   for i = 1, #arr do
@@ -158,15 +159,45 @@ local function fresh(S)
   B.nat = nil; B.natBad = nil; B.natSaid = nil; B.swSince = nil; B.swT = nil; B.offByUs = nil; B.staleSaid = nil; B.asked = nil; B.pauseErr = nil
 end
 
+-- (lane 87, round 3) the upgrade ids of an upgradesDone text ("12.101") that the other has not; the animal orders,
+-- which the game takes again and again (coop_town.lua's REPEATABLE), are not a stage
+local ANIMAL = { [13] = true, [19] = true, [21] = true, [26] = true, [27] = true, [28] = true }
+local function newStage(old, new)
+  if type(old) ~= "string" or type(new) ~= "string" or old == new then return false end
+  local had = {}; for x in old:gmatch("%d+") do had[x] = (had[x] or 0) + 1 end
+  for x in new:gmatch("%d+") do
+    if (had[x] or 0) > 0 then had[x] = had[x] - 1 elseif not ANIMAL[tonumber(x)] then return true end
+  end
+  return false
+end
 local function hostPoll(S, clock)
   local asks = B.asks; B.asks = nil
-  local t, ans = sites(S, asks)
+  local t, ans, ups = sites(S, asks)
+  -- (lane 87, round 3, the advisor) each site's construction progress at this look, for the stage rule below
+  local prog = {}
+  if ups then for k, b in pairs(t) do prog[k] = progress(b) end end
   -- a site that left the list since the last look: say what became of it ("built": the friends finish theirs now)
   local is, any = {}, false
   for k, b in pairs(B.prev or {}) do
-    if not t[k] then is[k] = valid(b) and stateOf(b) or "n"; any = true end
+    if not t[k] then is[k] = valid(b) and stateOf(b) or "n"; any = true
+    -- (lane 87, round 3: the lead's item from lane 64's l64pin26) A STAGE FINISHED AND THE NEXT BEGUN BETWEEN TWO LOOKS:
+    -- a rival's house finished its upgrade 12 and began its backyard (101) within one look, so it never left the list,
+    -- and no "built" went out: the friend's site of upgrade 12 stood until the backyard's end, 34.7 s after the host's.
+    -- Still a site, but its upgrades list has a new upgrade (not an animal order) and its progress began again (a new
+    -- stage's work from its start; the game appends an id when an upgrade begins): the stage before is built. A new
+    -- id with the progress going on (an upgrade begun while one is being built, should the game allow it) is not.
+    elseif ups and B.prevUps and newStage(B.prevUps[k], ups[k]) then
+      local p0, p1 = B.prevProg and B.prevProg[k], prog[k]
+      if p0 and p1 and p1 < p0 then
+        is[k] = "b"; any = true; B.stats.stageDone = (B.stats.stageDone or 0) + 1
+        log("sites: %s finished a stage and began the next within one look (upgrades %s, then %s; progress %.2f, then %.2f): told as built", k, tostring(B.prevUps[k]), tostring(ups[k]), p0, p1)
+      else
+        B.stats.stageKept = (B.stats.stageKept or 0) + 1
+        log("sites: %s has a new upgrade within one look (upgrades %s, then %s) but its progress went on (%s, then %s): not told as built", k, tostring(B.prevUps[k]), tostring(ups[k]), tostring(p0), tostring(p1))
+      end
+    end
   end
-  B.prev = t
+  B.prev = t; B.prevUps = ups; B.prevProg = prog
   for k in pairs(asks or {}) do if not is[k] then is[k] = ans[k] or "n"; any = true end end
   local keys = {}
   for k in pairs(t) do keys[#keys + 1] = k end
@@ -220,6 +251,14 @@ local function finishHere(clock, k, b)
     local ok, done, msg = pcall(P.finish, b)
     if ok and done then
       B.stats.finished = B.stats.finished + 1
+      -- (lane 87, round 3) the host's "built" is used once: the next stage of the same building (an upgrade begun here
+      -- right after this finish) waits for its own word; the mark stood, and finished that stage 10 s later (the
+      -- retry), whatever the host's stage was (l64pin26: the backyard finished here 10.9 s after its start)
+      B.done[k] = nil; B.retry[k] = nil
+      -- (lane 87) the facts module's level writer: this copy's level is the host's new one now (coop_facts.lua)
+      local Fm = rawget(C, "facts"); if Fm and Fm.finishedHere then pcall(Fm.finishedHere, k) end
+      -- (lane 87, round 3) the scene module reads it first in the next frame (its pieces revealed by the finish)
+      local Qs = rawget(C, "scene"); if Qs and Qs.changedHere then pcall(Qs.changedHere, b) end
       local h = B.held[k]
       log("sites: %s is finished on the host: finished here%s", k, h and string.format(" (it waited %.0f s, %s)", clock - h.t, h.how) or "")
       B.held[k] = nil

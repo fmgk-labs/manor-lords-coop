@@ -682,5 +682,139 @@ do
   _G.StaticFindObject = saveSFO
 end
 
+print("== 16. (round 3) the key diagnostics: a release with no press seen, a press a text box takes (lines only)")
+do
+  local logs = {}
+  local C = { s = { name = "friend1", role = "friend", on = true, stats = {}, p1 = { live = true } }, register = function() end,
+    api = { valid = function(o) return type(o) == "table" and (o.IsValid == nil or o:IsValid()) end, un = function(o) return o end, now = function() return T end,
+            log = function(fmt, ...) logs[#logs + 1] = string.format(fmt, ...) end, send = function() end } }
+  _G.Coop = C
+  C.visit = { wanted = true, key = "K" }
+  _G.FName = function(s) return { name = s, ToString = function() return s end } end
+  local saveFAO, saveClock = _G.FindAllOf, os.clock
+  os.clock = function() return T end                            -- (the module's timers: os.clock)
+  assert(loadfile(FILE))()
+  local V = C.visit
+  V.cfg.gameKeys = false
+  V.cfg.releaseAsPress = false                                  -- (the round-3 diagnostic alone; round 5's taking: section 17)
+  local down, up = nil, nil
+  local pc = { WasInputKeyJustPressed = function(_, k) return k.KeyName.name == down end, WasInputKeyJustReleased = function(_, k) return k.KeyName.name == up end }
+  V.game = { pc = function() return pc end }
+  local function frame(d, u) down, up = d, u; local r = V.keyFn(C.s); down, up = nil, nil; return r end
+  local function said(pat) for _, l in ipairs(logs) do if l:find(pat, 1, true) then return true end end; return false end
+  check(frame("K") == true and frame(nil, "K") == false and not said("released with no press"), "a press, then its release: the press walks, no diagnostic line")
+  T = T + 10
+  check(frame(nil, "K") == false and said("key K released with no press of it seen") and C.s.stats.visit_releaseNoPress == 1,
+    "a release with no press seen: one line and a count, nothing toggled (" .. tostring(logs[#logs]) .. ")")
+  T = T + 10
+  local n0 = #logs
+  check(frame("K") == true and frame(nil, nil) == false and frame(nil, "K") == false and #logs == n0, "a press held over frames, then released: no line")
+  T = T + 10
+  frame("K"); T = T + 5; local n1 = #logs; frame(nil, "K")
+  check(#logs == n1, "a press held 5 s, then released: no line (its press was seen)")
+  T = T + 10
+  frame("K"); frame(nil, "K"); local n2 = #logs; frame(nil, "K")
+  check(#logs == n2, "a second release right after (a flush, then the real key up): no line (a press in the 2 s before)")
+  V.cfg.keyDiag = false; T = T + 10
+  local n3 = #logs; frame(nil, "K")
+  check(#logs == n3, "switched off (cfg.keyDiag = false): no line")
+  V.cfg.keyDiag = nil
+  -- a press a text box takes, through the module's tick (a stand-in game: a walker-less friend)
+  local box = { IsValid = function() return true end, HasKeyboardFocus = function() return true end,
+                GetClass = function() return { GetFName = function() return { ToString = function() return "EditableTextBox" end } end } end,
+                GetFName = function() return { ToString = function() return "SearchBox" end } end }
+  _G.FindAllOf = function(cls) if cls == "EditableTextBox" then return { box } end; return {} end
+  local walked = false
+  V.game = { pc = function() return { WasInputKeyJustPressed = function(_, k) return k.KeyName.name == "K" end } end,
+             walker = function() return nil end, dilation = function() return 1.0 end, onScreen = function() return false end,
+             mainUI = function() walked = true; return nil end }
+  V.cfg.row = false
+  local n4 = #logs
+  V.tickFn(C.s, os.clock())
+  local hit = nil; for i = n4 + 1, #logs do if logs[i]:find("taken by a text box", 1, true) then hit = logs[i] end end
+  check(hit ~= nil and hit:find("EditableTextBox SearchBox", 1, true) ~= nil and hit:find("on screen false", 1, true) ~= nil and not walked and C.s.stats.visit_keyInText == 1,
+    "a press a text box takes: counted, a line names the box and says it is not on screen, nothing toggled (" .. tostring(hit) .. ")")
+  _G.FindAllOf = saveFAO; os.clock = saveClock
+end
+
+print("== 17. (round 5) a release with no press seen is taken as the press (l86k: the game reported a release only)")
+do
+  local logs = {}
+  local C = { s = { name = "friend1", role = "friend", on = true, stats = {}, p1 = { live = true } }, register = function() end,
+    api = { valid = function(o) return type(o) == "table" and (o.IsValid == nil or o:IsValid()) end, un = function(o) return o end, now = function() return T end,
+            log = function(fmt, ...) logs[#logs + 1] = string.format(fmt, ...) end, send = function() end } }
+  _G.Coop = C
+  C.visit = { wanted = true, key = "K" }
+  _G.FName = function(s) return { name = s, ToString = function() return s end } end
+  local saveFAO, saveClock = _G.FindAllOf, os.clock
+  os.clock = function() return T end
+  assert(loadfile(FILE))()
+  local V = C.visit
+  V.cfg.gameKeys = false
+  local down, up, held = nil, nil, {}
+  local pc = { WasInputKeyJustPressed = function(_, k) return k.KeyName.name == down end, WasInputKeyJustReleased = function(_, k) return k.KeyName.name == up end,
+               IsInputKeyDown = function(_, k) return held[k.KeyName.name] == true end }
+  local busyAsked = false
+  V.game = { pc = function() return pc end, mainUI = function() return {} end, busy = function() busyAsked = true; return "the interface is not in its normal state (1)" end }
+  local function frame(d, u) down, up = d, u; local r = V.keyFn(C.s); down, up = nil, nil; return r end
+  local function last() return logs[#logs] or "" end
+  T = T + 10
+  check(frame(nil, "K") == true and last():find("taken as the press", 1, true) ~= nil and C.s.stats.visit_releaseTaken == 1 and C.s.stats.visit_releaseNoPress == 1,
+    "a release with no press seen: taken as the press, a line and both counts (" .. last() .. ")")
+  check(not busyAsked, "the key read asks no screen check (G.busy says 'not normal' while walking; V.enter makes its own): a leave is taken too")
+  local n0 = #logs
+  T = T + 0.5
+  check(frame(nil, "K") == false and #logs == n0, "a second release 0.5 s after a taken one: no second toggle, no line")
+  T = T + 10
+  check(frame("K") == true and frame(nil, "K") == false and C.s.stats.visit_releaseTaken == 1, "a press, then its release: one toggle (the press), none for the release")
+  T = T + 10
+  frame("K"); T = T + 0.3; local n1 = #logs
+  check(frame(nil, "K") == false and frame(nil, "K") == false and #logs == n1, "a press, its release, then an engine-made second release 0.3 s on: one toggle in all, no line")
+  T = T + 10
+  V.keyMods = { { ctrl = true } }
+  check(frame(nil, "K") == false and last():find("modifier is not held", 1, true) ~= nil, "the binding's modifier not held at the release: nothing done (" .. last() .. ")")
+  held.LeftControl = true; T = T + 10
+  check(frame(nil, "K") == true, "the binding's modifier held at the release: taken")
+  held.LeftControl = nil; V.keyMods = nil; T = T + 10
+  V.cfg.releaseAsPress = false
+  check(frame(nil, "K") == false and last():find("press): nothing done (", 1, true) ~= nil, "switched off (cfg.releaseAsPress = false): the old way, nothing done, the line stays (" .. last() .. ")")
+  V.cfg.releaseAsPress = nil; T = T + 10
+  V.cfg.keyDiag = false
+  local n2 = #logs
+  check(frame(nil, "K") == true and #logs == n2, "the diagnostic line off (cfg.keyDiag = false): still taken, no line")
+  V.cfg.keyDiag = nil; T = T + 10
+  -- the test switch: the next reported press hidden once; its release then taken as the press
+  V.hideNextPress = true
+  check(frame("K", "K") == true and last():find("taken as the press", 1, true) ~= nil and V.hideNextPress == nil, "hideNextPress: a press and its release in one frame: the press hidden once, the release taken (" .. last() .. ")")
+  T = T + 10
+  V.hideNextPress = true
+  local hidden = frame("K")
+  T = T + 0.1
+  check(hidden == false and frame(nil, "K") == true and V.hideNextPress == nil, "hideNextPress: the press hidden in its frame, the release in the next taken")
+  T = T + 10
+  check(frame("K") == true, "hideNextPress is once only: the next press is the game's again")
+  T = T + 0.1; frame(nil, "K")                                  -- (its release: the key is up again)
+  T = T + 10
+  -- through the module's tick: the text-box check holds for a taken release as for a press
+  local box = { IsValid = function() return true end, HasKeyboardFocus = function() return true end,
+                GetClass = function() return { GetFName = function() return { ToString = function() return "EditableTextBox" end } end } end,
+                GetFName = function() return { ToString = function() return "NameBox" end } end }
+  local boxes = { box }
+  _G.FindAllOf = function(cls) if cls == "EditableTextBox" then return boxes end; return {} end
+  local toggled = 0
+  local saveToggle = V.toggle; V.toggle = function() toggled = toggled + 1; return "walking" end
+  V.game = { pc = function() return { WasInputKeyJustPressed = function() return false end, WasInputKeyJustReleased = function(_, k) return k.KeyName.name == "K" end } end,
+             walker = function() return nil end, dilation = function() return 1.0 end, onScreen = function() return false end,
+             mainUI = function() return {} end, busy = function() return nil end }
+  V.cfg.row = false
+  V.tickFn(C.s, os.clock())
+  check(toggled == 0 and C.s.stats.visit_keyInText == 1, "through the tick: a taken release while a text box has the keyboard focus toggles nothing (counted as the box's)")
+  boxes = {}; T = T + 10
+  V.tickFn(C.s, os.clock())
+  check(toggled == 1, "through the tick: with no text box, the taken release toggles once")
+  V.toggle = saveToggle
+  _G.FindAllOf = saveFAO; os.clock = saveClock
+end
+
 print(string.format("== %d passed, %d failed", pass, fail))
 if fail > 0 then error("desk test failed") end

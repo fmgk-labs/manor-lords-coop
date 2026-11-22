@@ -73,9 +73,21 @@ ok(#given == 0, "a tree that has fallen here already is not given again")
 fallen = {}; given = {}; fells = {}
 hostNext()
 for i = 1, 40 do t = t + 0.25; if J.fellP then fellTick(t, 4) end end       -- 10 s at speed 4 = 40 game s
-ok(J.fellP == nil and #fells == 0 and (J.n.fell_late_timeout or 0) >= 1, "a woodcutter that never starts it: dropped after 30 game s")
+ok(J.fellP ~= nil, "after 40 game s a woodcutter that has not started yet is still waited for (60 game s, was 30)")
+for i = 1, 30 do t = t + 0.25; if J.fellP then fellTick(t, 4) end end       -- 70 game s in all
+ok(J.fellP == nil and #fells == 0 and (J.n.fell_late_timeout or 0) >= 1, "a woodcutter that never starts it: dropped after 60 game s")
 -- switched off
 J.cfg.fellLate = false; given = {}
 hostNext()
 ok(#given == 0, "with cfg.fellLate = false nothing is given (the board as before)")
+-- (lane 88, l88u) while the ground module holds this copy's strokes (FELL HOLD), the board sends no FELL: only the host's
+-- actual fall (the ground module's release, FELL NOW) fells a tree here
+J.cfg.fellLate = true
+for k in pairs(fells) do fells[k] = nil end
+Coop.trees = { holdOn = true }
+u.Tasks = { felling() }
+J.fellP = { [e.key] = { x = TREE.X, y = TREE.Y, t0 = t, tl = t } }
+for i = 1, 4 do t = t + 0.25; if J.fellP then fellTick(t, 4) end end
+ok(#fells == 0, "FELL HOLD on: no FELL from the board while its woodcutter fells (" .. #fells .. ")")
+Coop.trees = nil
 print(string.format("ALL %d PASS", pass))

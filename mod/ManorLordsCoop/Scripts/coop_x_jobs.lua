@@ -1070,7 +1070,7 @@ end
 -- still walking to its tree has no record yet (lane 49 r4b1 3.14.1: 20 m off when the host's fell; the host's gather
 -- start then found no felled tree here and walkThere ended the felling: the tree never fell): until its tree has
 -- fallen here (its felling ends) the felling is not cut by the board (every give and walkThere waits; the host's
--- latest start is queued and given at the felling's end) and FELL is sent again every 0.2 s, at most cfg.fellWait game s.
+-- latest start is queued and given at the felling's end) and FELL is sent again every 0.2 s, at most cfg.fellWait game s (lane 88: 60, was 30: 3 to 5 fellings a run timed out, the trees never fell here).
 -- Coop.jobs.cfg.fell = false (console only) gives the before of a test.
 -- (lane 88) has a tree fallen here already at this standing place? (a felled tree whose standing tree stood within 1 m;
 -- handles from FindAllOf in this call, read only)
@@ -1088,6 +1088,7 @@ local function fellRegion(t)
   local rg = got(function() return b:GetRegion() end, nil); if not valid(rg) then return nil end
   return rg:GetAddress()
 end
+local function fellHeld() local T = rawget(C, "trees"); return T ~= nil and T.holdOn == true end
 local function fellAtHostEnd(w, clock)
   if J.cfg.fell == false or not (C.patch and C.patch.fell) then return end
   local e = J.byKey and J.byKey[w[5]]; local h = e and e.host
@@ -1101,6 +1102,7 @@ local function fellAtHostEnd(w, clock)
   local n, ty, _, t = peek(u)
   if n == 0 or ty ~= 3 then
     bump("fell_not_felling")
+    if J.cfg.fellDiag ~= false then log("jobs: fell_not_felling %s at %.0f,%.0f (here type %s, %d tasks)", tostring(e.key), el.X, el.Y, tostring(ty), n) end
     -- (lane 88) the host's felling ended and this copy's woodcutter is on another task: the tree would never fall here
     -- (probe p88c: 11 of 83 fellings; 5 trees the host had stayed host-only until used up, both towns). It gets the
     -- host's felling now (the board's own give; the pending felling lets this one give pass, fellHolds) and FELL is sent
@@ -1119,6 +1121,9 @@ local function fellAtHostEnd(w, clock)
   local rg = fellRegion(t); if not rg then bump("fell_no_region"); return end
   J.fellP = J.fellP or {}
   J.fellP[e.key] = { x = te.X, y = te.Y, t0 = clock, tl = clock }
+  -- (lane 88, l88u) while the ground module holds this copy's strokes (FELL HOLD) a tree falls only on the host's actual
+  -- fall (its FT F release, FELL NOW): the end of the host's felling task is not its fall (a friend's tree fell 3.6 s first)
+  if fellHeld() then bump("fell_held_skip"); return end
   bump(C.patch.fell(rg, te.X, te.Y) and "fell_sent" or "fell_unavailable")
 end
 -- every friend tick: each pending felling still on its tree gets FELL again (0.2 s); one whose felling ended is done
@@ -1130,13 +1135,13 @@ local function fellTick(clock, speed)
     if not done then n, ty, tx, t = peek(u); done = n == 0 or ty ~= 3 or math.abs(t.targetEntityLocation.X - p.x) > 2 or math.abs(t.targetEntityLocation.Y - p.y) > 2 end
     if p.late and not done then p.late = nil; bump("fell_late_started") end
     if p.late and done and u and valid(u) then
-      if (clock - p.t0) * speed > (J.cfg.fellWait or 30.0) then J.fellP[k] = nil; bump("fell_late_timeout") end
+      if (clock - p.t0) * speed > (J.cfg.fellWait or 60.0) then J.fellP[k] = nil; bump("fell_late_timeout") end
     elseif done then
       -- the board's next look sees the end and gives the queued start (after_prev); the felled tree: the index again
       J.fellP[k] = nil; bump("fell_done"); bump("fell_done_ms", math.floor((clock - p.t0) * 1000)); J.resT = nil
-    elseif (clock - p.t0) * speed > (J.cfg.fellWait or 30.0) then J.fellP[k] = nil; bump("fell_timeout")
+    elseif (clock - p.t0) * speed > (J.cfg.fellWait or 60.0) then J.fellP[k] = nil; bump("fell_timeout")
     elseif clock - p.tl >= 0.2 then
-      p.tl = clock; local rg = fellRegion(t); if rg then C.patch.fell(rg, p.x, p.y); bump("fell_again") end
+      p.tl = clock; local rg = fellRegion(t); if rg and not fellHeld() then C.patch.fell(rg, p.x, p.y); bump("fell_again") end
     end
   end
   if next(J.fellP) == nil then J.fellP = nil end
@@ -1374,6 +1379,30 @@ local function giveNow(e, q, clock)
   bump("gives_timed"); bump("gives_timed_ms", math.floor((os.clock() - t0) * 1000 + 0.5))   -- (the clock steps in ms: the sum over many gives is the measure)
   if q.inqT then local w = clock - q.inqT; if w > (J.gqWaitMax or 0) then J.gqWaitMax = w end; local R = e.evR; if R then R.qw = w end end
   return ok
+end
+-- (lane 88, round 8, a diagnostic) what this copy's board knows at a place: each unit whose task here or whose host
+-- record targets within r cm of x, y: "key:here=<type>@dist/host=<type>@dist"; read in the tick of the call only
+J.atPlace = function(x, y, r)
+  local out = {}
+  for k, e in pairs(J.byKey or {}) do
+    local u = e.u; local dh, th, dm, tm
+    if u and valid(u) then
+      local ok, n, ty, _, t = pcall(peek, u)
+      if ok and n > 0 and t then
+        local ok2, l = pcall(function() return t.targetEntityLocation end)
+        if ok2 and l then dm = math.sqrt((l.X - x) ^ 2 + (l.Y - y) ^ 2); tm = ty end
+      end
+    end
+    local h = e.host
+    if h and h.rec then
+      local ok3, l = pcall(function() return h.rec.targetEntityLocation end)
+      if ok3 and l then dh = math.sqrt((l.X - x) ^ 2 + (l.Y - y) ^ 2); th = tonumber(h.rec.Type) end
+    end
+    if (dm and dm <= r) or (dh and dh <= r) then
+      out[#out + 1] = string.format("%s:here=%s@%s/host=%s@%s", tostring(k), tostring(tm), dm and string.format("%.0f", dm) or "-", tostring(th), dh and string.format("%.0f", dh) or "-")
+    end
+  end
+  return #out > 0 and table.concat(out, " ") or "none"
 end
 local later
 -- (lane 88) the late felling's give, through the board's own queue (set below, after the queue's functions)

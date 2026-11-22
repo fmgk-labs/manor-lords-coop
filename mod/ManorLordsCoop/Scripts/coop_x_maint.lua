@@ -57,14 +57,22 @@ end
 
 -- ---------------------------------------------------------------- the index: every building with a maintenance component
 -- built in slices (cfg.slice buildings a frame); the list's length is looked at first (a read past the end grows it)
+-- (lane 86) The slices are read over several frames: an entry that left the list at a place already read moved every
+-- later one down a place, and the index lacked one building. Coop.walk (coop_walk.lua): when the list moved since the
+-- last slice, the index is begun again (three times at most); then it is not taken (the index before stays).
+local function ixReset(X) X.i = 0; X.list = {}; X.byKey = {}; X.byHex = {} end
 local function indexStep(S)
   local X = MC.ix
   if not X then X = { i = 0, list = {}, byKey = {}, byHex = {} }; MC.ix = X end
   local W = rawget(C, "world"); if not (W and W.bkey) then return end
-  local arr = S.eng.buildingArr; local n = #arr
+  local arr = S.eng.buildingArr
+  local K = rawget(C, "walk")
+  if K and K.check(X, arr, ixReset, "maint") == "drop" then MC.ix = nil; return end
+  local n = #arr
   local to = math.min(n, X.i + MC.cfg.slice)
+  local last
   for i = X.i + 1, to do
-    local b = un(arr[i])
+    local b = un(arr[i]); last = b
     if valid(b) then
       local okc, mc = pcall(function() return b.MaintenanceComponent end)
       if okc and mc and valid(mc) then
@@ -77,6 +85,7 @@ local function indexStep(S)
       end
     end
   end
+  if K and to > X.i then K.note(X, arr, to, last) end
   X.i = to
   if to >= n then MC.idx = X; MC.ix = nil; MC.idxT = os.clock(); stat(S, "mcIndex") end
 end

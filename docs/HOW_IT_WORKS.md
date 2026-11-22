@@ -91,6 +91,7 @@ Each module registers itself with the core and gets `onWorld` (a world attached)
 | Module | Owns |
 |---|---|
 | `coop.lua` | Roles (idle, host, friend), the driver, the link reader and writer, squads and battles, speed and pause, crash guards, the watchdog (logs every frame gap over 1 s) |
+| `coop_walk.lua` | The rule for walking a game list over several ticks: a walk starts again when the list moved under it (loaded right after the core); a region's families, which have no address of their own, are told by their home and first member |
 | `coop_town.lua` | Town actions: hooks on the game's own requests, replay through the helper lord |
 | `coop_x_town.lua` | Building panels: fuel reserve, crops, villager names, pack train |
 | `coop_x_build.lua` | Things drawn on the ground: castle planner, walls, wall points, gates |

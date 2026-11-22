@@ -734,24 +734,77 @@ local function modsHeld(pc, mods)
   end
   return true
 end
+-- (lane 86, round 3) A DIAGNOSTIC, nothing more: the lead's real-key pass 4 (lane 9, 2026-11-21 04:15, the friend's
+-- first walk after its load) had one leave press that left no line at all (every press this tick sees is logged as
+-- "key ...: <answer>"). So the game did not report that press as pressed, or the text-box check took it (counted only).
+-- Now each of the two leaves a line: a release of the key with no press of it seen since its last release and none in
+-- the 2 s before ("released with no press seen": the game reported the key up but not its press), and a press a text box
+-- takes (the box, and whether it is on screen). Neither toggles anything (round 5: a release with no press is taken
+-- as the press, below). Switch for the lines: cfg.keyDiag = false.
+-- (lane 86, round 5) MEASURED by real keys (l86k: lane 6's friend, 80 ms synthetic presses, the lead's kind of input):
+-- of 19 presses one did nothing, and the line above showed that the game reported that key's release and never its
+-- press. Why the game missed the press is not known, nor whether a real keyboard does it, nor whether the lead's pass-4
+-- leave press was the same (0.2.7 had no such line). So a release with no press seen is now TAKEN AS THE PRESS
+-- (cfg.releaseAsPress = false: the old way) when the binding's modifiers are held at the release; the tick's text-box
+-- check holds for it as for a press, and the walk's own checks (V.enter: a screen over the view) as well. A taken
+-- release counts as a press for the 2 s rule: a second release with no press in that time toggles nothing (an
+-- engine-made release, then the real key-up, after a short hold).
+-- Test only: V.hideNextPress = true (from the test console) hides the next press the game reports, once, so that the
+-- release-only case can be made at will with a real key.
+local function kname(kn) local ok, t = pcall(function() return kn:ToString() end); return ok and t or tostring(kn) end
 local function keyPressed(S)
   local pc = V.game.pc(S); if not pc then return false end
   if V.cfg.gameKeys then pcall(actionKey, S, pc) end
   V.keyNames = V.keyNames or { FName(V.key) }
+  local hit = false
+  local diag = V.cfg.keyDiag ~= false
+  local asPress = V.cfg.releaseAsPress ~= false
+  local now = os.clock()
+  V.pressT = V.pressT or {}; V.downSeen = V.downSeen or {}
   for i, kn in ipairs(V.keyNames) do
     local ok, r = pcall(function() return pc:WasInputKeyJustPressed({ KeyName = kn }) end)
-    if ok and r == true and modsHeld(pc, V.keyMods and V.keyMods[i]) then return true end
+    if ok and r == true and V.hideNextPress then
+      V.hideNextPress = nil; r = false; say("key %s: its press hidden from this module once (the test switch hideNextPress)", kname(kn))
+    end
+    if ok and r == true then
+      V.pressT[i] = now; V.downSeen[i] = true
+      if not hit and modsHeld(pc, V.keyMods and V.keyMods[i]) then hit = true end
+    end
+    if diag or asPress then
+      local okR, rr = pcall(function() return pc:WasInputKeyJustReleased({ KeyName = kn }) end)
+      if okR and rr == true then
+        if not V.downSeen[i] and not (V.pressT[i] and now - V.pressT[i] <= 2.0) then
+          stat(S, "visit_releaseNoPress")
+          local why = "nothing done"
+          if asPress and not hit then
+            if modsHeld(pc, V.keyMods and V.keyMods[i]) then
+              hit = true; V.pressT[i] = now; why = "taken as the press"; stat(S, "visit_releaseTaken")
+            else why = "nothing done (the binding's modifier is not held)" end
+          end
+          V.diagN = (V.diagN or 0) + 1
+          if diag and V.diagN <= 20 then say("key %s released with no press of it seen (the game did not report the press): %s (%d this run)", kname(kn), why, V.diagN) end
+        end
+        V.downSeen[i] = false
+      end
+    end
   end
-  return false
+  return hit
 end
--- a text box with the keyboard focus (chat, a name field): the key is the box's
+-- a text box with the keyboard focus (chat, a name field): the key is the box's (true, and the box)
 local function typing()
   for _, cls in ipairs({ "EditableTextBox", "EditableText", "MultiLineEditableTextBox" }) do
     for _, b in ipairs(FindAllOf(cls) or {}) do
-      if valid(b) then local ok, f = pcall(function() return b:HasKeyboardFocus() end); if ok and f then return true end end
+      if valid(b) then local ok, f = pcall(function() return b:HasKeyboardFocus() end); if ok and f then return true, b end end
     end
   end
   return false
+end
+-- (round 3, the diagnostic above) which box took a press: its class, its name, and whether it is on screen
+local function sayInText(S, box)
+  if V.cfg.keyDiag == false or os.clock() - (V.inTextSaidT or -1e9) < 5.0 then return end
+  V.inTextSaidT = os.clock()
+  local on; if V.game.onScreen then local okO, o = pcall(V.game.onScreen, box); if okO then on = o end end
+  say("key %s: taken by a text box with the keyboard focus (%s %s, on screen %s): nothing done", tostring(V.keyFrom or V.key), cs(box), nameOf(box), tostring(on))
 end
 
 -- ---------------------------------------------------------------- bodies
@@ -900,7 +953,8 @@ local function tick(S, clock)
   local t = A.now()
   local gd = V.game.dilation(S)
   if keyPressed(S) then
-    if typing() then stat(S, "visit_keyInText")
+    local inText, box = typing()
+    if inText then stat(S, "visit_keyInText"); pcall(sayInText, S, box)
     else local ok, r = pcall(V.toggle, "key"); say("key %s: %s", tostring(V.keyFrom or V.key), tostring(ok and r or ("error " .. tostring(r)))) end
   end
   -- (step 8) our row in every live settings screen, looked after every cfg.rowEvery s, and every 0.25 s for 3 s after

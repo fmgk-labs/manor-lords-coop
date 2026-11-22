@@ -97,6 +97,7 @@ local DEFAULT_ON = {
   families = true,        -- cold / sickness of families
   livestock = true,       -- animals per region and kind: a missing one is made here
   livestockRemove = true, -- ... and one too many is removed here (only an animal with no work: see liveApply)
+  liveLostName = true,    -- (lane 64, the oxen of l82r) a stand-in carries the name of the animal this copy lost (see liveLost)
   liveFastMake = true,    -- (lane 64, task 64d2) exact mode: a missing animal of the player's own town is made after
                           --   cfg.liveMakeSettle (0.5 s), not cfg.liveSettle (25 s); see liveMakeSettle
   newAtOnce = true,       -- (lane 64, task 64d) exact mode: a new building is put into the list in the tick the native table
@@ -189,6 +190,12 @@ local DEFAULT_CFG = {
   -- on looks 5 s apart, so 5 s and more; that is kept.
   rivalLoseSettle = 5.0,
   rivalWorkWait = 0.5,    -- friend: a rival building's workers that differ this long get the host's list
+  -- (lane 87) a building this copy finished on the host's word has the host's new level already (the host finished
+  -- first), while the host's level line (F L, every 2 s) may still carry the level before the finish. For this long
+  -- after such a finish a friend does not write an older, lower level of the host's: every level upgrade's finish in
+  -- l87d to l87h read 2, 1, 2 here (the host's stale 1 written 0.4 to 1.1 s after its finish, its 2 0.6 to 1.4 s later).
+  -- A level line that comes after the finish is written as before.
+  lvAfterFinish = 3.0,
 }
 F.on = F.on or {}
 for k, v in pairs(DEFAULT_ON) do if F.on[k] == nil then F.on[k] = v end end
@@ -441,12 +448,15 @@ local function fresh(S)
   F.unfin = {}                                            -- host (lane 87): names last seen unfinished (kept through a keyframe)
   F.workDue = {}                                          -- host (lane 87, cure 3): sites whose work moved, for the fast step
   F.hostL = {}; F.lvSaid = {}                             -- friend: the host's building levels
-  F.hostW = {}; F.wSince = {}                             -- friend: the host's workers of rival buildings (lane 39)
+  F.hostLT = {}; F.finAt = {}                             -- friend (lane 87): when each level line came; when this copy
+                                                          --   finished a building on the host's word
+  F.hostW = {}; F.wSince = {}; F.wIdle = {}                           -- friend: the host's workers of rival buildings (lane 39)
   F.hostD = {}; F.dDirty = {}; F.dGen = nil               -- friend: the host's market goods of houses (lane 42)
   F.host = { b = {}, a = {}, m = {} }; F.dirty = {}       -- friend: the host's values; stale after a load, dropped
   F.catchMourning = {}; F.rejoining = nil; F.gap0 = S and S.clockGap   -- (the clock gap of before this load: not a measure of this world)
   F.holds = {}; F.holdR = {}; F.heldSaid = {}; F.last = {}; F.made = {}; F.liveSince = {}; F.famSince = {}; F.famDay = {}; F.refused = {}
   F.liveTot = {}; F.liveFull = {}; F.liveSeen = {}; F.liveHold = {}; F.passNo = 0
+  F.liveNames = {}; F.liveClaim = {}                      -- friend (lane 64): each town's animal names per kind when equal to the host's
   F.t = { pass = 0, apply = 0, quick = 0, index = -1e9, live = 0, fam = 0, log = os.clock(), miss = 0, prune = 0 }
   F.wasHold = nil
   -- exact mode: nothing is known of the new world; the host says "F X 1" again with its first complete pass
@@ -480,6 +490,11 @@ local function entryOf(b, lords)
   e.reg = addr(b.Region)
   return e
 end
+-- (lane 86) The list is read a building a step over several ticks: an entry that left the game's list at a place
+-- already read moved every later one down a place, and the index lacked a building (exact mode then wrote no stock for
+-- it until a host line named it, up to 2 s, or the next build). Coop.walk (coop_walk.lua): when the list moved since
+-- the last step the build is begun again (three times at most); then it is not taken (F.idx stays; needIndex builds anew).
+local function indexReset(st) st.list = {}; st.map = {}; st.store = {} end
 local function indexJob(st)
   local arr = F.S.eng.buildingArr
   if not st.list then
@@ -491,9 +506,12 @@ local function indexJob(st)
       pcall(function() for _, pw in ipairs(A.pawns()) do if rivalLord(pw) and addr(pw) ~= hp then st.lords[addr(pw)] = true end end end)
     end
   end
-  st.i = st.i + 1
-  if st.i <= #arr then
-    local b = un(arr[st.i])
+  local K = rawget(C, "walk")
+  local b, state
+  if K then b, state = K.next(st, arr, indexReset, "facts")
+  else st.i = st.i + 1; if st.i <= #arr then b = un(arr[st.i]); state = "read" else state = "end" end end
+  if state == "drop" then return true end
+  if state == "read" then
     if valid(b) then
       pcall(function()
         local e = entryOf(b, st.lords); if not e then return end
@@ -564,21 +582,17 @@ F.rekey = rekey
 -- owner that is not final in the first tick gets another look), then not again until the next build.
 -- (lane 87's site entry, cn=0 and wq, goes from its first tick on with it: its HW P gives way sooner, as its design
 -- says, research/.../lane_s21_87/design_cures.txt.) Off: Coop.facts.on.newAtOnce = false.
-local function addNew(X, a)
-  if not (F.on.newAtOnce and X and X.list and a) then return nil end
+local function byAddrOf(X)
   if not X.byAddr then
     X.byAddr = {}
     for _, e in ipairs(X.list) do local ea = valid(e.b) and addr(e.b); if ea then X.byAddr[ea] = e end end
   end
-  if X.byAddr[a] then return nil end
-  X.skip = X.skip or {}
-  if (X.skip[a] or 0) >= 3 then return nil end
-  local N = rawget(C, "snap")
-  local b
-  pcall(function() local r = N and N.building and N.building(a); if r and N.obj then b = N.obj(r) end end)
-  if not (b and valid(b)) then return nil end            -- not this tick's object of that address: the next change says it again
+  return X.byAddr
+end
+-- one building of this tick (b, at address a) into the list: its entry by the build's rule, appended (see addNew)
+local function addObj(X, b, a)
   local okE, e = pcall(entryOf, b, X.lords)
-  if not okE or not e then X.skip[a] = (X.skip[a] or 0) + 1; return nil end
+  if not okE or not e then X.skip = X.skip or {}; X.skip[a] = (X.skip[a] or 0) + 1; return nil end
   local old = X.map[e.k]
   if old then
     local oldLives = valid(old.b) and not old.gone and addr(old.b) ~= a
@@ -591,6 +605,18 @@ local function addNew(X, a)
   if e.dump and X.dumps then X.dumps[#X.dumps + 1] = e end
   bump(F.S and F.S.role == "host" and "newAtOnce" or "newFriend")
   return e
+end
+local TAIL_LOOK = 4     -- (item 2's residue) the list's last entries looked at in every tick
+local function addNew(X, a)
+  if not (F.on.newAtOnce and X and X.list and a) then return nil end
+  if byAddrOf(X)[a] then return nil end
+  X.skip = X.skip or {}
+  if (X.skip[a] or 0) >= 3 then return nil end
+  local N = rawget(C, "snap")
+  local b
+  pcall(function() local r = N and N.building and N.building(a); if r and N.obj then b = N.obj(r) end end)
+  if not (b and valid(b)) then return nil end            -- not this tick's object of that address: the next change says it again
+  return addObj(X, b, a)
 end
 -- the building with that name on this copy (exact, else a neighbour within 10 cm: a rounding edge), alive and unique
 local function byKey(k)
@@ -909,6 +935,7 @@ hostOne = function(st, e)
     elseif cons == true and was then
       F.unfin[e.k] = nil; L.v.cn = 1; L.v.wq = nil
       items[#items + 1] = "cn=1"; bump("builtSent")
+      F.t.lv = -1e9                                       -- (lane 87) its level (F L) goes out in the next tick, not up to 2 s later
     end
   end
   -- lane 42: in exact mode every 1 s (exactValuesEvery), and a rival's own settings (build priority, fuel) also on his
@@ -947,7 +974,10 @@ hostOne = function(st, e)
   -- keeps its family at work on the host (assignedFamilyIDs 1 through the conversion), and with the line held back
   -- for the whole conversion a friend stood at 0 for 28 to 33 s (sessions l64pin17, l64pin18: 8@9605,7353 and
   -- 8@9639,7581, the audit's item 6), until the conversion was finished on the host's word
-  if e.rival and F.on.rivalWorkers and (e.live or e.upg) and not e.dump and (full or clock - (L.tW or -1e9) >= vEvery) then
+  -- (lane 82, l87n: a new rival stall 3.05 s late on a friend) in exact mode at every pass: a family put to work sets its
+  -- stall up in the same frame on the host, and the friend's copy of that stall waits for this line (the worker call);
+  -- read once a second it came up to 1.6 s late. One list read; the line still goes out only when it changed.
+  if e.rival and F.on.rivalWorkers and (e.live or e.upg) and not e.dump and (full or exact or clock - (L.tW or -1e9) >= vEvery) then
     L.tW = clock
     local ids = {}; local a = b.assignedFamilyIDs
     for j = 1, #a do local v = a[j]; if type(v) ~= "number" then v = un(v) end; v = math.tointeger(tonumber(v)); if v then ids[#ids + 1] = v end end
@@ -1037,18 +1067,35 @@ local function famEntry(f, i)
   for j, p in ipairs(FAM) do local x = cs[p]; if type(x) == "boolean" then x = x and 1 or 0 end; v[j] = type(x) == "number" and num(x) or "-" end
   return i .. ":" .. table.concat(v, ":") .. ":" .. home
 end
+-- (lane 86, round 3) A region's family list is read a family a step, over several ticks when the job's budget runs
+-- out. A family that left the list at a place already read moved every later one down a place (a family is its place:
+-- Region.workerFamilies, the familyID the game's own functions take): the line then lacked a family and named the one
+-- after it twice or not at all. Coop.walk (coop_walk.lua, a family told by K.familyId): when the list moved since the
+-- last step the region is read again from its first family (three times at most); then its line waits for the next job.
+local function famReset(st) st.i = 0; st.cur = {} end
+local function famNext(st, K)
+  if K then K.passEnd(st) end
+  st.ri = st.ri + 1; st.i = 0; st.cur = {}
+end
 local function hostFamJob(st)
   if not st.regs then st.regs = liveRegions(F.S, hostExact()); st.ri = 1; st.i = 0; st.cur = {}; return false end   -- lane 42: rival towns too (exact mode)
   local R = st.regs[st.ri]; if not R then return true end
-  if not valid(R.r) then st.ri = st.ri + 1; st.i = 0; st.cur = {}; return false end
+  local K = rawget(C, "walk")
+  if not valid(R.r) then famNext(st, K); return false end
   local fams = R.r.workerFamilies
+  if K and K.check(st, fams, famReset, "hostFam") == "drop" then bump("famDropped"); famNext(st, K); return false end
   st.i = st.i + 1
-  if st.i <= #fams then st.cur[st.i] = famEntry(fams[st.i], st.i); return false end
+  if st.i <= #fams then
+    local f = fams[st.i]
+    st.cur[st.i] = famEntry(f, st.i)
+    if K then K.note(st, fams, st.i, f, K.familyId) end
+    return false
+  end
   local last = F.sentM[R.k] or {}; local items = {}
   for i, s in ipairs(st.cur) do if st.key or last[i] ~= s then items[#items + 1] = s end end
   F.sentM[R.k] = st.cur
   if #items > 0 then sendList("F M " .. R.k .. " ", items, ";") end
-  st.ri = st.ri + 1; st.i = 0; st.cur = {}
+  famNext(st, K)
   return false
 end
 
@@ -1072,19 +1119,29 @@ local function hostLevels(clock)
   end
   if #items > 0 then sendList("F L ", items, ";"); bump("lvSent", #items) end
 end
+-- (lane 87) the sites module finished this building here on the host's word (coop_sites.lua finishHere)
+function F.finishedHere(k) F.finAt = F.finAt or {}; F.finAt[k] = os.clock() end
 local function friendLevels(clock)
   F.lvSaid = F.lvSaid or {}
+  local finAt, lineAt = F.finAt or {}, F.hostLT or {}
+  for k, t in pairs(finAt) do if clock - t > 10.0 then finAt[k] = nil end end
   for k, want in pairs(F.hostL or {}) do
     local e = byKey(k)
     if e then
-      local ok, fixed, was = pcall(function()
+      local ok, fixed, was, held = pcall(function()
         local b = e.b
         if b.onFire or b.isBeingUpgraded or not b:IsConstructed() then return false end
         local cur = b.lv
         if cur == want then return false end
+        -- (lane 87) finished here on the host's word a moment ago, and the host's level line is older than that finish
+        local fin = finAt[k]
+        if fin and clock - fin < F.cfg.lvAfterFinish and (lineAt[k] or -1e9) < fin and type(cur) == "number" and type(want) == "number" and cur > want then
+          return false, cur, true
+        end
         b.lv = want
         return b.lv == want, cur
       end)
+      if ok and held then bump("lvAfterFinish") end
       if ok and fixed then
         bump("lvFix")
         if (F.stats.lvFix or 0) <= 30 or F.lvSaid[k] ~= want then F.lvSaid[k] = want; log("level of %s set to the host's %s (was %s)", k, tostring(want), tostring(was)) end
@@ -1376,6 +1433,7 @@ local function evalBuilding(st, k)
             if not can and not e.upg then return end
             if can then
             setRule(b, R, want)                                  -- (lane 42: activeOxen through the game's own function)
+            if F.cfg.burnTrace and code == "rf" and F.bt then F.bt[k] = want; log("trace RF ours %s %d -> %d", k, cur, want) end   -- (lane 83, test only)
             local back = b[R.p]; if R.k == "b" then back = back and 1 or 0 end
             if back ~= want and R.set then bump("setShort_" .. code)   -- lane 42: the game kept fewer (no free ox): looked at again next pass
             elseif back ~= want then R.on = false; bump("err"); log("rule %s switched off: the write did not stick (%s, wanted %s)", R.p, tostring(back), tostring(want))
@@ -1628,6 +1686,40 @@ local function animals(S, r, role)
   end
   return t
 end
+-- (lane 64, the oxen of lane 82's l82r) WHICH ANIMAL THIS COPY LOST. An animal of a town has a name of its own, the
+-- same on both copies for the animals of the save (sitting l64ox1: Wilhelm, Eberhart, Hanns, Clas on both); a
+-- stand-in made here gets a new one. When this copy's own game takes an animal out before the host's does (l82r: 4.4 s
+-- before, at its own day change), the stand-in made for that count carries the name of the animal that went here
+-- (its town's names of that kind at the last look with the count equal to the host's, against the names now). When
+-- the host's word of that animal comes (E AG, E AD), the events module takes out that stand-in, wherever the game
+-- has housed it, not an animal of the host's (l82r took the farm's ox, l64ox1 another ox of the same stable).
+local function liveNamesOf(r, role)
+  local t = {}
+  pcall(function()
+    local res = r.residents; local m = #res
+    for i = 1, m do
+      local u = un(res[i])
+      if valid(u) and not u.dead and u.currentUnitRole == role then
+        local okN, nm = pcall(function() return u.DisplayName:ToString() end)
+        if okN and type(nm) == "string" and nm ~= "" then t[nm] = (t[nm] or 0) + 1 end
+      end
+    end
+  end)
+  return t
+end
+local function liveLost(r, k, role)
+  local id = k .. ":" .. role
+  local before = F.liveNames and F.liveNames[id]; if not before then return nil end
+  local now = liveNamesOf(r, role)
+  F.liveClaim = F.liveClaim or {}; F.liveClaim[id] = F.liveClaim[id] or {}
+  local claim = F.liveClaim[id]
+  local names = {}; for nm in pairs(before) do names[#names + 1] = nm end
+  table.sort(names)
+  for _, nm in ipairs(names) do
+    if (before[nm] or 0) - (now[nm] or 0) - (claim[nm] or 0) > 0 then claim[nm] = (claim[nm] or 0) + 1; return nm end
+  end
+  return nil
+end
 local function liveOne(S, r, k, role, have, n, clock)
   local list = animals(S, r, role)
   if n > have then
@@ -1642,11 +1734,21 @@ local function liveOne(S, r, k, role, have, n, clock)
         if e and valid(e.b) then local l = e.b:K2_GetActorLocation(); pos = { X = l.X + 300.0, Y = l.Y + 0.0, Z = l.Z + 0.0 } end
       end
     end
+    -- (lane 82d) a livestock merchant's stand-in waits for an animal of this kind: made where the host's merchant leads
+    -- his (run lvE5: made at the stable, it stood there 0.47 s, 734 m from the host's, until the merchant module took it)
+    local Mm = rawget(C, "merch")
+    -- (lane 83, round 8) a host livestock merchant of this kind is on his way into this region and his stand-in is not
+    -- made here yet: the merchants module makes the animal with him, in the same tick (F.makeAnimal); made here first
+    -- the unit list showed the one in between (run 35b: the animal 0.8 s before the merchant)
+    if Mm and Mm.leadPending then local okP, pend = pcall(Mm.leadPending, role, r, S); if okP and pend then bump("liveHeldForMerchant"); return end end
+    if Mm and Mm.leadPlace then local okL, lp = pcall(Mm.leadPlace, role, r, S); if okL and lp then pos = lp end end   -- (lane 64: for this region only)
     if not pos then return end
+    local lost = F.on.liveLostName ~= false and liveLost(r, k, role) or nil   -- (lane 64) the animal this copy lost, by its name
     local ok, u = pcall(function() return S.eng:SpawnLivestock(role, pos, r) end)
     if ok and valid(u) then
-      F.made[#F.made + 1] = { u = u, role = role, k = k, r = r }; bump("liveMade"); F.liveSeen[k] = nil
-      log("livestock %s kind %d: %d here, %d on the host: one made", k, role, have, n)
+      F.made[#F.made + 1] = { u = u, role = role, k = k, r = r, lost = lost, t = os.clock() }; bump("liveMade"); F.liveSeen[k] = nil
+      if lost then bump("liveMadeFor") end
+      log("livestock %s kind %d: %d here, %d on the host: one made%s", k, role, have, n, lost and string.format(" (for %s, gone here and not yet on the host)", lost) or "")
     else bump("liveFailed"); log("livestock %s kind %d: could not be made (%s)", k, role, tostring(u)) end
   elseif F.on.livestockRemove then
     local victim
@@ -1772,7 +1874,12 @@ local function liveApply(S, clock)
       for role = ROLE_MIN, ROLE_MAX do
         if have[role] then
           local n = want[role] or 0; local id = R.k .. ":" .. role
-          if n == have[role] then F.liveSince[id] = nil
+          if n == have[role] then
+            F.liveSince[id] = nil
+            if F.on.liveLostName ~= false then
+              F.liveNames = F.liveNames or {}; F.liveClaim = F.liveClaim or {}
+              F.liveNames[id] = liveNamesOf(R.r, role); F.liveClaim[id] = nil
+            end
           else
             F.liveSince[id] = F.liveSince[id] or clock
             -- lane 42: a rival town waits less (lane 76: 0.5 s for an animal to make, 5 s for one to take away)
@@ -1794,19 +1901,39 @@ local function liveApply(S, clock)
     end
   end
 end
+-- (lane 83, round 8) for the merchants module: the animal a stand-in livestock merchant leads, made with him in the
+-- same tick, by the engine's own SpawnLivestock at <pos> in region <r>, kept in F.made as one this module made (so the
+-- count's own pass neither makes a second nor takes it away first: the host's count has it within its next line)
+F.makeAnimal = function(S, r, role, pos)
+  if S.role ~= "friend" or not F.on.livestock or not valid(r) then return nil end
+  local k = rkey(r); if not k then return nil end
+  local ok, u = pcall(function() return S.eng:SpawnLivestock(role, pos, r) end)
+  if not (ok and valid(u)) then bump("liveFailed"); return nil end
+  F.made[#F.made + 1] = { u = u, role = role, k = k, r = r, t = os.clock() }; bump("liveMadeForMerchant")
+  log("livestock %s kind %d: one made with a livestock merchant's stand-in", k, role)
+  return u
+end
 
 -- family marks: a family is its place in the region's list (the rule of the whole mod); a mark is written only when
 -- the family at that place lives in the same home as on the host, and only when it differed on two looks in a row
+-- (lane 86, round 3) read a family a step, by the same walk rule as the host's (hostFamJob): when the list moved since
+-- the last step the region is looked at again from its first family (three times at most; then the rest waits for the
+-- next job). A family looked at twice in one job is judged by the same two-looks rule: a look of this job never counts
+-- as the earlier one (famSince holds the job's clock).
 local function friendFamJob(st)
   if not st.regs then st.regs = liveRegions(F.S, F.exact == true); st.ri = 1; st.i = 0; return false end   -- lane 42: rival towns too (exact mode)
   local R = st.regs[st.ri]; if not R then return true end
   local M = F.host.m[R.k]
-  if not M or not valid(R.r) then st.ri = st.ri + 1; st.i = 0; return false end
+  local K = rawget(C, "walk")
+  if not M or not valid(R.r) then if K then K.passEnd(st) end; st.ri = st.ri + 1; st.i = 0; return false end
   local fams = R.r.workerFamilies
+  if K and K.check(st, fams, famReset, "friendFam") == "drop" then bump("famDropped"); K.passEnd(st); st.ri = st.ri + 1; st.i = 0; return false end
   st.i = st.i + 1
-  if st.i > #fams then st.ri = st.ri + 1; st.i = 0; return false end
-  local i = st.i; local want = M[i]; if not want then return false end
+  if st.i > #fams then if K then K.passEnd(st) end; st.ri = st.ri + 1; st.i = 0; return false end
+  local i = st.i
   local f = fams[i]
+  if K then K.note(st, fams, i, f, K.familyId) end
+  local want = M[i]; if not want then return false end
   local home = "-"; local h = f.familyHome
   if valid(h) then local ok, hk = pcall(keyOf, h); if ok then home = hk end end
   if home ~= want.home then bump("famOtherHome"); return false end
@@ -1823,7 +1950,7 @@ local function friendFamJob(st)
         local go
         if F.famOff and F.famOff[p] then go = false
         elseif F.exact then go = due(F.famDay, id, w - cur, 1, F.cfg.famWait, os.clock(), st.paused); if not go then bump("fam_dayHeld") end
-        else go = st.paused or F.famSince[id] end
+        else go = st.paused or (F.famSince[id] ~= nil and F.famSince[id] ~= st.clock) end   -- (round 3: not a look of this same job)
         if go then
           F.famSince[id] = nil
           if isB then cs[p] = (w == 1) else cs[p] = w end
@@ -1857,14 +1984,36 @@ local function friendWorkers(clock)
       local cur = workersOf(e.b)
       local curS = #cur > 0 and table.concat(cur, ",") or "-"
       local act = tonumber(e.b.numActiveWorkerFamilies) or -1
+      -- (lane 82, l87n) a family the host's list adds that is at work nowhere here: this copy's game is not moving it,
+      -- so the second look is not needed; the list is given at once (the family's stall, set up in the same frame on
+      -- the host, is set up here by that call: 0.5 to 1 s sooner)
+      local idle = false
+      -- once per host list of a building: a family this copy's game keeps taking out again (a building over its places
+      -- here) goes back by the usual two looks, not every half second
+      F.wIdle = F.wIdle or {}
+      if curS ~= Wt.ids and Wt.ids ~= "-" and F.cfg.rivalIdleNow ~= false and F.wIdle[k] ~= Wt.ids then
+        local have = {}; for _, v in ipairs(cur) do have[v] = true end
+        pcall(function()
+          local fams = e.b:getRegion().workerFamilies; local nf = #fams
+          for x in Wt.ids:gmatch("[^,]+") do
+            local fid = math.tointeger(tonumber(x))
+            if fid and not have[fid] and fid >= 0 and fid < nf and not valid(fams[fid + 1].assignedTo) then idle = true end
+          end
+        end)
+      end
       if curS == Wt.ids and act == Wt.act then F.wSince[k] = nil
-      elseif F.wSince[k] and clock - F.wSince[k] >= F.cfg.rivalWorkWait then   -- lane 42: 0.5 s (was 1 s)
+      elseif idle or (F.wSince[k] and clock - F.wSince[k] >= F.cfg.rivalWorkWait) then   -- lane 42: 0.5 s (was 1 s)
+        if idle then bump("wIdleNow"); F.wIdle[k] = Wt.ids end
         F.wSince[k] = nil
         -- the number of families the building wants (the rival's own setting on the host): without it this copy's
         -- game fills the place again at once (seen: a building the host's rival keeps empty got a family every 2 s)
         if act ~= Wt.act and Wt.act then pcall(function() e.b.numActiveWorkerFamilies = Wt.act end); bump("wActive") end
         local want = {}; if Wt.ids ~= "-" then for x in Wt.ids:gmatch("[^,]+") do want[#want + 1] = math.tointeger(tonumber(x)) end end
+        -- (lane 82) STALLS OF THIS COPY'S OWN (coop_x_people.lua): a family put to work here sets no stall up of its own
+        local Pm = rawget(C, "people"); local back
+        if Pm and Pm.stallHold then local okH, f = pcall(Pm.stallHold, C.s, e.b, want); if okH then back = f end end
         local ok, r = pcall(T.fixFamilies, e.b, want)
+        if back then pcall(back) end
         bump(ok and r == "ok" and "wFix" or "wFail")
         if not (ok and r == "ok") or (F.stats.wFix or 0) <= 20 then log("workers of %s set to the host's %s (were %s): %s", k, Wt.ids, curS, tostring(ok and r or ("error " .. tostring(r)))) end
       elseif not F.wSince[k] then F.wSince[k] = clock end
@@ -2000,8 +2149,8 @@ local function onLine(S, w)
     for k, ids, act in (w[5] or ""):gmatch("(%d+@%-?%d+,%-?%d+)=([%d,%-]+)/(%d+)") do F.hostW[k] = { ids = ids, act = tonumber(act), t = clock } end
     F.t.wk = -1e9                                           -- looked at on the next tick
   elseif sub == "L" then
-    F.hostL = F.hostL or {}
-    for k, v in (w[5] or ""):gmatch("(%d+@%-?%d+,%-?%d+)=(%-?%d+)") do F.hostL[k] = tonumber(v) end
+    F.hostL = F.hostL or {}; F.hostLT = F.hostLT or {}
+    for k, v in (w[5] or ""):gmatch("(%d+@%-?%d+,%-?%d+)=(%-?%d+)") do F.hostL[k] = tonumber(v); F.hostLT[k] = clock end
     F.t.lv = -1e9                                           -- apply at once
   elseif sub == "X" then
     local v = w[5] == "1"
@@ -2062,6 +2211,26 @@ local function friendFast(clock)
   for _, k in ipairs(st.keys) do wqHold(k) end               -- (lane 87, cure 3) the work of each entry, in this tick
   if st.miss then needIndex(clock, true) end
   bump("fastApplied", #st.keys)
+end
+-- (lane 64, the lead's list of the night, item 2) A RIVAL'S BUILDING THE PEOPLE MODULE HAS JUST MADE HERE (its site):
+-- into the list in that tick, and the host's values written in that tick when they came already. In l64d9 such a site
+-- stood at the game's own priority 4 from its first frame until its native record came (0.12 s) and the write after
+-- it: 1 of 20 new rival buildings had a priority the host never had, for 0.15 s. Called by coop_x_people.lua
+-- finishJob. Off: Coop.facts.on.newHere = false (and with newAtOnce).
+function F.newHere(b)
+  if not (F.on.newAtOnce and F.on.newHere ~= false and F.exact and F.S and F.S.role == "friend" and valid(b)) then return false end
+  local X = F.idx; if not (X and X.list) then return false end
+  local a = addr(b); if not a then return false end
+  local e = byAddrOf(X)[a] or addObj(X, b, a)
+  if not e or e.dup then return false end
+  bump("newHere")
+  if F.host.b[e.k] and F.cfg.fastFriend and F.on.stock then
+    F.dirty[e.k] = true
+    local ok, err = pcall(friendFast, os.clock())
+    if not ok then fail("new here " .. e.k, err) end
+    return true
+  end
+  return false
 end
 -- (lane 76, task 76e) A BUILDING'S STORAGE COUNTERS AFTER AN UPGRADE STARTED HERE. Sessions l76w and l76y, the same
 -- rival storehouse twice (72 becomes 99): the people module's BeginUpgrade here left numStoredGeneric at 127 and 161,
@@ -2170,6 +2339,29 @@ local function recountStep(S, clock)
     end
   end
 end
+-- (lane 64, item 2) the list's end looked at for buildings the game made (see friendTick: twice a tick)
+local function tailLook(S)
+  local okN, n = pcall(function() return #S.eng.buildingArr end)
+  if okN and type(n) == "number" then
+    if F.tailW == S.worlds and n > 0 then
+      local from = math.max(1, n - TAIL_LOOK + 1)
+      if F.tailN and n > F.tailN and n - F.tailN <= 8 then from = math.min(from, F.tailN + 1) end
+      if F.on.tailEvery == false and not (F.tailN and n > F.tailN) then from = n + 1 end      -- (the rule of before: only when it grew)
+      pcall(function()
+        local arr = S.eng.buildingArr
+        local X = F.idx; local byA = byAddrOf(X)
+        for i = from, math.min(n, #arr) do
+          local b = un(arr[i]); local a = valid(b) and addr(b)
+          if a and not byA[a] and not (X.skip and (X.skip[a] or 0) >= 3) then
+            local e = addObj(X, b, a)
+            if e and not e.dup then bump("newTail"); if F.host.b[e.k] then F.dirty[e.k] = true end end
+          end
+        end
+      end)
+    end
+    F.tailN = n; F.tailW = S.worlds
+  end
+end
 local function friendTick(S, clock)
   if rawget(C, "hold") then return end                     -- a join or repair is loading a save
   local cfg = F.cfg
@@ -2197,6 +2389,15 @@ local function friendTick(S, clock)
   end
   -- (lane 64, task 64d) a new building in the list in the tick the native table shows it (see addNew): the host's values
   -- for it, when they came first, are written in this tick (friendFast)
+  -- (lane 64, the lead's list of the night, item 2) the buildings the game itself made in this frame (sitting l64d10: a
+  -- rival house's lot made by the people module brings its plot pieces, 91 and 93, a moment later, which no make job
+  -- names): the list's new tail, read when its length grew by a few (never past its end), in the tick they came; the
+  -- native record (below) is the way for the rest
+  -- (item 2's residue after 0.2.7: l64d11's 93@9265,7493 came in a tick in which another building left the list, so
+  -- the length did not grow, and its native record came 0.27 s later) the list's last TAIL_LOOK entries are looked at
+  -- in every tick, the length grown or not, and the whole new part when it grew by up to 8 (never past the end): an
+  -- address the list does not hold is taken in (an address that made no entry three times is left, as addNew does)
+  if ex and F.idx and F.on.newAtOnce and F.on.newTail ~= false then tailLook(S) end
   if ex and F.idx and F.on.newAtOnce then
     local Ns = rawget(C, "snap"); local ch = Ns and Ns.takeChanged and Ns.takeChanged()
     if ch then
@@ -2241,6 +2442,18 @@ local function friendTick(S, clock)
   if F.on.families and next(F.host.m) ~= nil and clock - F.t.fam >= (F.exact and cfg.exactFamEvery or cfg.famEvery) then   -- lane 42: 1 s in exact mode
     if addJob("friendFam", friendFamJob, { clock = clock, paused = A.isPaused() and true or false }) then F.t.fam = clock end
   end
+  -- (item 2's residue, step 2: sitting l64d12, the friend's two plot pieces came at the list's END, yet after this
+  -- tick's first look: made in this tick, after it; in l64d12 right after friendWorkers set a rival house's workers)
+  -- the list's end is looked at again at the end of the tick; what it takes in gets the host's values in this tick.
+  -- Off: Coop.facts.on.tailAgain = false.
+  if ex and F.idx and F.on.newAtOnce and F.on.newTail ~= false and F.on.tailAgain ~= false then
+    local n0 = F.stats.newTail or 0
+    tailLook(S)
+    if (F.stats.newTail or 0) > n0 then
+      bump("tailAgain")
+      if cfg.fastFriend and F.on.stock and next(F.dirty) ~= nil then timed("friendFast", friendFast, clock) end
+    end
+  end
 end
 
 -- ---------------------------------------------------------------- plug-in
@@ -2264,8 +2477,31 @@ local function costLine(S, clock)
   F.prev = {}; for k, v in pairs(st) do F.prev[k] = v end
 end
 
+-- (lane 83) F.burnLive(): this copy writes the host's fuel values (exact mode, the values on, the rules refueled and
+-- refuelDay not switched off): the condition for NOBURN (coop_patch.lua), which stops this copy's own day burn
+F.burnLive = function()
+  return F.exact == true and F.on.values == true and RULE.rf ~= nil and RULE.rf.on ~= false and RULE.rd ~= nil and RULE.rd.on ~= false
+end
+-- (lane 83, test only: cfg.burnTrace) every change of a fuel building's refueled flag between two ticks, "own" (this
+-- copy's game) or "ours" (the rule's write, logged where it is made): trace RF own|ours <bkey> <old> -> <new> day=<d>
+local function burnTrace(S)
+  if not (F.cfg.burnTrace and F.idx and F.idx.map) then return end
+  F.bt = F.bt or {}
+  local d = -1; pcall(function() d = S.eng:getDaysTotal() end)
+  for k, e in pairs(F.idx.map) do
+    if e.res and valid(e.b) then
+      local ok, v = pcall(function() return e.b.refueled and 1 or 0 end)
+      if ok then
+        local was = F.bt[k]; F.bt[k] = v
+        if was ~= nil and was ~= v then log("trace RF own %s %d -> %d day=%s", k, was, v, tostring(d)) end
+      end
+    end
+  end
+end
+F.burnTraceTick = burnTrace
 local function tick(S, clock)
   if S.role ~= "host" and S.role ~= "friend" then return end
+  if F.cfg.burnTrace then pcall(burnTrace, S) end
   local t0 = os.clock()
   fresh(S)
   F.me = addr(S.p1)

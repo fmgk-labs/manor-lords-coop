@@ -769,6 +769,21 @@ end
 --           copy that no host merchant holds for 1.5 s while the host's lines come: taken out (lane 73's rule).
 -- Test switches, friend console: Coop.m73lvspawn = false (no stand-in is made), Coop.m73lvdestroy = false.
 local LV_EVERY, LV_AFTER, LV_GONE, LV_REMAKE, LV_TRIES, LV_NEAR = 0.5, 1.5, 1.0, 2.5, 5, 30000
+local LV_FAST = 0.5   -- (lane 83, round 9) a host merchant whose line names the animal he leads: his stand-in (with his animal) after this long, not LV_AFTER (run 35d: the pairs came 2.0-2.5 s after the host's)
+local LV_NEWWAY = 300        -- (lane 64) cm: the host's way end this far from where a taken stand-in's walk ended is a new way
+-- (lane 64, item 4 after 0.2.7; sittings l64w1 to l64w3) THE HOLD. A livestock merchant lives exactly as long as he has
+-- a task (lane 82): with his task list empty the game takes him off its livestockMerchants list within 0.07 to 0.42 s
+-- and out of the world 0.2 to 0.5 s later; a walk to the place he stands on ends in a frame or two. The host's
+-- merchant has ONE task (type 40, import livestock) whose way changes: a first leg of 7 to 8 m at the trade point, a
+-- wait of 0.1 to 0.2 s at its end, then the long way. A stand-in is made during that leg, with a walk to its end: when
+-- his walk ended before the host's long way came, he was taken (l64pin19, l64pin20, l64pin23's u571; in l64w1 and
+-- l64w2 the long way came 1.5 m, 0.85 m and 0 m before a stand-in's walk's end). His Speed (SMUnit +590h; 15.625 on
+-- every merchant seen) at 0.01 holds him: he stands (locomotionIsIdle) with his walk kept and stays on the list (l64w3:
+-- 5 s at speeds 8 and 2) and walks on when it is put back. So a stand-in within LV_HOLD of his walk's end is held
+-- there (every tick) until the module gives him another walk (the host's new end: his Speed is put back first) or
+-- takes him out (the host's merchant gone); a walk whose end is within LV_HOLD of where he stands goes LV_HOLD_AWAY
+-- from him instead (toward his building) and he is held at once. Off: Coop.m64lvHold = false.
+local LV_HOLD, LV_HOLD_SPEED, LV_HOLD_AWAY, LV_HOLD_MAX = 300, 0.01, 400, 600
 local LV_SILENT = 5.0
 -- (run P5) A stand-in stands for about half a second after every walk he is given (his way is being found) while the
 -- host's walks on (7 m a second of real time at speed 4): put where the host's was and given a walk, he was 3.5 to
@@ -802,13 +817,16 @@ local function hostAnimal(S, u, id, p, clock)
   M.lvAn = M.lvAn or {}
   local c = M.lvAn[id]
   if c and c.u then
-    local okA, keep = pcall(function() if not valid(c.u) then return false end; local ts = c.u.Tasks; return tonumber(c.u.currentUnitRole) ~= 7 and #ts > 0 and tonumber(ts[1].Type) == 41 end)
+    local okA, keep = pcall(function() if not valid(c.u) then return false end; local ts = c.u.Tasks; return tonumber(c.u.currentUnitRole) ~= 7 and ((#ts > 0 and tonumber(ts[1].Type) == 41) or (c.fresh and #ts == 0 and clock - c.t < 3.0)) end)
     if okA and keep then return c.u end
     -- (lane 82c) delivered: its task is no longer of type 41; it walks on to its stable by itself: named for a while yet
     if valid(c.u) then M.lvAnAfter = M.lvAnAfter or {}; if not M.lvAnAfter[id] then M.lvAnAfter[id] = { u = c.u, t = clock } end end
     c = nil; M.lvAn[id] = nil
   end
-  if c and clock - c.t < 2.0 then return nil end
+  -- (lane 83, round 8) looked for again at every look (0.5 s), was every 2 s: the game gives the new animal its task
+  -- a moment after the spawn, and a friend's stand-in (made 1.5 s after his first line) then came with no animal named
+  -- (run 35c: 3 of 4 pairs made apart)
+  if c and clock - c.t < (tonumber(C.m83anRetry) or 0.5) then return nil end
   local taken = {}; for k, x in pairs(M.lvAn) do if k ~= id and x.u then local a = hex(x.u); if a then taken[a] = true end end end
   local best, bd
   pcall(function()
@@ -824,7 +842,24 @@ local function hostAnimal(S, u, id, p, clock)
       end
     end
   end)
-  M.lvAn[id] = { u = best, t = clock }
+  -- (lane 83, round 9) none with its task yet: at the merchant's first looks, a unit made since the last look (the game
+  -- makes his animal in the frame it makes him and gives it its task a moment later), within 40 m of him and with no
+  -- task, is his animal; kept so for 3 s while it has no task (then its task must be his, type 41)
+  local fresh = false
+  if not best and M.uaPrev and (not c or c.firstLook) then
+    pcall(function()
+      local arr = S.eng.unitArr; local n = #arr
+      for i = 1, n do
+        local a = un(arr[i])
+        if valid(a) and tonumber(a.currentUnitRole) ~= 7 and not M.uaPrev[hex(a) or "-"] and #a.Tasks == 0 then
+          local q = a.realPos; local d = (q.X - p.X) ^ 2 + (q.Y - p.Y) ^ 2
+          if d < 4000 * 4000 and (not bd or d < bd) and not taken[hex(a) or "-"] then best, bd = a, d; fresh = true end
+        end
+      end
+    end)
+  end
+  M.lvAn[id] = { u = best, t = clock, fresh = fresh or nil, firstLook = (not c and not best) or nil }
+  if fresh then stat(S, "m83anFresh") end
   if best and M.lvAnAfter then local ab = hex(best); for k, x in pairs(M.lvAnAfter) do if valid(x.u) and hex(x.u) == ab then M.lvAnAfter[k] = nil end end end   -- (82c: led again)
   return best
 end
@@ -862,6 +897,8 @@ local function hostLv(S, clock)
     end
   end)
   if not ok then return end
+  -- (lane 83, round 9) the units of this look, for the next look's "made since" (hostAnimal)
+  pcall(function() local t = {}; local arr = S.eng.unitArr; for i = 1, #arr do local a = un(arr[i]); if valid(a) then local ad = hex(a); if ad then t[ad] = true end end end; M.uaPrev = t end)
   for id in pairs(M.lvEnds) do if not seen[id] then M.lvEnds[id] = nil end end
   for id in pairs(M.lvPrev) do if not seen[id] then M.lvPrev[id] = nil end end
   if M.lvAn then for id, c in pairs(M.lvAn) do if not seen[id] then
@@ -909,13 +946,50 @@ local function findBuilding(S, key, x, y)
       end
     end
   end)
-  return best or any            -- (he is put where the host's stands: any building of this copy serves the call)
+  return best or any, best      -- (he is put where the host's stands: any building of this copy serves the call; the second: only the one named)
 end
 -- a walk to a place: no building, no goods (the jobs module's "walk there", type 17). Made anew for every give: a
 -- record holds nothing of an earlier world.
 local function lvWalk(x, y, z)
   local function P() return { Pos = { X = x + 0.0, Y = y + 0.0, Z = z + 0.0 }, floor = 0, Rotation = { Pitch = 0.0, Yaw = 0.0, Roll = 0.0 } } end
   return { Type = 17, TargetLocation = P(), finalLocation = P(), targetEntityLocation = { X = x + 0.0, Y = y + 0.0, Z = z + 0.0 }, resourceType = 0, resourceAmt = 0, executed = false, ID = -1, bPaidInAdvance = false }
+end
+-- (lane 64, item 4) THE HOLD (see LV_HOLD): a held stand-in's own Speed is put back; a stand-in is held at his place
+local function lvLetGo(S, L)
+  if not L.held then return end
+  L.held = nil
+  if L.u and valid(L.u) then local ok = pcall(function() L.u.Speed = (L.spd0 or 15.625) + 0.0 end); stat(S, ok and "m64lvLetGo" or "m64lvHoldFail") end
+end
+local function lvHold(S, L, what)
+  if L.held or not (L.u and valid(L.u)) then return end
+  if not L.spd0 then local ok, v = pcall(function() return L.u.Speed end); v = ok and tonumber(v); L.spd0 = (v and v > 1) and v or 15.625 end
+  local ok = pcall(function() L.u.Speed = LV_HOLD_SPEED + 0.0 end)
+  if ok then L.held = true; stat(S, what or "m64lvHold") else stat(S, "m64lvHoldFail") end
+end
+-- every walk this module gives a stand-in: to the end of the host's way (L.e keeps that end: newEnd and the hold go by
+-- it); a held stand-in is let go first. An end within LV_HOLD of where he stands (he is made at the host's merchant
+-- who waits at the end of his first leg, l64w1's stand-in 704): the walk goes LV_HOLD_AWAY from him toward his
+-- building (else along the host's way), and he is held at once, so his task list is never empty.
+local function lvGive(S, L, u, h)
+  lvLetGo(S, L); L.lastP = nil
+  local tx, ty = h.tx, h.ty
+  local near = false
+  if C.m64lvHold ~= false then
+    local okP, px, py = pcall(function() local q = u.realPos; return q.X, q.Y end)
+    if okP and px and (tx - px) ^ 2 + (ty - py) ^ 2 < LV_HOLD * LV_HOLD then
+      local _, bx, by = (h.bk or ""):match("^(%d+),(%-?%d+),(%-?%d+)$"); bx, by = tonumber(bx), tonumber(by)
+      local dx, dy = (bx or tx) - px, (by or ty) - py
+      local d = math.sqrt(dx * dx + dy * dy)
+      if d < 100 then dx, dy = h.vx or 0, h.vy or 0; d = math.sqrt(dx * dx + dy * dy) end
+      if d < 1 then dx, dy, d = 1, 0, 1 end
+      tx, ty = px + dx / d * LV_HOLD_AWAY, py + dy / d * LV_HOLD_AWAY
+      near = true
+    end
+  end
+  local okT, eT = pcall(function() u:setTask(lvWalk(tx, ty, h.tz)) end)
+  if okT then L.e = { h.tx, h.ty } end
+  if okT and near then lvHold(S, L, "m64lvHoldAtEnd") end
+  return okT, eT
 end
 -- (lane 82b) THE 3-SECOND TRACK. Run lvA1 (speed 8, host merchant 15 m a second): the stand-in walked the host's way
 -- within 1.6 m for 21 s; then a line found him "over 2.5 m off" (the host's place moved on by his velocity for the
@@ -935,11 +1009,12 @@ local LV_TRACK, LV_BEHIND = 2.5, 250      -- (s; cm: a stand-in or an animal on 
                                            --  400 until lane 82c: run lvE1, a stand-in 3.7 m behind at speed 8 for his whole walk)
 -- (lane 82c) a unit on the host's track but a steady distance behind (run lvE1: an animal 12.5 m behind its host animal for
 -- the whole walk, at the same pace): over LV_BEHIND from the host's place now in two lines, at most every 3 s (an animal:
--- every 1 s; run lvE2: a friend's ox walks slower than the host's beside its merchant), it is put
+-- after one line, at most every 0.5 s; runs lvE2, lvE4: a friend's ox walks slower than the host's, and a 4.5 m lag
+-- lasted over a second), it is put
 -- there with its way kept (PathPoint set first; no put when that fails: a new walk would stall it)
-local function catchUp(S, st, u, px, py, hx, hy, hz, clock, statName, every)
+local function catchUp(S, st, u, px, py, hx, hy, hz, clock, statName, every, lines)
   st.behind = ((px - hx) ^ 2 + (py - hy) ^ 2 > LV_BEHIND * LV_BEHIND) and (st.behind or 0) + 1 or 0
-  if st.behind < 2 or clock - (st.catchT or -100) < (every or 3.0) then return end
+  if st.behind < (lines or 2) or clock - (st.catchT or -100) < (every or 3.0) then return end
   st.behind = 0; st.catchT = clock
   if alignWayFwd and alignWayFwd(u, hx, hy) then
     local okW = pcall(function() u.realPos = { X = hx, Y = hy, Z = hz }; u:K2_SetActorLocation({ X = hx, Y = hy, Z = hz }, false, {}, true) end)
@@ -997,6 +1072,46 @@ alignWayFwd = alignWay
 -- end of the host merchant's way (type 17, as the stand-in; again every 2 s while it has no task) and put where the
 -- host's animal is when off that animal's track in two lines (beyond 15 m at once). When the host's merchant is gone
 -- (the animal delivered) it is left where it is: by the stable. Switch: Coop.m82lvanimal = false (friend console).
+-- (lane 82d) for the facts module: where to make an animal of this kind, when a stand-in's host merchant leads one and
+-- this copy has none for him yet (nil otherwise)
+-- (lane 64, the oxen of l82r) ... and only for the region of the building he leads it to (<r>, with <S>): the facts
+-- module asked for an ox of the player's town while a rival's merchant led one to the rival's stable (l82r: the
+-- town's make 1 s before his stand-in was made), and the town's ox would have stood at his place by the map's edge. A
+-- building that cannot be found by its key gives no place (the animal is made beside one of its kind, as before).
+-- (lane 83, round 8) for the facts module: is a host livestock merchant leading an animal of <role> into region <r>
+-- whose stand-in this copy has not made yet (while his tries last)? Then his animal is made with him (the stand-in).
+function M.leadPending(role, r, S)
+  if C.m83pair == false or C.m82lvanimal == false then return false end
+  local want = valid(r) and hex(r) or nil; if not want then return false end
+  for _, L in pairs(M.lv or {}) do
+    local h = L.lastH
+    if h and h.ax and h.arole == role and not L.u and (L.madeN or 0) < LV_TRIES and os.clock() - (L.lastT or -100) <= 2.0 and h.bk and h.bk ~= "-" then
+      local _, b = findBuilding(S, h.bk, h.x, h.y)
+      local fit = false
+      if b then pcall(function() local rb = b:getRegion(); fit = valid(rb) and hex(rb) == want end) end
+      if fit then return true end
+    end
+  end
+  return false
+end
+function M.leadPlace(role, r, S)
+  if C.m82lvanimal == false then return nil end
+  local want = (r ~= nil and S ~= nil) and (valid(r) and hex(r) or false) or nil
+  if want == false then return nil end
+  for _, L in pairs(M.lv or {}) do
+    local h = L.lastH
+    if L.puppet ~= false and h and h.ax and h.arole == role and not (L.an and valid(L.an)) and os.clock() - (L.lastT or -100) <= 2.0 then
+      local fit = want == nil
+      if want and h.bk and h.bk ~= "-" then
+        local _, b = findBuilding(S, h.bk, h.x, h.y)
+        if b then pcall(function() local rb = b:getRegion(); fit = valid(rb) and hex(rb) == want end) end
+      end
+      if fit then return { X = h.ax + 0.0, Y = h.ay + 0.0, Z = h.az + 0.0 } end
+      stat(S, "m64leadOtherRegion")
+    end
+  end
+  return nil
+end
 local function lvAnimal(S, L, h, clock, held)
   local a = L.an
   if a and not valid(a) then a = nil; L.an = nil end
@@ -1006,8 +1121,17 @@ local function lvAnimal(S, L, h, clock, held)
     -- facts module's list)
     local F = rawget(C, "facts"); local list = F and F.made
     if type(list) ~= "table" then stat(S, "m82lvAnNone"); return end
+    -- (lane 64, the lead's call of 2026-11-21, lane 82's open hole) the region of the building the line names, and only
+    -- of that one (findBuilding's second return: its first is any building when the named one is not found); a line
+    -- with no building ("-"): the region at the end of his way; no region known: no made animal is taken (one of
+    -- another town's count would be led off and stand at the buyer's stable)
     local reg
-    if h.bk ~= "-" then local b = findBuilding(S, h.bk, h.x, h.y); if b and h.bk:match("^(%d+),") then pcall(function() local r = b:getRegion(); if valid(r) then reg = hex(r) end end) end end
+    if h.bk ~= "-" then
+      if h.bk:match("^(%d+),") then local _, b = findBuilding(S, h.bk, h.x, h.y); if b then pcall(function() local r = b:getRegion(); if valid(r) then reg = hex(r) end end) end end
+    elseif h.tx and h.ty then
+      pcall(function() local r = S.eng:getRegionByPos({ X = h.tx + 0.0, Y = h.ty + 0.0, Z = (h.tz or 0) + 0.0 }, false); if valid(r) then reg = hex(r) end end)
+    end
+    if not reg and C.m64lvAnRegion ~= false then stat(S, "m64lvAnNoRegion"); stat(S, "m82lvAnNone"); return end
     M.lvAnUsed = M.lvAnUsed or {}
     for i = #list, 1, -1 do
       local m = list[i]
@@ -1041,7 +1165,10 @@ local function lvAnimal(S, L, h, clock, held)
     stat(S, okW and "m82lvAnPut" or "m82lvAnPutFail")
     if not idle and not newEnd and alignWay(a, h.ax, h.ay) then stat(S, "m82lvAnAlign") else idle = true end
   elseif not idle and not newEnd then
-    L.anSt = L.anSt or {}; catchUp(S, L.anSt, a, p[1], p[2], h.ax, h.ay, h.az, clock, "m82lvAnCatch", 1.0)
+    -- (lane 82, runs lvE7 and lvE8, the same game case, measured on the wire: with this catch-up after one line every
+    -- 0.5 s the led animal was over 3 m in 45 of 369 readings, with 0.2.7's every 1 s after two lines in 8 of 361:
+    -- each put stalls it while its way is found. Back to 0.2.7's; the delivered animal keeps 0.5 s after one line.)
+    L.anSt = L.anSt or {}; catchUp(S, L.anSt, a, p[1], p[2], h.ax, h.ay, h.az, clock, "m82lvAnCatch", 1.0, 2)
   end
   if newEnd or (idle and clock - (L.anWalkT or -100) >= 1.0) then
     L.anWalkT = clock
@@ -1070,9 +1197,25 @@ function M.animalFollow(S, rec, Aa, clock)
     stat(S, okW and "m82lvAAPut" or "m82lvAnPutFail")
     if not idle and not newEnd and alignWay(a, Aa.ax, Aa.ay) then stat(S, "m82lvAnAlign") else idle = true end
   elseif not idle and not newEnd then
-    rec.st = rec.st or {}; catchUp(S, rec.st, a, p[1], p[2], Aa.ax, Aa.ay, Aa.az, clock, "m82lvAACatch", 1.0)
+    rec.st = rec.st or {}; catchUp(S, rec.st, a, p[1], p[2], Aa.ax, Aa.ay, Aa.az, clock, "m82lvAACatch", 0.5, 1)
   end
   local far = (Aa.tx - Aa.ax) ^ 2 + (Aa.ty - Aa.ay) ^ 2 >= 100 * 100        -- (the host's stands at its end: no walk)
+  -- (lane 82d) THE HOST'S ANIMAL STANDS. Run lvE3: after the delivery the host's mule stood (no task) while this copy's
+  -- slid off on its own at 6.5 m/s with no task (its game moving it towards its new building); each put brought it
+  -- back and it slid off again (85 readings over 3 m in 90 s). Now, while the host's stands, this copy's is given a
+  -- walk to the host animal's place (a stop there), again whenever it is over 1 m off, at most every second.
+  -- (lane 82d, run lvE4) That walk, given again and again, sent it on paths of its own around the spot (8 to 41
+  -- points), and this copy's game made it wander near its building while the host's stood: up to 4 m. Now the walk
+  -- is given once, when the host's stops; from then until it walks again, the tick pins this copy's at the host
+  -- animal's place (put when over 1 m off: M.lvSweep).
+  if not far then
+    rec.e = nil
+    if not rec.hold then
+      local okT = pcall(function() a:setTask(lvWalk(Aa.ax, Aa.ay, Aa.az)) end)
+      stat(S, okT and "m82lvAAHold" or "m82lvAnWalkFail")
+    end
+    rec.hold = { Aa.ax, Aa.ay, Aa.az, clock }
+  else rec.hold = nil end
   if far and (newEnd or (idle and clock - (rec.walkT or -100) >= 1.0)) then
     rec.walkT = clock
     local okT = pcall(function() a:setTask(lvWalk(Aa.tx, Aa.ty, Aa.tz)) end)
@@ -1119,7 +1262,7 @@ local function onFV(S, w)
       log("merchants: the %s of the host's livestock merchant is off this copy's livestock merchant list (unit id %d): taken as gone", L.puppet and "stand-in" or "own merchant", iid(L.u.UniqueID))
       stat(S, "m82lvOffList"); L.u = false
     end
-    if L.u == false or (L.u and not valid(L.u)) then L.u = nil; L.goneT = clock; L.e = nil; if L.puppet then stat(S, "m82lvStandInEnded") end end
+    if L.u == false or (L.u and not valid(L.u)) then L.u = nil; L.goneT = clock; L.offE = L.e; L.e = nil; if L.puppet then stat(S, "m82lvStandInEnded") end end
     if L.u then local a = hex(L.u); if a then held[a] = true end end
     if L.an and valid(L.an) then local a = hex(L.an); if a then held[a] = true end end
   end
@@ -1127,6 +1270,8 @@ local function onFV(S, w)
   for _, h in ipairs(host) do
     local L = M.lv[h.id]; if not L then L = { seenT = clock, trk = {} }; M.lv[h.id] = L end
     L.lastT = clock
+    L.hp = { h.x, h.y, h.z, h.vx, h.vy, clock }      -- (82c: the host's place of this line, moved on by the tick while his way is found)
+    L.lastH = h
     trackPush(L.trk, h.x, h.y, clock)
     if not L.u then
       -- 1 this copy's own merchant of the same order
@@ -1141,7 +1286,14 @@ local function onFV(S, w)
       if best then
         L.u = best; L.puppet = false; held[hex(best)] = true; stat(S, "m82lvOwn")
         log("merchants: the host's livestock merchant u%s is this copy's own (unit id %d, %.0f m from the host's): no stand-in is made", h.id, iid(best.UniqueID), math.sqrt(bd) / 100)
-      elseif C.m73lvspawn ~= false and clock - L.seenT >= LV_AFTER and (L.madeN or 0) < LV_TRIES and clock - (L.goneT or -100) >= LV_REMAKE then
+      -- (lane 64, the lead's list of the night, item 4) a stand-in the game took away at his walk's end while the host's
+      -- merchant stood at his way's end (handing over at the stable), when the host's merchant has a new way since: made
+      -- again at this line, not after LV_REMAKE. l64pin20: made with a walk of 0 m, taken away 1.7 s later, made again
+      -- 2.7 s after that when the host's walked off (642 m): the count 0 here, 1 on the host, past 3 s (section M).
+      -- l64pin19 the same with a walk of 4.7 m. A host merchant whose way end is where it was waits LV_REMAKE as before.
+      elseif C.m73lvspawn ~= false and clock - L.seenT >= ((h.ax and C.m83fast ~= false) and LV_FAST or LV_AFTER) and (L.madeN or 0) < LV_TRIES and (clock - (L.goneT or -100) >= LV_REMAKE
+          or (C.m64lvNewWay ~= false and L.offE and clock - (L.goneT or -100) >= LV_EVERY and (h.tx - L.offE[1]) ^ 2 + (h.ty - L.offE[2]) ^ 2 >= LV_NEWWAY * LV_NEWWAY)) then
+        if L.offE and clock - (L.goneT or -100) < LV_REMAKE then stat(S, "m64lvNewWay") end
         -- 2 a stand-in: the game's own spawn and, in the same call, a walk to the end of the host's way
         L.madeN = (L.madeN or 0) + 1
         local b = findBuilding(S, h.bk ~= "-" and h.bk or nil, h.x, h.y)
@@ -1154,11 +1306,39 @@ local function onFV(S, w)
         if v then
           local lx, ly = h.x + h.vx * LV_LEAD, h.y + h.vy * LV_LEAD
           pcall(function() v.realPos = { X = lx, Y = ly, Z = h.z }; v:K2_SetActorLocation({ X = lx, Y = ly, Z = h.z }, false, {}, true) end)
-          local okT, eT = pcall(function() v:setTask(lvWalk(h.tx, h.ty, h.tz)) end)
-          L.u = v; L.puppet = true; L.e = { h.tx, h.ty }; L.giveT = clock; L.off = 0; local a = hex(v); if a then held[a] = true end
+          L.u = v; L.puppet = true; L.held = nil; L.spd0 = nil
+          local okT, eT = lvGive(S, L, v, h)
+          L.offE = nil; L.giveT = clock; L.off = 0; local a = hex(v); if a then held[a] = true end
           stat(S, "m73lvMade")
-          log("merchants: the host's livestock merchant u%s has none here: a stand-in made (unit id %d, try %d) at the host's place %d,%d, walking to %d,%d (%s)", h.id, iid(v.UniqueID), L.madeN, math.floor(h.x), math.floor(h.y),
-              math.floor(h.tx), math.floor(h.ty), okT and "walk given" or ("walk NOT given: " .. tostring(eT)))
+          -- (lane 83, round 8) his animal in the same tick, in the region of the building he leads it to (the rule of
+          -- leadPlace); the facts module stands back for it (M.leadPending). No building there: left to the facts module
+          if h.ax and h.arole and not (L.an and valid(L.an)) and C.m83pair ~= false then
+            local FA = rawget(C, "facts"); local reg
+            if h.bk ~= "-" then local _, bb = findBuilding(S, h.bk, h.x, h.y); if bb then pcall(function() local rr = bb:getRegion(); if valid(rr) then reg = rr end end) end end
+            -- one the facts module made already for this count (free, of his kind, in that region: lvAnimal's rule) is
+            -- his; only when there is none is one made (no second animal)
+            local an, ready
+            if reg and FA and type(FA.made) == "table" then
+              local rh = hex(reg); M.lvAnUsed = M.lvAnUsed or {}
+              for i = #FA.made, 1, -1 do
+                local m = FA.made[i]
+                if type(m) == "table" and m.role == h.arole and valid(m.u) then
+                  local ad = hex(m.u)
+                  local okD, fit = pcall(function() return not m.u.dead and not valid(m.u.animalAssignedTo) and valid(m.r) and hex(m.r) == rh end)
+                  if ad and not held[ad] and not M.lvAnUsed[ad] and okD and fit then an = m.u; ready = true; break end
+                end
+              end
+            end
+            if not an then an = reg and FA and FA.makeAnimal and FA.makeAnimal(S, reg, h.arole, { X = h.ax + 0.0, Y = h.ay + 0.0, Z = h.az + 0.0 }) end
+            if ready then stat(S, "m83pairTookMade") end
+            if an then
+              L.an = an; L.anTrk = {}; L.anOff = 0; L.anWalkT = nil; L.anE = nil
+              M.lvAnUsed = M.lvAnUsed or {}; M.lvAnUsed[hex(an) or "-"] = true; held[hex(an) or "-"] = true
+              stat(S, "m83pairMade")
+            else stat(S, reg and "m83pairFailed" or "m83pairNoRegion") end
+          end
+          log("merchants: the host's livestock merchant u%s has none here: a stand-in made (unit id %d, try %d) at the host's place %d,%d, walking to %d,%d (%s%s)", h.id, iid(v.UniqueID), L.madeN, math.floor(h.x), math.floor(h.y),
+              math.floor(h.tx), math.floor(h.ty), okT and "walk given" or ("walk NOT given: " .. tostring(eT)), L.held and "; that end is where he stands: held there" or "")
         else
           stat(S, "m73lvSpawnFail"); log("merchants: the host's livestock merchant u%s has none here and no stand-in could be made: %s (try %d of %d)", h.id, tostring(why), L.madeN, LV_TRIES)
         end
@@ -1189,7 +1369,7 @@ local function onFV(S, w)
           local np = 0; pcall(function() np = #u.Path end)
           if not off and not idle and np < 2 and d2 > lim * lim then
             local okW = pcall(function() u.realPos = { X = h.x, Y = h.y, Z = h.z }; u:K2_SetActorLocation({ X = h.x, Y = h.y, Z = h.z }, false, {}, true) end)
-            stat(S, okW and "m82lvStallPut" or "m82lvPutFail"); L.stallPut = true
+            stat(S, okW and "m82lvStallPut" or "m82lvPutFail"); L.stallPut = true; L.lastP = nil
           elseif L.stallPut and np >= 2 then
             L.stallPut = nil
             local okA = pcall(function() local q = u.realPos; return alignWay(u, q.X, q.Y) end)
@@ -1197,10 +1377,13 @@ local function onFV(S, w)
           end
           if off then
             L.off = 0
+            lvLetGo(S, L)          -- (lane 64, item 4) a held stand-in put elsewhere walks on from there (held again near the end)
             local okW = pcall(function() u.realPos = { X = h.x, Y = h.y, Z = h.z }; u:K2_SetActorLocation({ X = h.x, Y = h.y, Z = h.z }, false, {}, true) end)
-            stat(S, okW and "m82lvPut" or "m82lvPutFail")
+            stat(S, okW and "m82lvPut" or "m82lvPutFail"); L.lastP = nil
             if not idle and not newEnd and alignWay(u, h.x, h.y) then stat(S, "m82lvAlign") else idle = true end
-          elseif not idle and not newEnd and clock - (L.giveT or -100) >= LV_GRACE then
+          elseif not idle and not newEnd and not L.held and clock - (L.giveT or -100) >= LV_GRACE then
+            -- (lane 64, item 4: not while held: held within LV_HOLD of the end the host's merchant waits at, he is not
+            -- behind on the host's way, and a put onto that end could end his walk)
             -- (run lvC1) on the host's track but a steady second behind (7.7 m at speed 4: the stall after his first
             -- walk): over LV_BEHIND from the host's place now in two lines, at most every 3 s, he is put there with his
             -- way kept (PathPoint set first; no put when that fails: a new walk would stall him again)
@@ -1209,13 +1392,13 @@ local function onFV(S, w)
               L.behind = 0; L.catchT = clock
               if alignWay(u, h.x, h.y) then
                 local okW = pcall(function() u.realPos = { X = h.x, Y = h.y, Z = h.z }; u:K2_SetActorLocation({ X = h.x, Y = h.y, Z = h.z }, false, {}, true) end)
-                stat(S, okW and "m82lvCatch" or "m82lvPutFail")
+                stat(S, okW and "m82lvCatch" or "m82lvPutFail"); L.lastP = nil
               else stat(S, "m82lvCatchNoWay") end
             end
           end
           if idle or newEnd then
-            local okT = pcall(function() u:setTask(lvWalk(h.tx, h.ty, h.tz)) end)
-            if okT then L.e = { h.tx, h.ty }; L.giveT = clock; stat(S, "m82lvWalk") else stat(S, "m82lvWalkFail") end
+            local okT = lvGive(S, L, u, h)
+            if okT then L.giveT = clock; stat(S, "m82lvWalk") else stat(S, "m82lvWalkFail") end
           end
           if h.ax and C.m82lvanimal ~= false then local okA, eA = pcall(lvAnimal, S, L, h, clock, held); if not okA then stat(S, "m82lvAnErr"); M.lvAnErr = tostring(eA) end end
         elseif d2 > lim * lim then
@@ -1242,6 +1425,66 @@ end
 -- lines come: taken out (lane 73's rule).
 function M.lvSweep(S, clock)
   if not M.lv or C.hold or C.m58off then return end
+  -- (lane 64, item 4) THE HOLD, every tick (at speed 8 a stand-in walks 15 m a second: a line every 0.5 s would come
+  -- after his walk had ended): a stand-in nearer his walk's end than LV_HOLD, or than three of his steps since the tick
+  -- before (a slow frame: the friend ran 81 ms a frame in l64pin23, a frame gap of 1 to 2.7 s in l82f), stands there,
+  -- his walk kept. A held one whose Speed the game set again is held again. Switched off: every held one let go.
+  for hid, L in pairs(M.lv) do
+    if L.held and (C.m64lvHold == false) then lvLetGo(S, L)
+    elseif L.puppet and L.e and L.u and valid(L.u) and C.m64lvHold ~= false then
+      local okP, x, y = pcall(function() local q = L.u.realPos; return q.X, q.Y end)
+      if okP and x then
+        if L.held then
+          local okS, sp = pcall(function() return L.u.Speed end)
+          if okS and tonumber(sp) and sp > 1 then pcall(function() L.u.Speed = LV_HOLD_SPEED + 0.0 end); stat(S, "m64lvHoldAgain") end
+        else
+          local step = L.lastP and math.sqrt((x - L.lastP[1]) ^ 2 + (y - L.lastP[2]) ^ 2) or 0
+          local lim = math.min(LV_HOLD_MAX, math.max(LV_HOLD, 3 * step))    -- (a put's jump is no step: lastP is dropped at every put and walk)
+          local d = math.sqrt((x - L.e[1]) ^ 2 + (y - L.e[2]) ^ 2)
+          if d < lim then
+            lvHold(S, L)
+            if L.held then log("merchants: the stand-in of the host's livestock merchant u%s is held %.0f cm from his walk's end (his step %.0f cm a tick), his walk kept", tostring(hid), d, step) end
+          end
+        end
+        L.lastP = { x, y }
+      end
+    end
+  end
+  -- (lane 82c) WHILE HIS WAY IS FOUND, EVERY TICK. Run lvE2, merchant 523: 2.45 s after the host's came his stand-in
+  -- (no way yet) stood 8.2 m from the host's: he was put at the host's place at each line only (0.5 s), while the
+  -- host's walked 7.8 m a second. Now a stand-in with a walk but no way yet is put, every tick, at the host's place of
+  -- the last line moved on by its velocity for the time since (at most 1 s on).
+  for _, L in pairs(M.lv) do
+    if L.puppet and L.u and L.hp and valid(L.u) and clock - L.hp[6] <= 1.0 then
+      local okS, stall = pcall(function() return #L.u.Tasks > 0 and #L.u.Path < 2 end)
+      if okS and stall then
+        local dt = clock - L.hp[6]; local x, y, z = L.hp[1] + L.hp[4] * dt, L.hp[2] + L.hp[5] * dt, L.hp[3]
+        local okW = pcall(function() L.u.realPos = { X = x, Y = y, Z = z }; L.u:K2_SetActorLocation({ X = x, Y = y, Z = z }, false, {}, true) end)
+        if okW then L.stallPut = true; L.lastP = nil; stat(S, "m82lvStallTick") end   -- (lane 64: a put is no step of THE HOLD)
+      end
+    end
+  end
+  -- (lane 82d, run lvE4) the animal is taken on the tick, not only on the next line: the facts module makes it at the
+  -- stable and it stood there up to 0.5 s (two readings 535 m off) until the line after
+  for _, L in pairs(M.lv) do
+    local h = L.lastH
+    if L.puppet and h and h.ax and not L.an and valid(L.u) and clock - L.lastT <= 1.0 and C.m82lvanimal ~= false then
+      local held = {}; for _, L2 in pairs(M.lv) do if L2.an and valid(L2.an) then local a = hex(L2.an); if a then held[a] = true end end end
+      local okA = pcall(lvAnimal, S, L, h, clock, held)
+      if okA and L.an then stat(S, "m82lvAnTick") end
+    end
+  end
+  -- (lane 82d) a delivered animal whose host animal stands: pinned at its place every tick (see M.animalFollow)
+  for _, rec in pairs(M.lvAnF or {}) do
+    local hd = rec.hold
+    if hd and clock - hd[4] <= 1.5 and valid(rec.a) then
+      local okP, d2 = pcall(function() local q = rec.a.realPos; return (q.X - hd[1]) ^ 2 + (q.Y - hd[2]) ^ 2 end)
+      if okP and d2 > 100 * 100 then
+        local okW = pcall(function() rec.a.realPos = { X = hd[1], Y = hd[2], Z = hd[3] }; rec.a:K2_SetActorLocation({ X = hd[1], Y = hd[2], Z = hd[3] }, false, {}, true) end)
+        if okW then stat(S, "m82lvAAPin") end
+      end
+    end
+  end
   local held = {}
   for id, L in pairs(M.lv) do
     -- (lane 82c) gone only when a LATER line of the host's no longer names him (or no line at all for LV_SILENT s).
@@ -1310,6 +1553,9 @@ end
 local function tick(S, clock)
   if not (valid(S.eng) and valid(S.p1) and S.sc and valid(S.sc)) then return end
   if S.role == "host" then hostTick(S, clock); hostInventory(S, clock); hostLv(S, clock) elseif S.role == "friend" then friendTick(S, clock); M.lvSweep(S, clock) end
+  -- (lane 64, item 4) this copy no longer a friend (it left the co-op game, or took the host's part): a stand-in held
+  -- by THE HOLD is let go, so the game's own rule ends him at his walk's end
+  if S.role ~= "friend" and M.lv then for _, L in pairs(M.lv) do if L.held then lvLetGo(S, L) end end end
 end
 local function onMessage(S, from, kind, w)
   if kind == "FV" then if S.role == "friend" and from == "host" then onFV(S, w) end; return true end

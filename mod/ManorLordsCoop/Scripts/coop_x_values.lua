@@ -65,7 +65,7 @@ V.version = "0.2"
 V.cfg = V.cfg or {}
 for k, v in pairs({ announceEvery = 5.0, stale = 30.0, lookEvery = 2.0, readEvery = 0.25, pollEvery = 0.5, fullEvery = 10.0,
                     applyEvery = 0.5, replayWait = 15.0, logEvery = 60.0, ruinHold = 1.0, nameEvery = 10.0, exact = true,
-                    factsFresh = 3.0 }) do if V.cfg[k] == nil then V.cfg[k] = v end end
+                    factsFresh = 3.0, retryWord = 0.1, retryFor = 5.0 }) do if V.cfg[k] == nil then V.cfg[k] = v end end
 V.stats = V.stats or {}
 V.t = V.t or {}
 V.cf, V.finishRuins = {}, {}
@@ -302,6 +302,58 @@ local function hostTick(S, clock)
   -- sites: their work fractions
   if not V.canSh then return end
   local B = rawget(C, "sites")
+  -- (lane 87, round 3) A TYPE CHANGED IN PLACE. At an upgrade's start the game changes some buildings' type on the same
+  -- object (a rival's storehouse 72@ -> 99@, a house's level upgrade 3@ -> 8@). The watched address then stood under
+  -- its old key: the old key had been named in the upgrade's first tick (below) and was spared for 3 s, the native
+  -- watcher reported the new parts' fraction under it, and the new key got that fraction only at the old key's end
+  -- (sessions l87j, l87k, l87l: 2.2 to 4.2 s with no work read on the new parts). Now, every tick and before this
+  -- tick's POLL, a watched address whose record (the native table's, this frame's) has another type than its key's is
+  -- moved to the key its object has now: the native watch is kept (no DROP), the spare and the fraction go with it,
+  -- and the old key's end and the new key's fraction are sent in one line in that tick (counters renamed, renameSent).
+  -- A record whose type differs while the object's key does not (a mapping of the table's type) is left as it is.
+  if V.w and next(V.w) then
+    local N = rawget(C, "snap")
+    if N and N.building and N.obj and N.buildings and N.buildings() then
+      local moved
+      V.same = V.same or {}
+      for k, a in pairs(V.w) do
+        local r = N.building(a)
+        local kt = r and r.t and tonumber(k:match("^(%d+)@"))
+        if kt and r.t ~= kt and V.same[k] ~= r.t then
+          local b = N.obj(r)
+          if b and valid(b) and addr(b) == a then
+            local okK, nk = pcall(bkey, b)
+            if okK and nk and nk ~= k and V.w[nk] == nil then moved = moved or {}; moved[#moved + 1] = { k, nk, a }
+            elseif okK and nk == k then V.same[k] = r.t end
+          end
+        end
+      end
+      if moved then
+        local items = {}
+        V.frac = V.frac or {}; V.sentF = V.sentF or {}
+        for _, m in ipairs(moved) do
+          local k, nk, a = m[1], m[2], m[3]
+          V.w[nk] = a; V.w[k] = nil; V.same[k] = nil
+          V.wa[string.format("%X", a)] = nk
+          if V.wT and V.wT[k] then V.wT[nk] = V.wT[k]; V.wT[k] = nil end
+          if V.frac[nk] == nil then V.frac[nk] = V.frac[k] end
+          V.frac[k] = nil; V.sentF[k] = nil
+          items[#items + 1] = k .. "=-"
+          bump("renamed")
+          log("site %s is now %s (its type changed in place): its watch moved, its work sent under the new key", k, nk)
+        end
+        pollNow(p)                                          -- this tick's fraction, now under the new keys
+        for _, m in ipairs(moved) do
+          local nk, a = m[2], m[3]
+          local f = V.frac[nk]
+          if f and f >= 0 and (f < 1 or unfinishedNow(S, a)) then
+            local s = string.format("%.9g", f); V.sentF[nk] = s; items[#items + 1] = nk .. "=" .. s
+          end
+        end
+        send("HW P " .. table.concat(items, ";")); bump("renameSent")
+      end
+    end
+  end
   -- (lane 87, cure 1) A NEW SITE OR AN UPGRADE BEGUN, NAMED, POLLED AND SENT IN ITS FIRST TICK. Session l87c: a rival's
   -- house upgrade appeared on the host at 398.960; the pass below names a site once a second from the sites module's
   -- list (itself once a second), so its work went out 2 s later, after the friend's upgrade had begun (399.802): the
@@ -320,11 +372,20 @@ local function hostTick(S, clock)
           local h = string.format("%X", r.a)
           if V.wa[h] == nil then
             V.tried[r.a] = clock
+            V.firstTry = V.firstTry or {}; V.firstTry[r.a] = V.firstTry[r.a] or clock
             local b = N.obj(r)
+            -- (lane 87, round 3) a try the building's own word refuses (no region yet in its very first tick) is tried
+            -- again after retryWord s, not after nameEvery: the sites module's look named it 1 to 2 s late. (l87n: at
+            -- 1 s two new rival houses' work went unread for 1.0 and 1.1 s; now 0.1 s.) Only in the record's first
+            -- retryFor s: one the word refuses for longer (rubble, a burning site) is tried at the nameEvery cadence
+            if b and valid(b) and addr(b) == r.a and not siteByWord(b) then
+              if clock - V.firstTry[r.a] <= V.cfg.retryFor then V.tried[r.a] = clock - V.cfg.nameEvery + V.cfg.retryWord; bump("retryFast")
+              else bump("retryLate") end
+            end
             if b and valid(b) and addr(b) == r.a and siteByWord(b) then
               local okK, k = pcall(bkey, b)
               if okK and k and V.w[k] == nil then
-                V.w[k] = r.a; V.wa[h] = k; V.wT[k] = clock
+                V.w[k] = r.a; V.wa[h] = k; V.wT[k] = clock; V.firstTry[r.a] = nil
                 p.send("SITEHP WATCH " .. tostring(r.a))
                 named = named or {}; named[#named + 1] = k
               end
@@ -353,7 +414,7 @@ local function hostTick(S, clock)
     -- (lane 87) every site named again every cfg.nameEvery s: one the native piece dropped is watched again
     local again = clock - (V.t.name or -99) >= V.cfg.nameEvery
     if again then V.t.name = clock end
-    if again and V.tried then for a, t in pairs(V.tried) do if clock - t > 6 * V.cfg.nameEvery then V.tried[a] = nil end end end
+    if again and V.tried then for a, t in pairs(V.tried) do if clock - t > 6 * V.cfg.nameEvery then V.tried[a] = nil; if V.firstTry then V.firstTry[a] = nil end end end end
     for k, b in pairs(B.prev) do
       local a = valid(b) and addr(b)
       if a and (V.w[k] ~= a or again) and siteNow(S, a) then

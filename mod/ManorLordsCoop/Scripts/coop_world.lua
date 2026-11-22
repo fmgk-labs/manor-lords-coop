@@ -109,6 +109,7 @@ local DEFAULT_ON = {
 local DEFAULT_CFG = {
   budgetMs = 1.5,        -- work per tick (os.clock has 1 ms steps on Windows, so a tick may reach about 2 ms)
   maxSteps = 200,        -- second guard on the work per tick
+  walkRedo = 3,          -- (lane 86) a walk of the building list starts again at most this often when the list moves (walkNext)
   maxLine = 3800,        -- characters per line before the core's prefix (keep a line under 4 KB)
   pollEvery = 0.5, stockEvery = 2.0, exactStockEvery = 0.25, keyEvery = 30.0, bldEvery = 2.0, bldKeyEvery = 120.0, holdEvery = 1.0, fireEvery = 2.0,
   confirm = 0.3,         -- (lane 51) a changed region total goes out once it held this long (the 4-a-second check sees it then)
@@ -130,8 +131,13 @@ local DEFAULT_CFG = {
   proofEvery = 0.25,     --   a round over every row starts this many seconds after the last one started
   proofMs = 12,          --   and takes at most this many milliseconds of a tick
   proofKeep = 20,        --   seconds of reads kept
-  proofSecs = "bl bs an cs rp rw li ap fa fc lo wx mk",   --   wide sections read (the fingerprint's parts are always read)
-  proofNoted = "fd pt",  --   (lane 88) wide sections kept by their module's notes only (W.proofNote), not read by the rounds (lane 83: pt, noted by the stats module's log and time carry)
+  proofFast = "en",      -- (lane 83, round 9) world sections read again between two rounds ...
+  proofFastEvery = 0.25, --   ... this often
+  proofSecs = "bl bs an cs rp rw li ap fa fc lo wx mk sc en",
+  -- (lane 83, round 6) en too: its lists (tradeLog, unitArr, buildingArr) were undecided 15-20 a session, the host not read before a difference was named. (rr was tried and left out: a scan of every Resource actor each round slowed the rounds by a fifth to a third, l83r15a-r19a.)
+  --   -- (lane 83: sc, the clock: its day counters were undecided at every day change, the host not read before the difference was named)
+  --   wide sections read (the fingerprint's parts are always read)
+  proofNoted = "fd pt rr",  --   (lane 88) wide sections kept by their module's notes only (W.proofNote), not read by the rounds (lane 83: pt, noted by the stats module's log and time carry; lane 88, round 11: rr, noted by the ground module's own scan, W.proofNoteWorld)
                          --   (task 76e: "... pt mt fd" decides the production log, maintenance and fields as well, but in
                          --   sessions l7b and l7c it cost the host 160 ms a second, 3,800 gaps a minute in the other
                          --   sections and longer ticks; l7c had a stock change 3.16 s late beside 0.75 s of stalls. Off by
@@ -295,6 +301,40 @@ local function runJobs(budget)
   if budget and ms > (W.maxTickMs or 0) then W.maxTickMs = ms end
 end
 
+-- (lane 86, 2026-11-21) THE BUILDING LIST WALKED OVER SEVERAL TICKS. The jobs below read eng.buildingArr by index, one
+-- entry a step. When an entry leaves the list at a place a walk has passed (a demolish, a pile cleared, a collapse), the
+-- game moves every later entry down one place (session l86sk: 20 of 20 removals that could tell), so an entry not read
+-- yet lands on a place already read and the walk never reads it. The day's fingerprint then lacked a building for one
+-- read (l86jm, l86om, l86pc: "a building reached the friend late", one read, the reread 0.02-0.33 s later found it);
+-- the host's storage scan would tell a friend that a store was gone and its fire scan that a fire was out. walkNext
+-- keeps, per walk, the list's length and the address of the entry read last. When either has changed at the next step,
+-- the walk starts again at the first entry (reset clears what it gathered), at most cfg.walkRedo times. After that a
+-- walk that may read on (the day scan) goes on and is marked; any other walk ends with "drop": its pass is not used and
+-- the next pass starts clean. Returns the entry (it may be dead: the caller checks), the state ("read", "end", "drop")
+-- and, when this step started the walk again, why ("moved": the entry read last is not at its place; "length").
+local function walkNext(st, arr, reset, name, readOn)
+  local n = #arr
+  local i = st.i or 0
+  local why
+  if i > 0 then
+    -- ("moved" first, as coop_walk.lua: the entry read last not at its place, so one not read yet came onto a read
+    -- place; "length" when it stayed and only the length changed. The length is looked at before a place is read.)
+    if i > n or addr(un(arr[i])) ~= st.walkA then why = "moved"
+    elseif n ~= st.walkN then why = "length" end
+    if why then
+      st.walkRedo = (st.walkRedo or 0) + 1; bump("w_walkRedo"); bump("w_walkRedo_" .. name)
+      if st.walkRedo <= W.cfg.walkRedo then i = 0; reset(st)
+      elseif readOn then st.walkMoved = st.walkMoved or why; why = nil
+      else st.i = i; bump("w_walkDrop_" .. name); return nil, "drop", why end
+    end
+  end
+  i = i + 1; st.i = i; st.walkN = n
+  if i > n then return nil, "end", why end
+  local b = un(arr[i]); st.walkA = addr(b)
+  return b, "read", why
+end
+W.walkNext = walkNext                                    -- (the desk test lane86/t_walks.lua drives it directly too)
+
 -- ---------------------------------------------------------------- identity (own copy; same style as the town module)
 -- A region by its unique tag (Region.regionUniqueTag, NameProperty in dumps/Region.txt; first read live by self-test t1),
 -- falling back to its name (regionName: read live in probes/p5-sync-tests/lib.lua). Only [%w_.] so it is one word.
@@ -335,10 +375,13 @@ function W.regionByKey(k)
 end
 
 -- the friend's index of buildings by key is built by a job (a full scan is too long for one tick)
+local function indexReset(st) st.map = {} end
 local function indexJob(st)
   local arr = W.S.eng.buildingArr
-  st.map = st.map or {}; st.i = (st.i or 0) + 1
-  if st.i <= #arr then local b = un(arr[st.i]); if valid(b) then st.map[W.bkey(b)] = b end; return false end
+  st.map = st.map or {}
+  local b, state = walkNext(st, arr, indexReset, "index")
+  if state == "read" then if valid(b) then st.map[W.bkey(b)] = b end; return false end
+  if state == "drop" then return true end          -- (lane 86) the list kept moving: the index before stays; the next is built anew
   W.bidx = { map = st.map, t = os.clock() }
   return true
 end
@@ -416,6 +459,8 @@ local function fresh(S)
   W.jobs = {}; W.ridx = nil; W.bidx = nil; W.goods = nil; W.tradeSetF = nil; W.owned = nil; W.day = nil; W.ev = nil; W.merch = nil; W.fires = {}; W.pref = nil; W.ruins = nil; W.rv = nil; W.rivalsOut = nil
   W.sent = { reg = {}, bld = {}, lord = {} }; W.pend = {}      -- host: everything is sent again after a load (a keyframe)
   W.fp = { mine = {}, host = {} }; W.miss = 0; W.missT = nil; W.aheadT = nil; W.clockMiss = 0
+  -- (lane 86) the 3 s verdicts and their waits are of this world's days: a load can bring the same day numbers again
+  W.fpVerdict = nil; W.fpWaitT = nil; W.fpWaiting = nil          -- (lane 82: every part's verdicts, one table)
   W.t = { poll = 0, stock = 0, key = os.clock(), bld = 0, bkey = os.clock(), hold = 0, fire = 0, fstock = 0, fbld = 0 }
   -- friend: a load usually comes with a core hold (C.hold), during which W lines are dropped, so stored host values may
   -- be stale; forget them and wait for the host's next keyframe (at most cfg.keyEvery s; the loaded save is the host's)
@@ -462,7 +507,15 @@ local function fpSoldiers(S)
           local fleeing = false
           pcall(function() fleeing = S.sc:GetSquad({ Value = h }).Control == 3 end)          -- 3 = Fleeing
           if not fleeing and S.role == "friend" and S.mir and S.mir[h] and S.mir[h].routed then fleeing = true end
-          if not fleeing then sum[code] = (sum[code] or 0) + S.sc:GetUnitCount({ Value = h }) end
+          -- (lane 86) a friend's squad the host no longer has (coop.lua removeSafe: "gone on the host", or a stand-in
+          -- replaced) is halted here and removed 4 s later, or asked away and still listed for a moment: not counted
+          -- (4 soldiers days of 90 with a 3 s check had no match: brigands of A1 gone on the host 0.4 to 0.6 s after
+          -- they came, counted here while they were being removed: l86b0 417, l86jb 409, l87e 365; l86ob 374 was
+          -- sampled 0.11 s before the host's word and is not covered by this)
+          -- (both bounded at 30 s: a squad stuck in the queue is counted again, so the fingerprint can still see it)
+          local q = S.rmQ and S.rmQ[h]
+          local leaving = S.role == "friend" and ((q and os.clock() - (tonumber(q.t) or 0) < 30.0) or (S.rmDone and S.rmDone[h] and os.clock() - S.rmDone[h] < 30.0))
+          if not fleeing and not leaving then sum[code] = (sum[code] or 0) + S.sc:GetUnitCount({ Value = h }) end
         end
       end
     end
@@ -530,6 +583,11 @@ local function fpRegionWords(S, r, k)
   return okF and f or (k .. ":ERR"), okR and x or (k .. ":ERR"), okS and s or (k .. ":ERR")
 end
 
+-- (lane 86) what the day scan's building steps gathered, cleared when the list moved and they start again (walkNext)
+local function fpReset(st)
+  st.B = {}; st.C = {}; st.err = nil
+  local P = st.P; P.detail.B = {}; P.detail.C = {}; P.at.rows = {}
+end
 local function fpJob(st)
   local S = W.S; local eng = S.eng
   if not st.P then                                   -- step 1: calendar, weather, merchants, lord numbers, home stock
@@ -575,12 +633,14 @@ local function fpJob(st)
     return false
   end
   local arr = eng.buildingArr                         -- then one building per step
-  st.i = st.i + 1
-  if st.i <= #arr then
-    local b = un(arr[st.i])
+  -- (lane 86) again from the first building when the list moved meanwhile (walkNext); after cfg.walkRedo times it reads on
+  local b, state, why = walkNext(st, arr, fpReset, "fp", true)
+  if why then log("fingerprint day %s: the building list moved during the scan (%s): its buildings are read again from the first (%d of %d)", tostring(st.day), why == "moved" and "the building read last is not at its place" or "its length changed", st.walkRedo, W.cfg.walkRedo) end
+  if state == "read" then
     fpBuilding(st, b)
     return false
   end
+  if st.walkMoved then log("fingerprint day %s: the building list moved %d times during the scan: read on after the last start (its building part may lack one)", tostring(st.day), st.walkRedo) end
   -- (lane 63, test switch, console on a friend only: Coop.fpSkew = true) a lasting difference that no load can fix:
   -- one made-up entry in this copy's building section, so the join module's escalation and breaker can be run
   if rawget(C, "fpSkew") and S.role == "friend" then st.B[#st.B + 1] = "TEST@skew" end
@@ -702,12 +762,18 @@ function W.fpLaterStep(S)
     if now >= x.t then
       table.remove(L, i)
       local b2 = {}; for k, v in pairs(x.b) do b2[k] = v end
-      local okF, f = pcall(W.famNow, S, x.a.F); if okF and f and x.a.F then b2.F = f end
-      local okR, rr = pcall(W.regNow, S, x.a.R); if okR and rr and x.a.R then b2.R = rr end
+      -- (lane 86) only a day that waits for a families or wealth part takes those two parts again, once; a day that
+      -- waits for a soldiers part only, and every wait for a 3 s verdict, keeps the values it had: taken again later
+      -- (up to 10 s, a day and more at speed 8) they would be the next day's (the advisor's case)
+      if not x.noRetake then
+        local okF, f = pcall(W.famNow, S, x.a.F); if okF and f and x.a.F then b2.F = f end
+        local okR, rr = pcall(W.regNow, S, x.a.R); if okR and rr and x.a.R then b2.R = rr end
+      end
       local was = W.compareFp(x.a, x.b)
       local before = table.concat(was, " ")
       local after = W.compareFp(x.a, b2)
-      if #after == 0 then bump("w_fpTimingOk"); log("fingerprint day %d: %s at the sample, the host's 2 s later (the host's word came after the sample): not a difference", x.day, before)
+      if x.noRetake then                                -- (lane 82) nothing was taken again: no timing line (a held day)
+      elseif #after == 0 then bump("w_fpTimingOk"); log("fingerprint day %d: %s at the sample, the host's 2 s later (the host's word came after the sample): not a difference", x.day, before)
       else
         -- (lane 76) a timing part beside another part: say which timing parts were the host's 2 s later
         local left = {}; for _, y in ipairs(after) do left[y] = true end
@@ -718,10 +784,14 @@ function W.fpLaterStep(S)
     end
   end
 end
--- (lane 71) a day's differences are all timing parts (see judgeFp): the families part, a region's wealth
+-- (lane 71) a day's differences are all timing parts (see judgeFp): the families part, a region's wealth; (lane 86,
+-- the lead's item on int23) a lord's soldiers, when the 3 s verdict can judge them (the wide check on)
+function W.soldiersTiming(x)
+  return W.on.wide and W.cfg.soldierVerdict ~= false and tostring(x):find("^soldiers") ~= nil
+end
 function W.onlyTiming(bad)
   if #bad == 0 then return false end
-  for _, x in ipairs(bad) do if x ~= "F" and not tostring(x):find("^wealth@") then return false end end
+  for _, x in ipairs(bad) do if x ~= "F" and not tostring(x):find("^wealth@") and not W.soldiersTiming(x) then return false end end
   return true
 end
 -- (lane 76) a day with a timing part among its differences (session l76i, days 364 and 395: "W wealth@hof:259/253":
@@ -731,6 +801,57 @@ function W.anyTiming(bad)
   for _, x in ipairs(bad) do if W.onlyTiming({ x }) then return true end end
   return false
 end
+-- (lane 82) which fingerprint section and which of its 3 s check's rows a word of compareFp names (nil = all rows)
+local FP_LORD = { silver = "1", influence = "2", favour = "3" }
+local FP_REG = { wealth = "1", approval = "2", order = "3" }
+function W.fpPartOf(x)
+  x = tostring(x)
+  if #x == 1 then return x, nil end
+  local n = x:match("^(%a+):"); if n and FP_LORD[n] then return "N", FP_LORD[n] end
+  local r, tag = x:match("^(%a+)@([^:]+):"); if r and FP_REG[r] then return "R", tag .. ":" .. FP_REG[r] end
+  local g, gt = x:match("^good(%d+)@([^:]+):"); if g then return "S", gt .. ":" .. g end
+  local code = x:match("^soldiers([%w%-]+):"); if code then return "Q", code end
+  return nil, nil
+end
+local FP_KIND = { B = "buildings", C = "sites' stock", F = "families", O = "owners", W = "weather", M = "merchants", N = "lord's numbers", S = "stock", Q = "soldiers" }
+function W.fpKind(x)
+  local sx = tostring(x)
+  if sx:find("^wealth@") then return "wealth" end
+  local s = W.fpPartOf(x)
+  return FP_KIND[s] or (s == "R" and "region's numbers") or tostring(s)
+end
+-- (lane 82) the 3 s verdict of one differing part: nil = not in yet; "clear", why = every row of it had the host's
+-- value within 3 s (lane 86's rule, the lead's "same rule": past 0 with a match, and here also foreign 0 and stale 0:
+-- t_fp case 403, a value the host never had that the mod put right within 3 s, is not cleared); "count", why =
+-- anything else (a row past 3 s, foreign or stale, or with no match; no row; an unread part). A row left "unverified"
+-- (a gap in the host's reads, as with the timing proof off: players) still clears on its match; the line says so.
+function W.fpVerdictOf(day, x)
+  local s, k = W.fpPartOf(x)
+  if not s then return "count", "not a fingerprint part" end
+  local V = (W.fpVerdict or {})[tostring(day) .. "|" .. s]
+  if not V or not V.done then return nil end
+  if V.invalid then return "count", V.invalid end
+  local n, words = 0, {}
+  for _, it in pairs(V.items) do
+    if k == nil or it.k == k then
+      n = n + 1
+      if it.past or it.foreign or it.stale or not tonumber(it.first) then
+        return "count", string.format("%s %s: settled=%d past=%d foreign=%d stale=%d unverified=%d", it.k, it.f, it.ok and 1 or 0, it.past and 1 or 0, it.foreign and 1 or 0, it.stale and 1 or 0, it.unknown and 1 or 0)
+      end
+      words[#words + 1] = string.format("%s %s firstMatch %s settled=%d unverified=%d", it.k, it.f, tostring(it.first), it.ok and 1 or 0, it.unknown and 1 or 0)
+    end
+  end
+  if n == 0 then return "count", "no row of the check" end
+  table.sort(words)
+  return "clear", table.concat(words, ", ") .. "; past 0, foreign 0, stale 0"
+end
+local function fpVerdictPut(tag, s, invalid)
+  W.fpVerdict = W.fpVerdict or {}
+  local d = tonumber(tag)
+  if d then for key in pairs(W.fpVerdict) do local kd = tonumber(key:match("^(%d+)|")); if kd and kd < d - 3 then W.fpVerdict[key] = nil end end end
+  W.fpVerdict[tostring(tag) .. "|" .. s] = invalid and { done = true, invalid = invalid, items = {} } or nil
+end
+W.fpVerdictPut = fpVerdictPut
 -- (lane 71) the region part of the fingerprint as it is now, for the regions the host's part names (same text as the
 -- sample's step 2 builds: wealth / approval / public order)
 function W.regNow(S, hostR)
@@ -764,8 +885,62 @@ judgeFp = function(S, day, a, b, again)
   -- differs beside it; before, only when nothing else differed. The 3 s check of each field, Check.fingerprint, has
   -- already been started from the samples themselves and is not touched by this.)
   if #bad > 0 and not again and W.anyTiming(bad) then
-    W.fpLater = W.fpLater or {}; W.fpLater[#W.fpLater + 1] = { day = day, a = a, b = b, t = os.clock() + 2.0 }
+    -- (lane 86) a day whose timing parts are soldiers only takes nothing again (noRetake): its soldiers wait for the
+    -- 3 s verdict below, and its families and wealth stay as sampled
+    local retake = false
+    for _, x in ipairs(bad) do if x == "F" or tostring(x):find("^wealth@") then retake = true end end
+    W.fpLater = W.fpLater or {}; W.fpLater[#W.fpLater + 1] = { day = day, a = a, b = b, t = os.clock() + 2.0, noRetake = not retake or nil }
     bump("w_fpTimingWait"); return
+  end
+  -- (lane 82, the lead's items on int14 and int21; lane 86, the lead's item on int23) EVERY PART TAKES THE 3 S VERDICT.
+  -- The two copies sample at their own day change, not at one moment: a value that changed in between differs in the
+  -- samples only. Seen: wealth (r28i13 day 375: host 386 before its change, friend 413 after its own, 0.8 s apart),
+  -- soldiers (r28i23 day 365 "soldiersA1:0/108": rival A1's mercenaries came into the host's game 2.0 s before the
+  -- friend's sample, after the host's), buildings (r28i20 day 327 B C: a building the host made 0.7 s before the
+  -- friend's sample, after its own) and a site's stock (r28i23 day 337 C: good 16 delivered on the host 0.9 s before).
+  -- The 3 s check of each differing field (Check.fingerprint, then finish: W.fpVerdict) says whether this copy's
+  -- sampled value is one the host had within 3 s. So every differing part waits (at most cfg.verdictWait s, the values
+  -- kept as sampled: noRetake) for the check of its own fields (W.fpVerdictOf). ONE RULE for every part (lane 86's):
+  -- a part is not a difference only when every row of it had a match with past 0, and (lane 82) foreign 0 and stale 0
+  -- (t_fp case 403: a value the host never had that the mod put right within 3 s is counted). Otherwise, or with no
+  -- verdict in time, it is counted as sampled. Every part is decided
+  -- only when none still waits, so each is said and counted once; a day also waits behind an earlier day that still
+  -- waits, so "in a row" keeps the days' order. Switches: cfg.fpVerdict (all), cfg.wealthVerdict, cfg.soldierVerdict.
+  if W.on.wide and W.cfg.fpVerdict ~= false then
+    for d in pairs(W.fpWaiting or {}) do
+      if d < day then W.fpLater = W.fpLater or {}; W.fpLater[#W.fpLater + 1] = { day = day, a = a, b = b, t = os.clock() + 0.5, noRetake = true }; return end
+    end
+    W.fpWaitT = W.fpWaitT or {}; W.fpWaiting = W.fpWaiting or {}
+    if #bad > 0 then
+      local rest, wl = {}, {}
+      for _, x in ipairs(bad) do
+        local sx = tostring(x)
+        local off = (sx:find("^wealth@") and W.cfg.wealthVerdict == false) or (sx:find("^soldiers") and not W.soldiersTiming(x))
+        if off then rest[#rest + 1] = x else wl[#wl + 1] = x end
+      end
+      local waiting = false
+      for _, x in ipairs(wl) do if W.fpVerdictOf(day, x) == nil then waiting = true end end
+      local waited = os.clock() - (W.fpWaitT[day] or os.clock())
+      if waiting and waited < (W.cfg.verdictWait or W.cfg.wealthWait or 8.0) then
+        if not W.fpWaitT[day] then bump("w_fpVerdictWait") end
+        W.fpWaitT[day] = W.fpWaitT[day] or os.clock(); W.fpWaiting[day] = true
+        W.fpLater = W.fpLater or {}; W.fpLater[#W.fpLater + 1] = { day = day, a = a, b = b, t = os.clock() + 1.0, noRetake = true }
+        return
+      end
+      local none = {}
+      for _, x in ipairs(wl) do
+        local r, why = W.fpVerdictOf(day, x)
+        local kind = W.fpKind(x)
+        if r == nil then rest[#rest + 1] = x; if not none[kind] then none[kind] = true; none[#none + 1] = kind end
+        elseif r == "clear" then
+          bump("w_fpVerdictOk"); bump("w_fp3sOk_" .. kind)
+          log("fingerprint day %d: %s, the 3 s check of that value: the host had this copy's value (%s): not a difference", day, tostring(x), why)
+        else rest[#rest + 1] = x end
+      end
+      for _, kind in ipairs(none) do bump("w_fpNoVerdict"); log("fingerprint day %d: no 3 s verdict of the %s in %.0f s: judged as sampled", day, kind, waited) end
+      bad = rest
+    end
+    W.fpWaitT[day] = nil; W.fpWaiting[day] = nil
   end
   -- (lane 63) the last differing pair, for the join module's breaker (W.diffText)
   if #bad > 0 then W.lastBad = { day = day, text = table.concat(bad, " "), host = fpEncode(a), here = fpEncode(b), t = os.clock() } end
@@ -812,6 +987,8 @@ judgeFp = function(S, day, a, b, again)
     end
   end
 end
+W.judgeFpFn = function(...) return judgeFp(...) end              -- (desk test: lane 86's t_fp_soldiers.lua)
+W.fpSoldiersFn = fpSoldiers                                       -- (desk test: the same)
 
 -- ---------------------------------------------------------------- the wide daily sample: LOG ONLY (lane 9)
 -- The daily comparison above decides about resyncs and reads the player's own town only. A 50-day run said "equal" on
@@ -1227,22 +1404,39 @@ local function wideStep(S, st)
     local r = st.regs[st.ri]
     if not r then st.phase = 5; st.i = 0; return 0 end
     local n = 0
+    local K = rawget(C, "walk")
     local ok, e = pcall(function()
-      if not valid(r) then st.ri = st.ri + 1; st.fi = 0; return end
+      if not valid(r) then if K and st.fw then K.passEnd(st.fw) end; st.ri = st.ri + 1; st.fi = 0; return end
       local fams = r.workerFamilies; local cnt = #fams; local k = W.rkey(r)
       -- a region's families are read into a list of their own and taken over when the region is done: a family is
       -- its place in the list, so when the list grew or shrank while it was read (over several ticks) the region is
-      -- read again, once
+      -- read again, once.
+      -- (lane 86, round 3) The count alone missed a family that left at a place already read while another came at the
+      -- end (the same count): the sample then had the family that left and lacked the one that moved up. With
+      -- Coop.walk (a family told by K.familyId) the region is read again when the family read last is not at its place
+      -- or the count changed, three times at most; then it is read on as it is (as before) and the log line says so.
       if st.fi == 0 then st.fcnt = cnt; st.ft = { fa = {}, fc = {}, keyOf = P.keyOf, tag = P.tag, times = P.times } end
-      while st.fi < cnt and n < 4 do st.fi = st.fi + 1; n = n + 1; wideFamily(st.ft, k, fams[st.fi], st.fi) end
+      if K then
+        local fw = st.fw; if not fw then fw = {}; st.fw = fw end
+        local state = K.check(fw, fams, function() st.fi = 0; st.fcnt = cnt; st.ft = { fa = {}, fc = {}, keyOf = P.keyOf, tag = P.tag, times = P.times } end, "wideFam", true)
+        if state == "again" then st.fredo = st.ri; bump("w_wideRedo") end
+        if fw.walkMoved then st.fmoved = true end
+      end
+      while st.fi < cnt and n < 4 do
+        st.fi = st.fi + 1; n = n + 1
+        local f = fams[st.fi]
+        wideFamily(st.ft, k, f, st.fi)
+        if K then K.note(st.fw, fams, st.fi, f, K.familyId) end
+      end
       if st.fi >= cnt then
-        if cnt ~= st.fcnt and st.fredo ~= st.ri then st.fredo = st.ri; st.fi = 0; bump("w_wideRedo"); return end
+        if not K and cnt ~= st.fcnt and st.fredo ~= st.ri then st.fredo = st.ri; st.fi = 0; bump("w_wideRedo"); return end
         for key, v in pairs(st.ft.fa) do P.fa[key] = v end
         for key, v in pairs(st.ft.fc) do P.fc[key] = v end
+        if K then K.passEnd(st.fw) end
         st.ri = st.ri + 1; st.fi = 0
       end
     end)
-    if not ok then P.err = tostring(e); st.ri = st.ri + 1; st.fi = 0 end
+    if not ok then P.err = tostring(e); if K and st.fw then K.passEnd(st.fw) end; st.ri = st.ri + 1; st.fi = 0 end
     return n > 0 and 1 or 0.1
   elseif st.phase == 4 then                              -- one building per step
     local arr = eng.buildingArr
@@ -1266,23 +1460,25 @@ local function wideStep(S, st)
     local b = un(raw)
     if valid(b) then local ok, e = pcall(wideBuilding, P, b, nil, st.i); if not ok then P.err = tostring(e); P.berr = (P.berr or 0) + 1 end end
     return 1
-  elseif st.phase == 5 then                              -- 25 units per step: how many of each kind
+  elseif st.phase == 5 then                              -- how many units of each kind: IN ONE STEP
+    -- (lane 86, round 4) The game's unit list does not shift when a unit is taken out: the hole is filled from the end
+    -- (measured, l86w3: "the last filled the hole"). A count over several ticks then cannot see every change: a unit
+    -- made and, in the same tick, one taken out behind the count's place leaves the length, the last unit and the unit
+    -- counted last all as they were (the new one fills the hole): it is never counted and the one taken out is. Round
+    -- 3's walk (Coop.walk) and round 4's last-entry check saw only one taken out first and one made after. So the
+    -- units are counted in one step, the list as it is in this tick: no walk, no move to miss. About 400 units here,
+    -- once a game day (its time not measured; the frame time is not an acceptance item); cfg.wideUnits = false leaves the
+    -- units out, as before.
+    if not W.cfg.wideUnits then st.phase = 6; return 0 end
     local arr = eng.unitArr; local n = #arr
-    if st.i == 0 then st.ucnt = n end
-    if st.i >= n and n ~= st.ucnt and not st.uredo and W.cfg.wideUnits then   -- the list changed while it was counted: once more
-      st.uredo = true; st.i = 0; st.ucnt = n; P.unc = {}; bump("w_wideRedo")
-      return 0.5
-    end
-    if st.i >= n or not W.cfg.wideUnits then st.phase = 6; return 0 end   -- cfg.wideUnits = false leaves the units out (a fifth of the cost)
-    local to = math.min(n, st.i + 25)
-    for i = st.i + 1, to do
+    for i = 1, n do
       -- the list holds the units themselves: no un() (its "get" fails on them and costs 17 microseconds a unit)
       local u = arr[i]; local rk = "none"
       if ptrOk(u) and valid(u) then local ok, role = pcall(gField, u, "currentUnitRole"); rk = ok and wFmt(role) or "?" end
       P.unc[rk] = (P.unc[rk] or 0) + 1
     end
-    st.i = to
-    return 1
+    st.i = n; st.phase = 6
+    return math.max(1, math.floor(n / 25))            -- (the weight the 25-a-step count had in all)
   end
   for rk, c in pairs(P.unc) do P.un["role" .. rk] = string.format("%d", c) end
   Check.note(P, "units")
@@ -1294,8 +1490,9 @@ local function wideFinish(st)
   for _, s in ipairs(WIDE) do local m = st.P[s[1]]; smp.sec[s[1]] = m; for _ in pairs(m) do smp.n = smp.n + #s[2] end end
   if smp.err and W.lastWideErr ~= smp.err then W.lastWideErr = smp.err; log("wide %s: a read failed: %s", tostring(st.tag), smp.err) end
   if st.redo or st.uredo or st.fredo then
-    log("wide %s: a list changed while it was read; read again (buildings %d times%s%s)%s", tostring(st.tag), st.redo or 0, st.uredo and ", units" or "",
-      st.fredo and ", families" or "", st.P.unstable and ": the building list did not hold still, a building may be named wrongly today" or "")
+    log("wide %s: a list changed while it was read; read again (buildings %d times%s%s)%s%s", tostring(st.tag), st.redo or 0, st.uredo and ", units" or "",
+      st.fredo and ", families" or "", st.P.unstable and ": the building list did not hold still, a building may be named wrongly today" or "",
+      (st.fmoved or st.umoved) and string.format(" (%s did not hold still after 3 readings: read on as it was)", (st.fmoved and st.umoved) and "a family list and the unit list" or (st.fmoved and "a family list" or "the unit list")) or "")
   end
   smp.finish = Check.clock(W.S)
   if st.P.tag then
@@ -1913,9 +2110,9 @@ end
 local function rowTime(sample, s, k)
   return sampleTime(sample.times, s, k) or sample.finish
 end
-function Check.section(tag, s, items, sample)
+function Check.section(tag, s, items, sample, fp)
   if #items == 0 then return end
-  local batch = { tag = tag, s = s, items = {}, due = os.clock() }
+  local batch = { tag = tag, s = s, items = {}, due = os.clock(), fp = fp }
   for _, x in ipairs(items) do
     local at = x.at or (sample and rowTime(sample, s, x.k))
     local w = watch(s, x.k, x.f, tostring(tag))
@@ -1934,8 +2131,10 @@ function Check.section(tag, s, items, sample)
 end
 function Check.fingerprint(day, a, b)
   for _, s in ipairs(FP_ORDER) do
+    fpVerdictPut(day, s)                               -- (lane 82) no verdict of before (a replayed day after a load)
     if (a[s] or ""):find("ERR", 1, true) or (b[s] or ""):find("ERR", 1, true) then
       log("settle-invalid %s %s unreadable fingerprint", tostring(day), s)
+      fpVerdictPut(day, s, "unreadable")
     elseif a[s] ~= b[s] and (s == "B" or s == "C" or s == "O") then
       local tag = tostring(day)
       W.wd.details[tag .. s] = { mine = b, host = {}, count = 0, since = os.clock() }
@@ -1951,7 +2150,8 @@ function Check.fingerprint(day, a, b)
           items[#items + 1] = { k = k, f = "value", h = x[k] or missing, m = y[k] or missing, at = fpTime(b, s, k) }
         end
       end
-      Check.section(day, s, items)
+      if #items == 0 then fpVerdictPut(day, s, "no row of the check") end
+      Check.section(day, s, items, nil, true)
     end
   end
 end
@@ -2048,15 +2248,24 @@ local function finish(batch)
     if ok then delay = delay + 1 end; if p then past = past + 1 end
     if f then foreign = foreign + 1 end; if old then stale = stale + 1 end; if u then unknown = unknown + 1 end
     if x.early then early = early + 1 end
+    if batch.fp then                                                 -- (lane 82) each row's verdict, for judgeFp
+      W.fpVerdict = W.fpVerdict or {}
+      local key = tostring(batch.tag) .. "|" .. batch.s
+      local V = W.fpVerdict[key]; if not V or V.invalid then V = { items = {} }; W.fpVerdict[key] = V end
+      V.items[tostring(x.w.k) .. "|" .. tostring(x.w.f)] = { k = tostring(x.w.k), f = tostring(x.w.f), ok = ok and true or false, past = p and true or false,
+        foreign = f and true or false, stale = old and true or false, unknown = u and true or false, first = firstMatch }
+    end
     log("settle-field %s %s %s %s initial=%s/%s recheck=%s/%s firstMatch=%s past=%d foreign=%d stale=%d unverified=%d at=%.3f hostMs=%s friendMs=%s" .. (x.early and " early=1" or ""),
       tostring(batch.tag), batch.s, x.w.k, x.w.f, tostring(x.hostInitial), x.initial, hostValue, value, firstMatch,
       p and 1 or 0, f and 1 or 0, old and 1 or 0, u and 1 or 0, x.at or 0,
       timeline(x.w.host, x.at, -3000, x.at and math.floor(covered(W.wd.hostStalls, x.at + 3, x.at + 5.6) * 1000 + 0.5)),
       timeline(x.w.friend, x.at, 0, x.at and math.floor(covered(W.wd.stalls, x.at + 3, x.at + 5.6) * 1000 + 0.5)))
   end
+  if batch.fp and W.fpVerdict and W.fpVerdict[tostring(batch.tag) .. "|" .. batch.s] then W.fpVerdict[tostring(batch.tag) .. "|" .. batch.s].done = true end
   log("settle %s %s sample=%d settled=%d past3=%d foreign=%d stale=%d unverified=%d" .. (early > 0 and (" early=" .. early) or ""),
     tostring(batch.tag), batch.s, #batch.items, delay, past, foreign, stale, unknown)
 end
+W.Check = Check; W.fpFinish = finish     -- (lane 82) for the desk tests (t_fp.lua): the real 3 s check of a fingerprint part
 local function prior(tag, s, k, f)
   local sample = W.wd.samples[tag]
   if WIDE_BY[s] then
@@ -2091,9 +2300,9 @@ local function compareDetails(tag, s, pending)
       end
     end
   end
-  if #items == 0 then log("settle-detail %s %s unverified", tag, s); return end
+  if #items == 0 then log("settle-detail %s %s unverified", tag, s); fpVerdictPut(tag, s, "detail unverified"); return end
   log("settle-detail %s %s complete", tag, s)
-  Check.section(tag, s, items)
+  Check.section(tag, s, items, nil, true)
 end
 -- ---- the timing proof (lane 76): the host's own dated history of the rows players see. TEST TOOL, off for players
 -- (cfg.proof; the session check switches it on with Coop.world.cfg.proof = true on both copies). Read only.
@@ -2135,7 +2344,8 @@ local function proofSecs(Pr)
     -- fields module notes for every field every 0.25 s and at every change (read by the rounds it cost the host's
     -- rounds half their pace in run l88a: 2,442 rounds in 1,313 s against 3,143 in 1,219 s)
     for s in tostring(W.cfg.proofNoted or ""):gmatch("%l+") do
-      if WIDE_BY[s] and proofGroup[s] == "building" and not Pr.secOn[s] then Pr.secOn[s] = true; Pr.noted[s] = true end
+      -- (lane 88, round 11) and world sections a module notes itself (rr: the ground module's scan, W.proofNoteWorld)
+      if WIDE_BY[s] and (proofGroup[s] == "building" or proofGroup[s] == "world") and not Pr.secOn[s] then Pr.secOn[s] = true; Pr.noted[s] = true end
     end
   end
   return Pr.secs
@@ -2160,6 +2370,8 @@ local function proofKey(b)
   if not ok or type(k) ~= "string" or k:match("^0@") or k:match("@0,0$") then return nil end
   return k
 end
+-- (lane 86) what the proof's building phase gathered, cleared when the list moved and it starts again (walkNext)
+local function proofReset(J) J.keyOf = {}; J.own = {}; J.seen = {}; J.dup = 0 end
 local function proofStep(S, J, Pr, t)
   local eng = S.eng; local secs = proofSecs(Pr)
   if J.phase == 1 then                                   -- the world's words and the regions
@@ -2220,12 +2432,13 @@ local function proofStep(S, J, Pr, t)
     return false
   end
   local arr = eng.buildingArr                            -- phase 3: one building per step
-  J.i = J.i + 1
-  if J.i > #arr then
+  -- (lane 86) again from the first building when the list moved meanwhile (walkNext; after cfg.walkRedo times it reads
+  -- on): a building the walk missed had no read in this cycle, and proofEnd then wrote it down as not there
+  local b, state = walkNext(J, arr, proofReset, "proof", true)
+  if state ~= "read" then
     if #secs.family == 0 then return true end
     J.phase = 4; return false
   end
-  local b = un(arr[J.i])
   if not valid(b) then return false end
   local k = proofKey(b); if not k then return false end
   local base = k
@@ -2488,6 +2701,18 @@ function Check.proofTick(S)
     Pr.cyc = Pr.cyc + 1; Pr.startC = c0; Pr.job = { phase = 1 }
   end
   local t = Check.clock(S); if not t then return end
+  -- (lane 83, round 9) the world sections named in cfg.proofFast are read again between two rounds, every
+  -- cfg.proofFastEvery s: a round could take 0.6-1.0 s (l83r24a: en unitArr and buildingArr undecided, the host's reads
+  -- 0.62-0.98 s apart); en is a handful of list lengths
+  if Pr.job.phase ~= 1 and os.clock() - (Pr.fastT or -1e9) >= (tonumber(W.cfg.proofFastEvery) or 0.25) then
+    Pr.fastT = os.clock()
+    for s in tostring(W.cfg.proofFast or ""):gmatch("%l+") do
+      if Pr.secOn and Pr.secOn[s] and proofGroup[s] == "world" then
+        local Pw = { [s] = {} }
+        if pcall(wideWorld, Pw, S, s) then for k, row in pairs(Pw[s]) do proofPut(Pr, s .. "~" .. k, row, t) end end
+      end
+    end
+  end
   local budget = W.cfg.proofMs / 1000; local done = false; local part = Pr.job.phase; local failed = false
   repeat
     local ok, r = pcall(proofStep, S, Pr.job, Pr, t)
@@ -2580,6 +2805,23 @@ function W.proofTell(S, s, k, row, t)
     end
   end
   if #items > 0 then sendList(string.format("W OBS %.3f ", t), items, ";") end
+end
+-- (lane 88, round 11) a WORLD section's row read by a module outside the rounds (rr: the ground module counts every
+-- Resource class at each of its looks, the scan it runs anyway; rounds that scanned every Resource themselves were a
+-- fifth to a third slower, lane 83's l83r15a-r19a). The row is dated now and told to the watches, as W.proofNote does.
+function W.proofNoteWorld(s, key, row)
+  if not W.cfg.proof then return false end
+  local S = W.S; local D = W.wd; local Pr = D and D.proof
+  if not (S and Pr and Pr.secOn and Pr.secOn[s] and WIDE_BY[s] and type(key) == "string") then return false end
+  local t = Check.clock(S); if not t then return false end
+  local hk = s .. "~" .. key
+  local h = Pr.hist[hk]
+  if h and h.n >= h.i and h.t[h.n] > t then return false end   -- never out of order
+  proofPut(Pr, hk, row, t)
+  Pr.hist[hk].noted = true
+  Pr.stat.notes = (Pr.stat.notes or 0) + 1; Pr.notes = (Pr.notes or 0) + 1
+  W.proofTell(S, s, key, row, t)
+  return true
 end
 -- (lane 88) s: the wide section of the row (default "bs", the stock). The fields module notes "fd" on the host at
 -- every poll that sent a field's change (the counted numbers a friend will show are the host's at that poll; the
@@ -2855,6 +3097,7 @@ function Check.tick(S)
   for i = #D.batches, 1, -1 do if now >= D.batches[i].due then finish(table.remove(D.batches, i)) end end
   for key, pending in pairs(D.details) do if now - pending.since > 8 then
     log("settle-detail %s %s unverified", key:sub(1, -2), key:sub(-1)); D.details[key] = nil
+    fpVerdictPut(key:sub(1, -2), key:sub(-1), "no detail from the host")
   end end
 end
 end
@@ -3384,11 +3627,12 @@ local function hostRegionJob(st)
 end
 
 -- the lord's storage buildings and construction sites, one building per step; sends changes only
+local function hostBldReset(st) st.new = {} end
 local function hostBldJob(st)
   local S = W.S; local arr = S.eng.buildingArr
-  st.new = st.new or {}; st.i = (st.i or 0) + 1
-  if st.i <= #arr then
-    local b = un(arr[st.i])
+  st.new = st.new or {}
+  local b, state = walkNext(st, arr, hostBldReset, "hostBld")   -- (lane 86) again from the first when the list moved
+  if state == "read" then
     if valid(b) and mine(b.ownerPawn) then
       local keep = not b:IsConstructed()
       if not keep then local ok, s = pcall(function() return b:isStorageTypeBuilding() end); keep = ok and s == true end
@@ -3396,6 +3640,7 @@ local function hostBldJob(st)
     end
     return false
   end
+  if state == "drop" then return true end         -- (lane 86) a part of the list only: nothing sent (it would call a store gone)
   local old = W.sent.bld; local entries = {}
   for k, inv in pairs(st.new) do
     local o = old[k]; local full = st.key or o == nil; local items = {}
@@ -3419,11 +3664,13 @@ end
 -- list is told as a fire that ended "burnt" (the friend lights its building and burns it down at once).
 -- (Taken out for sessions 5 to 7 after a host crash in session 4. The host crashes of this lane, four in all, are not
 -- explained: see the lane 5 report. The watch ran on the host in sessions 9 to 11 without one.)
+local function hostFireReset(st) st.now = {}; st.ruins = {} end
 local function hostFireJob(st)
   local arr = W.S.eng.buildingArr
-  st.now = st.now or {}; st.ruins = st.ruins or {}; st.i = (st.i or 0) + 1
-  if st.i <= #arr then
-    local b = un(arr[st.i])
+  st.now = st.now or {}; st.ruins = st.ruins or {}
+  local b, state = walkNext(st, arr, hostFireReset, "hostFire")   -- (lane 86) again from the first when the list moved
+  if state == "drop" then return true end         -- (lane 86) a part of the list only: nothing told (it would call a fire out)
+  if state == "read" then
     if valid(b) and mine(b.ownerPawn) then
       if b.onFire then st.now[W.bkey(b)] = b
       else
@@ -3930,12 +4177,14 @@ end
 -- put-out stays burning here (not put out twice), so a long raid can still end with a few such fires and a resync.
 -- The cause itself, the stand-ins' torches, needs a switch in the native piece.
 -- (The stop on a failed native put-out was written after the last session and has not run.)
+local function friendOwnFireReset(st) st.seen = {} end
 local function friendOwnFireJob(st)
   local F = W.fr; local arr = W.S.eng.buildingArr
   if F.ownStop then return true end
-  st.seen = st.seen or {}; st.i = (st.i or 0) + 1
-  if st.i <= #arr then
-    local b = un(arr[st.i])
+  st.seen = st.seen or {}
+  local b, state = walkNext(st, arr, friendOwnFireReset, "friendOwnFire")   -- (lane 86) again from the first when the list moved
+  if state == "drop" then return true end         -- (lane 86) a part of the list only: no fire's clock set back
+  if state == "read" then
     if valid(b) and b.onFire and mine(b.ownerPawn) then
       local ok, k = pcall(W.bkey, b)
       if ok and not F.hostFires[k] and not F.firePend[k] then

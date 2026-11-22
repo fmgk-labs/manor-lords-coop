@@ -8,7 +8,7 @@
 
 local C = rawget(_G, "Coop") or {}
 _G.Coop = C
-C.version = "0.2.7"
+C.version = "0.2.8"
 
 -- where the link files live: set by main.lua to "<this mod's folder>/link/"; the development console uses the probe's folder
 local LINK = rawget(_G, "COOP_LINK_DIR")
@@ -339,8 +339,9 @@ local function objs()
     -- world (an object, a task record) it stamps with S.loads, and never uses under another number.
     S.sameWorld = S.reattach == true; S.reattach = nil
     if not S.sameWorld then S.loads = (S.loads or 0) + 1; S.nkOrig = nil end
-    S.hp = nil; S.pawns = nil; S.pawnsT = 0; S.known = {}; S.sq = {}; S.chase = {}; S.later = {}; S.mir = {}; S.mirT = {}; S.host = {}; S.mine = {}; S.uidIndex = nil; S.h2l = {}; S.l2h = {}; S.madeHere = {}; S.campSq = nil; S.baseDone = false; S.setPaused = nil; S.setSpeed = nil; S.agree = false; S.worldT = os.clock(); S.milSeen = nil; S.mercNames = nil; S.mercGone = nil; S.freshT = nil; S.hireSent = nil; S.rmQ = nil; S.rmDone = nil; S.busyT = nil; S.rsSeen = nil; S.rmByMod = nil; S.raiseSeen = nil; S.raiseSent = nil; S.rallyQ = nil; S.rallyT = nil; S.homeT = nil; S.removing = nil      -- a fresh world: nothing set by the mod yet, so nothing the player could have changed
+    S.hp = nil; S.pawns = nil; S.pawnsT = 0; S.known = {}; S.sq = {}; S.chase = {}; S.later = {}; S.mir = {}; S.mirT = {}; S.host = {}; S.mine = {}; S.uidIndex = nil; S.h2l = {}; S.l2h = {}; S.madeHere = {}; S.campSq = nil; S.baseDone = false; S.setPaused = nil; S.setSpeed = nil; S.agree = false; S.worldT = os.clock(); S.milSeen = nil; S.mercNames = nil; S.mercGone = nil; S.freshT = nil; S.hireSent = nil; S.rmQ = nil; S.rmDone = nil; S.busyT = nil; S.rsSeen = nil; S.rmByMod = nil; S.raiseSeen = nil; S.raiseSent = nil; S.rallyQ = nil; S.rallyT = nil; S.homeT = nil; S.removing = nil; S.pauseCatch = nil; S.pcCut = nil      -- a fresh world: nothing set by the mod yet, so nothing the player could have changed
     S.worlds = S.worlds + 1
+    C.bodyHostId = {}                                                  -- (lane 64, item 1) the host's ids of this copy's bodies: of that world only
     local cf = io.open(LINK .. "dev_crumbs.txt", "rb"); S.crumbN = cf and 3 or 0; if cf then cf:close() end
     log("world %d attached", S.worlds)
   end
@@ -460,10 +461,13 @@ end
 -- dies; without the mark the game books a family grief entry (static read, registry/native5/report.txt), which
 -- would pull approval apart between copies. Tag append and death tried live on one soldier (README session 17).
 -- (lane 64) regTag: the host's region of his body (the death line), given to him first (see deathRegion)
-local function hostKill(u, regTag)
+-- (lane 64, item 1) hostId: the host's unit id of that man (the death line), kept by his body's address for the corpse
+-- rule's pairing (coop_x_events.lua placePairs); a death without it clears what that address had
+local function hostKill(u, regTag, hostId)
   if C.men and C.men.gone then pcall(C.men.gone, u) end   -- (lane 43) out of the native table of held men before he dies
   pcall(function() local t = u.Tags; t[#t + 1] = FName("deathInCombat") end)
   if regTag then pcall(deathRegion, u, regTag) end
+  pcall(function() local a = u:GetAddress(); if a then C.bodyHostId = C.bodyHostId or {}; C.bodyHostId[a] = hostId end end)
   u:just_die()
 end
 
@@ -1514,6 +1518,7 @@ local function hostSnapshot(full)
         -- every friend's copy (session 20: a friend's town lost its 13 militia men each time the host sent them home)
         local toks, named = {}, false
         local regs, anyReg = {}, false                 -- (lane 64) the region of each body (see bodyRegion)
+        local ids = {}
         for i, e in ipairs(K.list) do
           if not has[e.id] then
             local alive = false; pcall(function() alive = valid(e.u) and not e.u.dead end)
@@ -1521,14 +1526,16 @@ local function hostSnapshot(full)
               places[#places + 1] = i; toks[#toks + 1] = e.tok or "-"; if e.tok and e.tok ~= "-" then named = true end
               local rg = (C.deathRegion ~= false) and bodyRegion(e.u) or "-"
               regs[#regs + 1] = rg; if rg ~= "-" then anyReg = true; S.stats.deathRegionSent = (S.stats.deathRegionSent or 0) + 1 else S.stats.deathRegionNone = (S.stats.deathRegionNone or 0) + 1 end
+              local idn = tonumber(e.id); ids[#ids + 1] = idn and string.format("%d", idn) or "-"   -- (lane 64, item 1) the host's unit id of his body
             else S.stats.leftAlive = (S.stats.leftAlive or 0) + 1 end
           end
         end
         K.list = cur; K.n = st.n; K.hot = clock
         -- the marks of the dead follow their places only when one of them has a name (see aliveList)
         -- (lane 64) with the regions of the bodies the marks always go ("-" for a man without a name): a friend of 0.2.6
-        -- reads "-" as "by his place", as before, and leaves the fifth field alone
-        if #places > 0 and anyReg then send(string.format("D %d %s %s %s", h, table.concat(places, ","), table.concat(toks, ","), table.concat(regs, ",")))
+        -- reads "-" as "by his place", as before, and leaves the fifth field alone; (item 1) the host's unit ids sixth,
+        -- so a friend can pair its body with the host's by id (coop_x_events.lua placePairs)
+        if #places > 0 and (anyReg or C.deathIds ~= false) then send(string.format("D %d %s %s %s %s", h, table.concat(places, ","), table.concat(toks, ","), table.concat(regs, ","), table.concat(ids, ",")))
         elseif #places > 0 then send(string.format("D %d %s%s", h, table.concat(places, ","), named and (" " .. table.concat(toks, ",")) or "")) end
       end
       if K.st and (K.st.ctl == FLEEING) ~= (st.ctl == FLEEING) then noteAny = true end   -- (lane 90) a rout: the army count changes
@@ -1585,7 +1592,8 @@ local function hostSnapshot(full)
   end
   if full or #parts > 0 then
     local list = table.concat(parts, ";")
-    send(string.format("S %.2f %d %.4f %s %s", S.eng.gameSpeed, hostStopped() and 1 or 0, gameClock(), list == "" and "-" or list, full and "F" or "P"))
+    send(string.format("S %.2f %d %.6f %s %s", S.eng.gameSpeed, hostStopped() and 1 or 0, gameClock(),      -- (lane 82f: 6 decimals, a day's turn told apart)
+       list == "" and "-" or list, full and "F" or "P"))
   end
   if noteAny then armyNote(noteWhy) end
 end
@@ -2734,6 +2742,64 @@ local function clockDil(gap, sp, catching, frame, cfg)
 end
 C.clockDil = clockDil
 
+-- (lane 82f) A FRIEND PAUSED ON THE DAY BEFORE (the lead's release check r27int17: host day 294, friend 293 for the whole
+-- pause). The rule above keeps a friend 0.4 s behind the host's clock; when the host paused within 0.4 s after its day
+-- turned, the friend paused on the day before. Now a paused line with this copy behind the host's stated clock starts a
+-- PAUSE CATCH-UP: this copy runs on (its own day routine turns its day, once) at a time scale that never closes more
+-- than half of the gap in a frame, and pauses when it is within PC_EPS days of the host's clock (design:
+-- lanes/lane_s21_82/design_pause_catch.txt). Pure: the time scale for a gap (days), a game speed and a frame (s).
+local PC_EPS, PC_MAX = 0.002, 6.0          -- (days: about 3 game minutes behind, on the host's day; s)
+local function pcDil(gap, sp, frame)
+  sp = math.max(sp or 1.0, 1.0); frame = math.max(frame or 0.07, 0.01)
+  return math.max(0.002, math.min(3.0, gap * 40.0 / (2.0 * sp * frame)))      -- (floor 0.002: at speed 8 and 15 frames a second at most 0.00003 days past)
+end
+C.pcDil = pcDil
+local function setDil(S, d)
+  S.dilK = math.floor(d * 50 + 0.5); S.dilT = os.clock(); S.dilHeldNow = nil
+  pcall(function() local GS = S.GS; if not valid(GS) then GS = StaticFindObject("/Script/Engine.Default__GameplayStatics"); S.GS = GS end; GS:SetGlobalTimeDilation(S.p1, d) end)
+end
+-- every frame while a pause catch-up runs (S.pauseCatch = { target, t0, sp, gap0 })
+local function pauseCatchStep(S)
+  local P = S.pauseCatch; if not P then return end
+  local now = os.clock()
+  local fc = gameClock(); local gap = P.target - fc
+  -- done: at or past the host's clock, or within PC_EPS of it on the host's day
+  local done = gap <= 0 or (gap <= PC_EPS and math.floor(fc) >= math.floor(P.target))
+  if done or now - P.t0 > PC_MAX or rawget(C, "hold") then
+    setDil(S, 1.0)
+    pcall(function() if not isPaused() then setPaused(true) end end)
+    S.setPaused = true; S.agree = false; S.pauseCatch = nil
+    S.stats.pauseCatch = (S.stats.pauseCatch or 0) + 1
+    if not done then S.stats.pauseCatchCut = (S.stats.pauseCatchCut or 0) + 1; S.pcCut = P.target end
+    log("clock: the host paused %.5f days ahead of this copy: %s after %.2f s, %.5f days behind now (host %.5f)", P.gap0, done and "caught up and paused" or "NOT caught up, paused where it is", now - P.t0, gap, P.target)
+    return
+  end
+  local frame = math.min(math.max(now - (P.prev or now - 0.07), 0.01), 0.5); P.prev = now
+  -- (lane 82f, session l82m) the scale is sized for the frame to come, which can be much longer than the last one (a
+  -- busy PC: two catch-ups ended 0.012 and 0.032 days past the host's clock): for a frame of at least 0.25 s; and so
+  -- that even a 1 s frame cannot carry this copy over the midnight after the host's clock (a day the host never had).
+  -- (Run pzD: sizing every step for 1 s near midnight left the copy crawling, unpaused, through a 4 s pause.)
+  frame = math.max(frame, 0.1)                  -- (run pzF: with 0.25 s the tail took 1.7 s; the midnight cap below stays)
+  pcall(function() if isPaused() then setPaused(false) end end)
+  pcall(function() if math.abs(S.eng.gameSpeed - P.sp) > 0.02 then S.eng:setGameSpeed(P.sp) end end)
+  local toMidnight = math.ceil(P.target + 1e-9) - fc
+  setDil(S, math.min(pcDil(gap, P.sp, frame), math.max(0.002, toMidnight * 40.0 / (math.max(P.sp, 1.0) * 1.0) * 0.9)))
+  S.setPaused = false; S.setSpeed = P.sp
+end
+C.pauseCatchStep = pauseCatchStep
+-- a paused host line with this copy behind: the catch-up starts (returns true when it runs)
+local function pcStart(S, hclk)
+  if S.pauseCatch then S.pauseCatch.target = hclk; return true end
+  local g = hclk - gameClock()
+  if g > 0 and (g > PC_EPS or math.floor(hclk) > math.floor(hclk - g)) and S.pcCut ~= hclk then
+    local sp = (g > 0.2) and 8.0 or (S.lastRunSpeed or 4.0)
+    S.pauseCatch = { target = hclk, t0 = os.clock(), sp = sp, gap0 = g }; S.agree = false
+    log("clock: the host paused %.4f days ahead of this copy: it runs on at speed %.0f to the host's clock, then pauses", g, sp)
+    return true
+  end
+  return false
+end
+
 local function friendInbox()
   local S = C.s; local sc = S.sc
   -- (lane 64, 0.2.6) The time scale is set only while a state line of the host is handled. A scale above the steady
@@ -2744,7 +2810,28 @@ local function friendInbox()
   -- this copy's clock stands until the host's next state line sets it again (see clockDil). Not while this player's
   -- own speed change holds the follow rule, nor while a save loads: there the guard of 0.2.6 below stays.
   local hT = S.heard and S.heard["host"]; local nowH = os.clock()
-  if S.dilK and hT and S.cfg.followSpeed and S.cfg.clockLag ~= false and nowH >= (S.speedHold or 0) and not rawget(C, "hold") then
+  if S.pauseCatch then pcall(pauseCatchStep, S) end          -- (lane 82f) every frame, before the lines
+  -- (lane 82f, runs prA to prC) a few seconds after a load the game switches follow or cinematic mode by itself, and
+  -- that sets the speed to 1 and runs the game (the host's log: "the game's own follow or cinematic mode changed the
+  -- host's speed", put back at once by hostModeSpeed). On a friend nothing put it back before the host's next paused
+  -- line: 0.14 to 0.5 s at speed 1 (3.5 to 4.7 s after the world was ready), so the paused friend stood 0.005 to
+  -- 0.012 days AHEAD of the paused host. Inside the first 10 s of a world (the same window in which the watcher counts
+  -- no change as the player's, below), while the host's last line said paused and the mod wants this copy paused,
+  -- a copy found running is paused again in the same frame.
+  if S.role == "friend" and S.hostPaused and S.setPaused == true and not S.pauseCatch and S.cfg.followSpeed
+     and S.cfg.pauseCatch ~= false and nowH - (S.worldT or 0) < 10.0 and not rawget(C, "hold")
+     and not (S.spMineT and nowH - S.spMineT < 0.6) then
+    local Pl = rawget(C, "session")
+    if not (Pl and Pl.leaving) then
+      local okP, pz = pcall(isPaused)
+      if okP and pz == false then
+        pcall(setPaused, true); S.agree = false
+        S.stats.loadRepause = (S.stats.loadRepause or 0) + 1
+        if S.stats.loadRepause <= 5 then log("clock: the game ran this copy by itself %.1f s after its load (speed %.2f) while the host is paused: paused again (%d)", nowH - (S.worldT or 0), tonumber(S.eng and S.eng.gameSpeed) or -1, S.stats.loadRepause) end
+      end
+    end
+  end
+  if S.dilK and hT and S.cfg.followSpeed and S.cfg.clockLag ~= false and nowH >= (S.speedHold or 0) and not rawget(C, "hold") and not S.pauseCatch then
     local silent = nowH - hT
     local want
     -- the hold ends when the host's next state line comes; when this copy is on its way out of the co-op game (the
@@ -2802,14 +2889,29 @@ local function friendInbox()
       S.stats.states = (S.stats.states or 0) + 1; S.lastStateWall = tonumber(w[2])
       local hs, hp, hclk = tonumber(w[4]), w[5] == "1", tonumber(w[6])
       S.hostSpeed = hs; S.hostPaused = hp
+      if not hp and hs and hs > 0.5 then S.lastRunSpeed = hs end
       -- Follow the host's pause and speed, except for a moment after this player changed them (the change is on its
       -- way to the host and comes back with the next state). If this copy's clock is behind the host's (a tutorial page
       -- held it, a slow frame), run a little faster until it has caught up; if ahead, a little slower.
+      -- (lane 82f, run pzF) the player's own pause on this copy: the host's paused line is its echo; the catch-up may
+      -- start inside the second the follow rule waits after the press (else it started 1.5 s after the press)
+      if S.cfg.followSpeed and hp and hclk and hclk > 0 and os.clock() < (S.speedHold or 0) and S.setPaused == true and isPaused()
+         and S.cfg.pauseCatch ~= false and not rawget(C, "hold") then
+        if pcStart(S, hclk) then S.speedHold = 0; pcall(pauseCatchStep, S) end
+      end
       if S.cfg.followSpeed and os.clock() >= (S.speedHold or 0) then
         -- S.agree: this copy's pause and speed were seen equal to what the mod set. Whenever the mod sets something
         -- new it is false until the game shows it; only a change away from an agreed state is the player's own
         -- (session 17: right after a resync the friend's fresh speed 1 was sent to the host as if the player chose it).
-        if hp ~= isPaused() or (not hp and S.p1.bIsPlayerPaused) then setPaused(hp); S.agree = false end
+        -- (lane 82f) a paused line while this copy is behind the host's stated clock: the pause catch-up (above)
+        if hp and hclk and hclk > 0 and S.cfg.pauseCatch ~= false and not rawget(C, "hold") then
+          pcStart(S, hclk)
+        elseif S.pauseCatch then
+          S.pauseCatch = nil; S.agree = false
+          log("clock: the host runs again before this copy caught up with its pause: the normal rule")
+        end
+        if S.pauseCatch then pcall(pauseCatchStep, S)
+        elseif hp ~= isPaused() or (not hp and S.p1.bIsPlayerPaused) then setPaused(hp); S.agree = false end
         -- Catching up with the host's clock goes through the engine's time scale, never through the game speed: the
         -- game speed stays exactly the host's button value (1, 4 or 8). First session between two PCs (2026-11-11): a
         -- catch-up speed such as 1.18 or 4.90 made the HUD show "paused" (it knows only the button values), and when
@@ -2850,7 +2952,8 @@ local function friendInbox()
         -- at once when the wanted scale changed), not at every state line (20 a second): the game itself changes
         -- neither (only a full screen pauses it; it is then let run at most 0.25 s later than before)
         local dk = math.floor(dil * 50 + 0.5); S.dilSeen = os.clock()
-        if dk ~= S.dilK or os.clock() - (S.dilT or 0) >= 0.25 then S.dilK = dk; S.dilT = os.clock(); S.dilHeldNow = nil; pcall(function()
+        if S.pauseCatch then dk = S.dilK end                                   -- (lane 82f) its own time scale
+        if not S.pauseCatch and (dk ~= S.dilK or os.clock() - (S.dilT or 0) >= 0.25) then S.dilK = dk; S.dilT = os.clock(); S.dilHeldNow = nil; pcall(function()
           local GS = S.GS; if not valid(GS) then GS = StaticFindObject("/Script/Engine.Default__GameplayStatics"); S.GS = GS end
           if math.abs(GS:GetGlobalTimeDilation(S.p1) - dil) > 0.02 then GS:SetGlobalTimeDilation(S.p1, dil) end
           -- (lane 20) The game's full screens pause the engine as well as the speed (setGamePausedInclVamp calls
@@ -2863,7 +2966,7 @@ local function friendInbox()
           end
         end) end
         if not hp and math.abs(S.eng.gameSpeed - hs) > 0.02 then S.eng:setGameSpeed(hs); S.agree = false end
-        S.setPaused = hp; S.setSpeed = hp and S.setSpeed or hs
+        if not S.pauseCatch then S.setPaused = hp; S.setSpeed = hp and S.setSpeed or hs end
       end
       allSquads()
       local clockNow = os.clock(); S.seenT = S.seenT or {}
@@ -2918,6 +3021,7 @@ local function friendInbox()
         local list = aliveList(h); local doomed = {}; local taken = {}
         local toks = {}; if w[6] then for t in w[6]:gmatch("[^,]+") do toks[#toks + 1] = t end end
         local regs = {}; if w[7] then for t in w[7]:gmatch("[^,]+") do regs[#regs + 1] = t end end   -- (lane 64) each body's region on the host
+        local hids = {}; if w[8] then for t in w[8]:gmatch("[^,]+") do hids[#hids + 1] = tonumber(t) end end   -- (lane 64, item 1) the host's unit ids
         local k = 0
         for p in (w[5] or ""):gmatch("%d+") do
           k = k + 1
@@ -2926,9 +3030,9 @@ local function friendInbox()
           local tok = toks[k]
           if tok and tok ~= "-" then for _, x in ipairs(list) do if x.tok == tok and not taken[x] then e = x; S.stats.deathsByName = (S.stats.deathsByName or 0) + 1; break end end end
           if not e then e = list[tonumber(p)]; if e and taken[e] then e = nil end end
-          if e and valid(e.u) then taken[e] = true; doomed[#doomed + 1] = { u = e.u, r = regs[k] } end
+          if e and valid(e.u) then taken[e] = true; doomed[#doomed + 1] = { u = e.u, r = regs[k], hid = hids[k] } end
         end
-        for _, d in ipairs(doomed) do hostKill(d.u, d.r); n = n + 1 end
+        for _, d in ipairs(doomed) do hostKill(d.u, d.r, d.hid); n = n + 1 end
       end
       S.stats.deaths = (S.stats.deaths or 0) + n
     elseif kind == "MT" then      -- MT <host squad> <marks>: the men of another lord's militia unit on the host (round 2)

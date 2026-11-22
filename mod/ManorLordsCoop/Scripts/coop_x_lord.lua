@@ -430,7 +430,11 @@ function M.onMessage(S, from, kind, w, line)
         local b = X.findBkey(w[5]); if not b then return "building not found" end
         local ids = {}; if w[6] and w[6] ~= "-" then for x in w[6]:gmatch("[^,]+") do ids[#ids + 1] = math.tointeger(tonumber(x)) end end
         table.sort(ids)
-        return T.fixFamilies(b, ids)
+        local back = T.stallHold and T.stallHold(b, ids)               -- (lane 82) the stall hold (coop_town.lua)
+        local okF, rF = pcall(T.fixFamilies, b, ids)
+        if back then pcall(back) end
+        if not okF then error(rF) end
+        return rF
       end)
       L.stats.fams = (L.stats.fams or 0) + 1
       if not (ok and r == "ok") then L.stats.famsFailed = (L.stats.famsFailed or 0) + 1; if L.stats.famsFailed <= 10 then log("lord: the host's workers of %s not taken here: %s", tostring(w[5]), tostring(r)) end end

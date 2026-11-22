@@ -98,12 +98,20 @@ end
 -- every building that has plants or is a field (type 39): key -> { b, a }. Built a few buildings a tick (a whole pass
 -- at once took up to 57 ms on the host: one hitch every 5 s); P.idx is the last complete pass. Returns true when a pass
 -- has just completed.
+-- (lane 86) The pass is read over several ticks: an entry that left the list at a place already read moved every later
+-- one down a place, and the pass lacked a field; worse, the field fell out of P.byA ("once a field"), so one with no
+-- plants yet was not taken in again. Coop.walk (coop_walk.lua): when the list moved since the last batch the pass is
+-- begun again (three times at most); then it is dropped, and P.idx and P.byA stay those of the pass before.
+local function scanReset(sc) sc.i = 1; sc.t = {}; sc.byA = {} end
 local function indexStep(S)
   local sc = P.scan
   if not sc then sc = { i = 1, t = {}, byA = {} }; P.scan = sc end
   local arr = S.eng.buildingArr
+  local K = rawget(C, "walk")
+  if K and K.check(sc, arr, scanReset, "fields") == "drop" then P.scan = nil; return false end
   local n = #arr
   local stop = math.min(n, sc.i + (P.cfg.indexPerTick or 12) - 1)
+  if K and stop >= sc.i then K.note(sc, arr, stop, un(arr[stop])) end
   for i = sc.i, stop do
     local b = un(arr[i])
     pcall(function()

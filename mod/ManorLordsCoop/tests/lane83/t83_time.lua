@@ -163,6 +163,19 @@ check(fms[1] == H.S.eng.ForeignMarketSupply[1], "before: the friend's supply is 
 fms[1] = 9.5                                                     -- this copy's own daily roll
 fine(F, 4)
 check(fms[1] == H.S.eng.ForeignMarketSupply[1], "the friend's own roll is set back within 0.4 s with the passes held back (" .. tostring(fms[1]) .. ")")
+check(F.C.stats.mktLive and F.C.stats.mktLive() == true, "friend: the market carry is live (the host's list here, the lengths agree): MKTHOLD may go on")
+print("[MKTHOLD on: after a write that changed the list, the price factors are recomputed natively]")
+local psent = {}
+F.C.patch = { mdOn = true, send = function(l) psent[#psent + 1] = l end }; F.C.stats.cfg.mktFactors = true   -- (off by default)
+function F.S.eng:GetAddress() return 0x12340000 end   -- (a 32-bit address: the desk runner is Lua 5.1; the game's Lua has 64-bit integers)
+fine(F, 4)
+check(#psent == 0, "nothing changed: no FACTORS asked (" .. #psent .. ")")
+fms[1] = 9.75; fine(F, 4)
+check(fms[1] == H.S.eng.ForeignMarketSupply[1] and psent[1] == "MKTHOLD FACTORS 12340000" and #psent == 1,
+  "a write that changed the list asks FACTORS once, with the engine's address (" .. tostring(psent[1]) .. ")")
+F.C.patch.mdOn = false; fms[1] = 9.5; fine(F, 4)
+check(#psent == 1, "MKTHOLD off: no FACTORS (the game recomputes them itself)")
+F.C.patch = nil; F.C.stats.cfg.mktFactors = false
 print("[gates]")
 F.C.hold = true; fc.timeEntries[2].time = fc.timeEntries[2].time + 60; local held = pie(fc)
 fine(F, 6)

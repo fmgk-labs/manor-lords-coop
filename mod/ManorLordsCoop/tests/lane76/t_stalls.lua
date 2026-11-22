@@ -26,7 +26,9 @@ local region = { alive = true, regionUniqueTag = { ToString = function() return 
 local function e(t, pos, fn) return { key = t .. "@" .. pos, pos = pos, t = t, fn = fn or 3, u = {}, us = "", b = { alive = true, Region = region } } end
 local function jobs() local t = {}; for _, j in ipairs(P.jobs) do t[#t + 1] = j.kind .. " " .. j.key end; table.sort(t); return table.concat(t, ", ") end
 local function reset() P.jobs = {}; P.queued = {}; P.since = {}; P.tries = {}; P.said = {}; P.stallHad = {}; P.stallMiss = {}; P.stallOnly = {}
-  P.on.rivalRemove = true; P.on.rivalMake = true; P.on.rivalUpgrade = true end
+  P.on.rivalRemove = true; P.on.rivalMake = true; P.on.rivalUpgrade = true
+  P.on.stallBlock = false end   -- (lane 82) these cases are the rule with this copy's families setting stalls up (the
+                                -- 10 s wait); with the block on (the default) see tests/lane82/t_stall82.lua
 -- the swap of r27m83
 reset()
 P.hostB = { A2 = { list = { e(91, "9249,7403"), e(93, "9260,7421") } } }

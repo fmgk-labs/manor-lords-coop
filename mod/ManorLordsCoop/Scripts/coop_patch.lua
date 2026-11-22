@@ -648,6 +648,86 @@ function P.fell(region, x, y)
   P.send(string.format("FELL %X %d %d", region, math.floor(x + 0.5), math.floor(y + 0.5))); P.tick()
   return true
 end
+-- (lane 88, round 8) FELL NOW (coop_patch 0.9.24): the game's own fall of the tree whose record lies at x, y in that region,
+-- with unit (an address of this tick) as its feller; the new felled tree gets type ty and amount am (-1: as the game set
+-- them), its feller and owner cleared; edge = also the game's forest-edge swap at the tree's place. false = not available.
+local nowT, nowOk = -100, false
+function P.fellNow(region, x, y, unit, eng, ty, am, edge)
+  if not P.fn then return false end
+  local t = os.clock()
+  if t - nowT > 10.0 then nowT = t; local it = P.status().items.FELLNOW; nowOk = it ~= nil and it.state == "available" end
+  if not nowOk then return false end
+  P.send(string.format("FELL NOW %X %d %d %X %X %d:%d:%d", region, math.floor(x + 0.5), math.floor(y + 0.5), unit, eng, ty or -1, am or -1, edge and 1 or 0)); P.tick()
+  return true
+end
+-- (lane 88, round 8) FELL HOLD: a friend's felling stroke wears no tree down while it is on (coop_patch 0.9.20). Sent only
+-- when the wanted state changes (or every 30 s again, so a DLL that came back after a load gets it); false = not available.
+local holdWant, holdT = nil, -100
+function P.fellHold(on)
+  if not P.fn then return false end
+  local t = os.clock()
+  if t - fellT > 10.0 then fellT = t; local it = P.status().items.FELL; fellOk = it ~= nil and it.state == "available" end
+  if not fellOk then return false end
+  if holdWant == on and t - holdT < 30.0 then return true end
+  holdWant = on; holdT = t
+  P.send(on and "FELL HOLD ON" or "FELL HOLD OFF"); P.tick()
+  return true
+end
+-- (lane 88, round 9) AMT HOLD (coop_patch 0.9.26): a friend's takes and regrowth change no amount on the ground while it
+-- is on (the mod writes the host's). Sent when the wanted state changes or every 30 s again (the DLL's lease is 90 s).
+-- P.amtOn(): true only while the DLL itself says the hold is on (the status file, at most 1 s old): the both-ways rule
+-- follows the native state, never only the wish. P.amtCache(region, res): the game's storage-cache add for a log.
+local amtWant, amtT, amtChk, amtOk = nil, -100, -100, false
+function P.amtHold(on)
+  if not P.fn then return false end
+  local t = os.clock()
+  if t - amtChk > 10.0 then amtChk = t; local it = P.status().items.AMT; amtOk = it ~= nil and it.state == "available" end
+  if not amtOk then return false end
+  if amtWant == on and t - amtT < 30.0 then return true end
+  amtWant = on; amtT = t
+  P.send(on and "AMT HOLD ON" or "AMT HOLD OFF"); P.tick()
+  return true
+end
+-- (lane 88, round 13) KEEPCART (coop_patch 0.9.28): a friend's villager the host names as a hand-cart carrier keeps its
+-- cart when its own game makes it a conversation partner or an ox's guide (unequipAllTools at those calls).
+--   P.keepCart(mode)   "off" | "count" (the hook in, every call counted by return address) | "skip" (count, and skip)
+--   P.keepCartSet(t)   the units (addresses) on the list, whole; {} empties it
+-- An older DLL has no KEEPCART: nothing is sent (the status names no such item).
+local kcMode, kcChk, kcOk = nil, -100, false     -- (the caller repeats the mode every 30 s: an ON refused before the
+                                                 -- DLL knew the game thread is sent again)
+local function kcAvail()
+  local t = os.clock()
+  if t - kcChk > 10.0 then kcChk = t; local it = P.status().items.KEEPCART; kcOk = it ~= nil and it.state ~= "unavailable" end
+  return kcOk
+end
+function P.keepCart(mode)
+  if not (P.fn and kcAvail()) then return false end
+  kcMode = mode
+  if mode == "off" then P.send("KEEPCART OFF")
+  else P.send("KEEPCART ON"); P.send(mode == "skip" and "KEEPCART SKIP ON" or "KEEPCART SKIP OFF") end
+  P.tick()
+  return true
+end
+function P.keepCartSet(units)
+  if not (P.fn and kcAvail()) then return false end
+  local s = {}
+  for i = 1, math.min(#units, 256) do s[#s + 1] = string.format("%X", units[i]) end
+  P.send("KEEPCART SET " .. (#s > 0 and table.concat(s, ",") or "-")); P.tick()
+  return true
+end
+function P.amtOn()
+  if not P.fn then return false end
+  local it = P.status().items.AMT
+  return it ~= nil and it.state == "available" and tostring(it.why):match("^hold=on ") ~= nil
+end
+function P.amtCache(region, res)
+  if not P.fn then return false end
+  local t = os.clock()
+  if t - amtChk > 10.0 then amtChk = t; local it = P.status().items.AMT; amtOk = it ~= nil and it.state == "available" end
+  if not amtOk then return false end
+  P.send(string.format("AMT CACHE %X %X", region, res)); P.tick()
+  return true
+end
 
 -- (lane 88) MERCCUT: a friend's list of mercenary offers shortened to the host's length (coop_patch README "MERCCUT";
 -- lanes/lane_s21_88/design_mercs.txt). P.mercAvail() says whether the item is there (asked at most every 10 s);
@@ -739,11 +819,12 @@ local function step(S, inWorld)
       -- each time (sitting n1: MEN HOOK ON, ALLOFF 50 ms later, every 2 s; 53 table empties in a minute)
       for name, it in pairs(P.status().items) do if it.state == "on" and name ~= "SNAP" and name ~= "GUARD" and not (keep and name == "GOODS") then again = true end end
     end
-    if not P.hostOff or again then P.hostOff = true; P.hostT = os.clock(); P.send("ALLOFF"); P.gOn = false; P.tOn = false; P.hOn = false; P.ndOn = false; P.tkOn = false; log("host copy: ALLOFF (TOTALS: recount)") end
+    if not P.hostOff or again then P.hostOff = true; P.hostT = os.clock(); P.send("ALLOFF"); P.gOn = false; P.tOn = false; P.hOn = false; P.ndOn = false; P.tkOn = false; P.mdOn = false; P.nbOn = false; log("host copy: ALLOFF (TOTALS: recount)") end
     if keep then goodsStep(S, inWorld and not C.hold) end
   elseif S.role == "friend" then
     if inWorld and P.sentWorld ~= S.worlds then
       P.sentWorld = S.worlds
+      P.mdNo = nil; P.nbNo = nil   -- (lane 83) MKTHOLD and NOBURN asked again in a new world
       P.send("NOKILL ON"); P.send("NOROUT ON")
       -- NOREGION (the lead, 2026-11-13): a villager's work hit at a building that was taken out of the game a moment
       -- before read through a null region in the game's own code and closed a friend's game twice; with this on,
@@ -829,6 +910,40 @@ local function step(S, inWorld)
       local wantTK = P.gOn == true and P.goodsOn() and not (P.test and P.test.trkOff)
       if wantTK and os.clock() - (P.tkT or -1e9) >= 1.0 then P.tkT = os.clock(); P.send("TRKHOLD ON"); if not P.tkOn then P.tkOn = true; log("friend copy: TRKHOLD ON (this copy's own production entries skipped; the host's carried)") end
       elseif not wantTK and P.tkOn then P.tkOn = false; P.send("TRKHOLD OFF"); log("friend copy: TRKHOLD OFF") end
+    end
+    -- MKTHOLD (lane 83, native 0.9.22: site MD and MKTADD) follows GOODS and the market carry being live (the stats
+    -- module's mktLive: the host's list here, its length agreed): this copy's game no longer drifts the foreign market's
+    -- supply at the month block's day change nor changes it on its own trades; the host's list is carried
+    -- (coop_x_stats.lua, ST M). Before, both gave lists the host never had for up to 0.6 s (run 30: 14 in 160 days). A DLL older than 0.9.22 does not know the command (logged once by the native piece).
+    -- (test only: Coop.patch.test = { mktOff = true } keeps it off: the control run)
+    do
+      local ST = rawget(C, "stats"); local live = ST and ST.mktLive and ST.mktLive()
+      local wantMD = P.gOn == true and P.goodsOn() and live == true and not P.mdNo and not (P.test and P.test.mktOff)
+      -- a native ALLOFF from elsewhere turns it off: the MKT line is looked at every 2 s and ON sent again; a native
+      -- piece without it (unavailable: another build; missing: older than 0.9.22) is not asked again in this world
+      if wantMD and P.mdOn and os.clock() - (P.mdT or -1e9) >= 2.0 then
+        P.mdT = os.clock(); local ok, st = pcall(function() local it = P.status().items.MKT; return it and it.state or "missing" end)
+        if ok and st == "off" then P.send("MKTHOLD ON"); log("friend copy: MKTHOLD ON again (it was off)")
+        elseif ok and st ~= "on" then P.mdNo = true; P.mdOn = false; log("friend copy: MKTHOLD not available (%s): this copy's market drifts and trades itself", tostring(st)) end
+      end
+      if wantMD and not P.mdOn then P.mdOn = true; P.mdT = os.clock(); P.send("MKTHOLD ON"); log("friend copy: MKTHOLD ON (this copy's own market drift skipped; the host's supply carried)")
+      elseif not wantMD and P.mdOn then P.mdOn = false; P.send("MKTHOLD OFF"); log("friend copy: MKTHOLD OFF") end
+    end
+    -- NOBURN (lane 83, native 0.9.23, site NB) follows GOODS and the facts module's fuel carry (F.burnLive: exact mode,
+    -- the rules refueled and refuelDay on): this copy's game no longer burns a building's next fuel at its own day
+    -- change. Its inventory is the host's, whose own burn took that fuel 0.2-1.8 s before, so its burn found none and
+    -- showed refueled 0 against the host's 1 until the rule's next look (hv's only never-had field; run 32: 4 s).
+    -- (test only: Coop.patch.test = { burnOff = true } keeps it off: the control run)
+    do
+      local FA = rawget(C, "facts"); local liveB = FA and FA.burnLive and FA.burnLive()
+      local wantNB = P.gOn == true and P.goodsOn() and liveB == true and not P.nbNo and not (P.test and P.test.burnOff)
+      if wantNB and P.nbOn and os.clock() - (P.nbT or -1e9) >= 2.0 then
+        P.nbT = os.clock(); local ok, st = pcall(function() local it = P.status().items.NB; return it and it.state or "missing" end)
+        if ok and st == "off" then P.send("NOBURN ON"); log("friend copy: NOBURN ON again (it was off)")
+        elseif ok and st ~= "on" then P.nbNo = true; P.nbOn = false; log("friend copy: NOBURN not available (%s): this copy burns its fuel itself", tostring(st)) end
+      end
+      if wantNB and not P.nbOn then P.nbOn = true; P.nbT = os.clock(); P.send("NOBURN ON"); log("friend copy: NOBURN ON (this copy's own day burn skipped; the host's fuel values carried)")
+      elseif not wantNB and P.nbOn then P.nbOn = false; P.send("NOBURN OFF"); log("friend copy: NOBURN OFF") end
     end
     -- NOREGION (the lead, 2026-11-13): the log says so whenever the native piece turned a null region away (each one
     -- would have closed this copy's game), and once when the item is not available

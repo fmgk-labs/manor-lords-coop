@@ -18,3 +18,13 @@ mod/ManorLordsCoop/friend1/
 mod/ManorLordsCoop/host/
 .devrun/
 tools/dev/local.env
+
+# Crash records of the test copies (lane 86, 2026-11-21): a crash context file holds account and machine ids, a
+# dump holds the process's memory; neither may reach git. Scripts keep local copies in out/<tag>_crash/.
+CrashContext.runtime-xml
+CrashReportClient.ini
+*.dmp
+research/**/*_crash/
+
+# (lane 86) the real-input script's owner-guard state file
+research/**/.inp6_state

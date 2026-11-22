@@ -109,6 +109,7 @@ local DEFAULT_CFG = {
   timeEvery = 0.25, -- (lane 83) the time pie's own look over the buildings, host and friend, this often
   timeMs = 2.0,     -- (lane 83) ... at most this much of a tick
   mktEvery = 0.5,
+  mktFactors = false, -- (lane 83) friend with MKTHOLD on: ask MKTHOLD FACTORS after a write that changed the supply list. Off: the host recomputes its price factors only at its month block (and at set-up), not on a trade, so a recompute after each write would differ mid-month; the friend's own month block recomputes them (dl 0) from the host's list, which comes first in the usual order (runs 31 / 31c: the prices of getPriceOfGood equal on both copies, 287 looks, with it on and off)
   mktApply = 0.25,  -- (lane 83) friend: the supply and prices compared with the host's this often (and at once on a line)   -- host: prices and supply this often (lane 83: was 2.0; the foreign supply reached a friend up to 2.9 s late, r27m83 day 364)
   menEvery = 0.5,   -- host: squads' men this often
   menTol = 0.01,    -- ... a change smaller than this (or 0.5 % of the value) is not sent
@@ -626,6 +627,7 @@ local function hostTick(S, clock)
     end
   end
   if on.time and L.time and L.TIw then local okT, eT = pcall(hostTimeLook, S, clock); if not okT then bump("u_lookErr"); X.lastErr = tostring(eT); HS.tlook = nil end end
+  if X.mkTrace then pcall(X.mkTrace, S, clock, "host") end   -- (lane 83, test only)
   if clock - (HS.mktT or -1e9) >= cfg.mktEvery or full then HS.mktT = clock; pcall(hostMkt, S, full) end
   if clock - (HS.menT or -1e9) >= cfg.menEvery or full then HS.menT = clock; pcall(hostMen, S, clock, full) end
   if clock - (HS.famT or -1e9) >= cfg.famEvery or full then HS.famT = clock; pcall(hostRetFam, S, full) end
@@ -640,6 +642,20 @@ end
 local FT = X.FT or {}; X.FT = FT
 local FE = X.FE or {}; X.FE = FE
 local FM = X.FM or {}; X.FM = FM
+-- (lane 83, test only: cfg.logTrace) the market trace: every change of this copy's supply list between two looks, and who
+-- made it: "host" (the host's own game), "game" (a friend's own game, seen before its write), "ours" (a friend's write);
+-- each change i:old|new, and on a friend =h when the new value is the host's last sent one
+X.mkTrace = function(S, clock, why)
+  if not (cfg.logTrace and L and L.FMS) then return end
+  local ok, cur = pcall(function() local arr = S.eng.ForeignMarketSupply; local t = {}; for i = 1, #arr do local okE, e = pcall(elemStr, L.FMS, arr[i]); t[i] = okE and e or "?" end; return t end)
+  if not ok then return end
+  local old = X.mkTr; X.mkTr = cur; if not old then return end
+  local ch, H = {}, FM.FMS
+  for i = 1, math.max(#old, #cur) do
+    if old[i] ~= cur[i] then ch[#ch + 1] = i .. ":" .. tostring(old[i]) .. "|" .. tostring(cur[i]) .. ((H and H.list[i] == cur[i]) and "=h" or "") end
+  end
+  if #ch > 0 then log("trace MK %s t=%.3f n=%d/%d %s", why, clock, #old, #cur, table.concat(ch, ";")) end
+end
 local FQ = X.FQ or {}; X.FQ = FQ
 local FG = X.FG or {}; X.FG = FG
 local FR = X.FR or {}; X.FR = FR
@@ -674,7 +690,7 @@ local function onU(w)              -- the time list is sent whole, with the host
   items(w[8], function(i, e) i = tonumber(i); if i then t.list[i] = e end end)
   if #t.list == n then t.p = (p ~= "-") and p or pctOf(t.list); R.t = t; X.tdirty = X.tdirty or {}; X.tdirty[k] = true else bump("u_badLine") end
 end
-local function onM(w) local key, n = w[5], tonumber(w[6]); if not (key and n) then return end; local E = FM[key] or { list = {} }; FM[key] = E; E.n = n; items(w[7], function(i, v) i = tonumber(i); if i then E.list[i] = v end end); E.dirty = true; X.mktDirty = true end
+local function onM(w) local key, n = w[5], tonumber(w[6]); if not (key and n) then return end; local E = FM[key] or { list = {} }; FM[key] = E; E.n = n; items(w[7], function(i, v) i = tonumber(i); if i then E.list[i] = v end end); E.dirty = true; X.mktDirty = true; if cfg.logTrace and key == "FMS" then log("trace MK recv FMS n=%d %s", n, tostring(w[7])) end end
 local function onIdx(T, w) local key, n = tonumber(w[5]) or w[5], tonumber(w[6]); if not key then return end; local E = T[key] or { list = {} }; T[key] = E; E.n = n; E.t = os.clock(); E.up = nil; items(w[7], function(i, v) E.list[tonumber(i) or i] = v end) end
 
 -- ---------------------------------------------------------------- the production log through the native piece (game run)
@@ -1079,10 +1095,21 @@ local function friendList(arr, E, H)
     end
   end
 end
+-- (lane 83) X.mktLive(): this copy holds the host's supply list (a line came, the lengths agree, the carry writes): the
+-- condition for MKTHOLD (coop_patch.lua), which stops this copy's game changing the list itself
+X.mktLive = function() return X.mktLiveT ~= nil and os.clock() - X.mktLiveT < 3.0 end
 local function friendMkt(S)
   if not on.mkt then return end
   for key, H in pairs(FM) do
-    if key == "FMS" then if L.FMS then pcall(friendList, S.eng.ForeignMarketSupply, L.FMS, H) end
+    if key == "FMS" then if L.FMS then
+      local p0 = X.stats.m_put or 0
+      local okF = pcall(friendList, S.eng.ForeignMarketSupply, L.FMS, H)
+      if okF and not X.noWrite and (H.n or #H.list) == #S.eng.ForeignMarketSupply then X.mktLiveT = os.clock() end
+      -- with MKTHOLD on the game recomputes the price factors only from a trade's or the month's call: after a write
+      -- that changed the list, the native piece recomputes them from it (4c9b4a0 with no drift)
+      local P = rawget(C, "patch")
+      if (X.stats.m_put or 0) > p0 and P and P.mdOn and P.send and cfg.mktFactors == true then pcall(function() local ad = S.eng:GetAddress(); P.send(string.format("MKTHOLD FACTORS %X", (math.tointeger and math.tointeger(ad)) or ad)); bump("m_factors") end) end
+    end
     elseif key == "BASE" then pcall(function() local h = H.list[1]; if h and fmtV("f", S.eng.basePrice) ~= h then S.eng.basePrice = tonumber(h); bump("m_put") end end)
     elseif L.PRICE then local w = W(); local r = w and w.regionByKey and w.regionByKey(key); if r then pcall(friendList, r.price, L.PRICE, H) end end
   end
@@ -1213,7 +1240,8 @@ local function friendTick(S, clock)
   -- cfg.mktApply s (this copy's own daily roll of the supply list is set back to the host's within that); it waited for
   -- the end of the pass over the buildings (1-4 s): l83r9a, the friend showed the day before's list 0.2-2.3 s after
   -- each day change, and once its own roll, never sent again, past 3 s (day 447)
-  if X.mktDirty or clock - (X.mktT or -1e9) >= (cfg.mktApply or 0.25) then X.mktDirty = nil; X.mktT = clock; pcall(friendMkt, S) end
+  pcall(X.mkTrace, S, clock, "game")   -- (lane 83, test only)
+  if X.mktDirty or clock - (X.mktT or -1e9) >= (cfg.mktApply or 0.25) then X.mktDirty = nil; X.mktT = clock; pcall(friendMkt, S); pcall(X.mkTrace, S, clock, "ours") end
   if done and clock - (X.otherT or -1e9) >= cfg.applyEvery then
     X.otherT = clock
     pcall(friendMen, S); pcall(friendRetFam, S)

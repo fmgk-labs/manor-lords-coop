@@ -353,7 +353,7 @@ T.good = function(v) return int(v) end
 -- ---------------------------------------------------------------- per-world state
 function T.reset()
   T.q = {}; T.aq = {}; T.pend = nil
-  T.bidx = {}; T.bcache = {}; T.bpos = 1; T.bgen = 1
+  T.bidx = {}; T.bcache = {}; T.bpos = 1; T.bgen = 1; T.bwalk = {}; T.rwalk = {}    -- (lane 86: the walks' state, coop_walk.lua)
   T.ridx = {}; T.rpos = 1; T.rgen = 1
   T.rcache = {}
   T.touched = {}; T.expect = {}; T.recentDem = {}; T.ownSlot = {}; T.goneB = {}; T.olCache = {}; T.undoQ = {}
@@ -397,36 +397,52 @@ local function scanStep(S)
   if recs then scanSnapB(S, recs, N); nb = 0 end
   -- lane 45: 10 buildings and 4 roads a frame (were 20 and 8: 0.9 ms a frame in sitting b0); the test town's 110
   -- buildings and 75 roads are gone over in about 1 s and 1.4 s (400 buildings: about 3 s). Buildings this copy makes or sees made are indexed at once (T.addB) anyway.
+  -- (lane 86) Each pass ends with a sweep: an entry of the index not met in the pass is taken out. A pass is read over
+  -- many frames; an entry that left the game's list at a place already read moved every later one down a place, so a
+  -- standing building (or road) was not met and the sweep took it out of the index until the next pass. Coop.walk
+  -- (coop_walk.lua): when the list moved since the last frame's reading the pass begins again at the first entry (the
+  -- entries met so far keep their mark), three times at most; a pass the list moved under more often ends without its
+  -- sweep. The same for the roads.
+  local K = rawget(C, "walk")
+  T.bwalk = T.bwalk or {}; T.rwalk = T.rwalk or {}
+  if K and nb > 0 then K.check(T.bwalk, arr, function() T.bpos = 1 end, "townB", true) end
+  local lastAt, ended
   for _ = 1, nb do
     if T.bpos > n then
-      for a, e in pairs(T.bidx) do if e.gen ~= T.bgen then T.bidx[a] = nil end end
-      T.bgen = T.bgen + 1; T.bpos = 1; break
+      if not T.bwalk.walkMoved then for a, e in pairs(T.bidx) do if e.gen ~= T.bgen then T.bidx[a] = nil end end end
+      if K then K.passEnd(T.bwalk) end
+      T.bgen = T.bgen + 1; T.bpos = 1; ended = true; break
     end
-    local b = un(arr[T.bpos]); T.bpos = T.bpos + 1
+    local b = un(arr[T.bpos]); lastAt = T.bpos; T.bpos = T.bpos + 1
     if valid(b) then
       local a = addrOf(b); local e = a and T.bidx[a]
       if e and e.name == nameOf(b) then e.gen = T.bgen; e.obj = b
       elseif a then pcall(T.addB, b) end
     end
   end
+  if K and lastAt and not ended then K.note(T.bwalk, arr, lastAt, un(arr[lastAt])) end
   local ra = S.eng.roads; local rn = #ra
   -- (lane 47, round two) the roads at 60 a second whatever the frame rate (4 a frame was 60 a second at the harness's 15
   -- frames, 240 a second at a player's 60): the test town's 75 roads are gone over in 1.25 s, as before at 15 frames
   local tc = os.clock(); local dtc = math.min(0.5, math.max(0, tc - (T.rT or tc))); T.rT = tc
   T.rDebt = math.min((T.rDebt or 0) + 60 * dtc, 8)
   local nr = math.floor(T.rDebt); T.rDebt = T.rDebt - nr
+  if K and nr > 0 then K.check(T.rwalk, ra, function() T.rpos = 1 end, "townR", true) end
+  local lastRAt, endedR
   for _ = 1, nr do
     if T.rpos > rn then
-      for a, e in pairs(T.ridx) do if e.gen ~= T.rgen then T.ridx[a] = nil end end
-      T.rgen = T.rgen + 1; T.rpos = 1; break
+      if not T.rwalk.walkMoved then for a, e in pairs(T.ridx) do if e.gen ~= T.rgen then T.ridx[a] = nil end end end
+      if K then K.passEnd(T.rwalk) end
+      T.rgen = T.rgen + 1; T.rpos = 1; endedR = true; break
     end
-    local r = un(ra[T.rpos]); T.rpos = T.rpos + 1
+    local r = un(ra[T.rpos]); lastRAt = T.rpos; T.rpos = T.rpos + 1
     if valid(r) then
       local a = addrOf(r); local e = a and T.ridx[a]
       if e and e.name == nameOf(r) then e.gen = T.rgen; e.obj = r
       elseif a then pcall(T.addRoad, r) end
     end
   end
+  if K and lastRAt and not endedR then K.note(T.rwalk, ra, lastRAt, un(ra[lastRAt])) end
 end
 
 -- ---------------------------------------------------------------- sending
@@ -630,10 +646,38 @@ local function decArgs(argt, s)
 end
 
 -- the callback every hook gets. It dispatches through _G.Coop.town at call time (a reloaded file is used at once).
+-- (lane 82, THE PLAYER'S TOWN, coop_x_people.lua) the people module's stall hold around a friend's worker apply: the
+-- free stall places of that region's marketplaces are left with only the host's places of these families' stalls while
+-- the game's call runs (else nothing): this copy's families then set no stall up of their own. Returns the put-back.
+local function stallHold(b, want)
+  local Pm = rawget(C, "people"); if not (Pm and Pm.stallHold) then return nil end
+  local ok, back = pcall(Pm.stallHold, C.s, b, want or {})
+  return ok and back or nil
+end
+local function stallBack(back) if back then local ok = pcall(back); if not ok then T.stallBackFail = (T.stallBackFail or 0) + 1 end end end
+T.stallHold = stallHold
+-- (lane 82) the friend's OWN worker click: the game's body runs between the hook's call and its after-call; the lists
+-- held empty around it (not for the mod's own apply: T.depth > 0, that one holds itself)
+local CLICK = { addActiveWorkerFamily = true, removeActiveWorkerFamily = true }
+local function clickPre(path, self)
+  local fn = path:match(":([%w_]+)$"); if not (fn and CLICK[fn]) then return end
+  local S = C.s; if not (S and S.role == "friend") or (T.depth or 0) > 0 or T.clickBack then return end
+  local b = self and self:get(); if not valid(b) then return end
+  T.clickBack = stallHold(b, {}); T.clickT = os.clock()
+  if T.clickBack then T.stats = T.stats or {}; T.stats.clickHeld = (T.stats.clickHeld or 0) + 1 end
+end
+local function makePost(path)
+  return function()
+    local Cc = rawget(_G, "Coop"); local Tt = Cc and Cc.town
+    if Tt and Tt.clickBack then local back = Tt.clickBack; Tt.clickBack = nil; stallBack(back) end
+  end
+end
+
 local function makeCallback(path)
   return function(self, a1, a2, a3, a4)
     local Cc = rawget(_G, "Coop"); local Tt = Cc and Cc.town
     if not (Tt and Tt.onHook) then return end
+    pcall(clickPre, path, self)                                      -- (lane 82) before the game's body
     local ok, e = pcall(Tt.onHook, path, self, a1, a2, a3, a4)
     if not ok then Tt.hookErr = (Tt.hookErr or 0) + 1; Tt.lastHookErr = tostring(e) end
   end
@@ -674,7 +718,7 @@ local function ensureHooks(force)
   for path, h in pairs(T.hooks) do
     if not reg[path] and anyOn(h.defs) and n < 8 then
       n = n + 1
-      local ok, pre, post = pcall(RegisterHook, path, makeCallback(path))
+      local ok, pre, post = pcall(RegisterHook, path, makeCallback(path), makePost(path))
       if ok then reg[path] = { pre, post }; A.log("TOWN hook on %s", path)
       else
         T.hookFail[path] = (T.hookFail[path] or 0) + 1
@@ -705,7 +749,23 @@ hook(BP_PAWN .. "playBuildEffects", { "BUILD", "MOVE", "PLAN" }, function(self, 
     return { k = "PLAN", obj = m, bt = int(p.placeBuilding), x = pos.X, y = pos.Y, z = pos.Z, yaw = rr and rr.Yaw or 0, n0 = #m.blueprints }
   end
   local hb = p.hitBuilding
-  if not valid(hb) then return { k = "_note", msg = "playBuildEffects without a new building" } end
+  -- (lane 88, round 13, l88B6: the sender's side of the l88ap class) the event came with no new building, and the
+  -- friend's game made one there a moment later: never sent, the friend kept a building the host never had (the wide
+  -- check's onlyHere for 150 s, no repair). The record now names the type and the box's place; the tick looks for a new
+  -- building of that type there (BUILD's ready, up to cfg.buildSeen s) and sends it. A move is not taken this way.
+  -- The place: the event's own argument (as the planner branch above), else the box's relative place (a property: a
+  -- hook only reads properties). A move whose event comes before its copy is still only noted: OPEN (lane 88 round 13).
+  if not valid(hb) then
+    local okL, x, y = pcall(function()
+      local pos = a1 and a1:get()
+      if pos and pos.X then return pos.X, pos.Y end
+      local r = p.bbox.RelativeLocation; return r.X, r.Y
+    end)
+    local bt = int(p.placeBuilding)
+    if valid(p.movedBuilding) then return { k = "_note", msg = "playBuildEffects without a new building (a move: not sent, OPEN)" } end
+    if not (okL and type(x) == "number" and bt > 0) then return { k = "_note", msg = "playBuildEffects without a new building" } end
+    return { k = "BUILD", late = true, bt = bt, x = x, y = y, n0 = #C.s.eng.buildingArr }
+  end
   local rec = { k = "BUILD", obj = hb }
   local mb = p.movedBuilding
   if valid(mb) then
@@ -761,6 +821,44 @@ local function inBuildingArr(S, obj)
   return false
 end
 
+-- (lane 88, round 13) the one wait of every helper job whose result the game can make a frame or a tick after the call
+-- that asked for it (l88ap: a saw pit 68 ms after the host's refusal). seen: the job's result is there now. True while
+-- the job should look again; Pd.lateT is the first look that did not see it, and the time from it until the result was
+-- seen is kept per kind (T.late[kind] = { n, max ms }, stat t_late_<kind>) for the probes.
+function T.lateWait(S, Pd, seen, limit)
+  local now = vnow()
+  if seen then
+    if Pd.lateT then
+      local ms = (now - Pd.lateT) * 1000
+      T.late = T.late or {}; local L = T.late[Pd.kind or "?"] or { n = 0, max = 0 }; T.late[Pd.kind or "?"] = L
+      L.n = L.n + 1; if ms > L.max then L.max = ms end
+      if S and S.stats then stat(S, "t_late_" .. tostring(Pd.kind)) end
+      A.log("TOWN helper job %s: its result came %.0f ms after the first look", tostring(Pd.kind), ms)
+      Pd.lateT = nil
+    end
+    return false
+  end
+  Pd.lateT = Pd.lateT or now
+  return now - Pd.lateT < (limit or T.cfg.buildSeen or 1.5)
+end
+-- (round 13) a refused building's watch (T.nak) for a place a new job of the same kind now asks for again: dropped, or the
+-- watch would remove the building of the new job (a friend's second click at the same place within cfg.nakWatch s)
+function T.dropNak(t, x, y)
+  if not (T.nak and #T.nak > 0) then return end
+  local keep = {}
+  for _, w in ipairs(T.nak) do if not (w.t == t and not far(w.x, w.y, x, y, T.cfg.tolB)) then keep[#keep + 1] = w end end
+  T.nak = keep
+end
+local function inDemList(h, a)
+  if not (valid(h) and a) then return false end
+  local ok, r = pcall(function()
+    local arr = h.demolishRequests
+    for i = 1, #arr do if addrOf(un(arr[i])) == a then return true end end   -- (the length first: no read past the end)
+    return false
+  end)
+  return ok and r == true
+end
+
 -- A pending helper job finishes here, in a later tick.
 -- Placement, T14 (lane_t1 READ, confirmed live on one copy in README session 14): build() charges the pawn that placed it,
 -- i.e. the funded helper. On the host the lord is then charged the cost (ChangeTreasury, the call build() itself makes);
@@ -782,11 +880,31 @@ local function checkPending(S)
     local e = Pd.e
     local gone = not T.findB(e.t, e.x, e.y)
     if not gone and waited < 3.0 then return end
+    -- (lane 88, round 13) still there at 3 s: the refusal makes the friend ask for the repair, so the host looks on while
+    -- the building is still in the helper's list (its Tick has not drained it yet) up to cfg.demLate s, and after it
+    -- left the list for cfg.buildSeen s more (the removal itself can come a tick later)
+    if not gone then
+      Pd.lateT = Pd.lateT or vnow()                          -- the first look (at 3 s) that did not see it gone
+      if waited < (T.cfg.demLate or 8.0) and inDemList(h, Pd.addr) then Pd.leftT = nil; return end
+      Pd.leftT = Pd.leftT or vnow()
+      if vnow() - Pd.leftT < (T.cfg.buildSeen or 1.5) then return end
+    elseif Pd.lateT then T.lateWait(S, Pd, true) end
     T.pend = nil
     T.finish(S, Pd.job, gone and "ok" or "still there after the helper's demolish request")
     return
   end
   if valid(h) and h.requestBuild and waited < 3.0 then return end
+  -- (lane 88, the resync of run l88ap) the helper took the request (its flag cleared) but its building can appear a tick
+  -- later: the host looked 171 ms after the request, found nothing, refused the friend's saw pit, and the building
+  -- appeared 68 ms after the refusal; the friend had removed its own, the host kept one: two days of differing
+  -- fingerprints, a resync. So the host waits for the building up to cfg.buildSeen s after the flag cleared, BEFORE the
+  -- helper's silver is emptied (a late build on an unfunded helper crashed: HAZARDS)
+  -- (round 13) a move: also until the old building has left the world list ("moved copy made but the old building is
+  -- still there" was read in the tick the copy was found: a refusal, the friend's repair)
+  if valid(h) and not h.requestBuild then
+    local seen = T.findB(Pd.e.t, Pd.e.x, Pd.e.y) ~= nil and not (Pd.old and valid(Pd.old) and inBuildingArr(S, Pd.old))
+    if T.lateWait(S, Pd, seen) then return end
+  end
   T.pend = nil
   if not valid(h) then T.finish(S, Pd.job, "helper gone"); return end
   -- a timed-out request must be disarmed BEFORE the helper's silver is emptied: a late requestBuild on an unfunded helper is
@@ -809,6 +927,10 @@ local function checkPending(S)
   end
   if Pd.old then clearMoved(h) end              -- success or not: a helper must never keep a moved building
   A.log("TOWN placement %s type %d at %.0f,%.0f: %s, cost %d, helper paid %d, lord charged %d", Pd.job.act, e.t, e.x, e.y, status, Pd.cost, paid, charged)
+  -- (lane 88) a refusal is final: a building that still appears at that spot within cfg.nakWatch s goes again (the
+  -- helper's demolish, as the module's own demolish jobs; the friend that asked has removed its own)
+  -- Not for a move: its refusal makes the friend ask for the repair (the host's world), so the host keeps a late copy
+  if not b and not timedOut and not Pd.old and S.role == "host" then T.nak = T.nak or {}; T.nak[#T.nak + 1] = { t = e.t, x = e.x, y = e.y, untilT = vnow() + (T.cfg.nakWatch or 5.0) } end
   T.finish(S, Pd.job, status)
 end
 
@@ -960,8 +1082,22 @@ function T.areaTaken(S, job, t, pts)
   A.log("TOWN %s %s:%s: the place is taken on the host (%s): built anyway (areaGate log)", tostring(job.act), tostring(job.origin), tostring(job.n), taken)
   return nil
 end
-def { name = "BUILD", status = "live", ref = "README s7b, s8, s14", helper = true, wait = 1,
+def { name = "BUILD", status = "live", ref = "README s7b, s8, s14", helper = true, wait = 2,   -- (round 13: 2 s, the late look)
   ready = function(S, rec)
+    if rec.late then                     -- (round 13) the event came before the building: looked for each tick
+      local arr = S.eng.buildingArr; local nb
+      for i = math.max(1, (rec.n0 or 0) + 1), #arr do      -- (only elements added after the event)
+        local x = un(arr[i])
+        if valid(x) and A.btype(x) == rec.bt then local l = x:K2_GetActorLocation(); if not far(l.X, l.Y, rec.x, rec.y, 600) then nb = x end end
+      end
+      if not nb then
+        if vnow() - rec.t < (T.cfg.buildSeen or 1.5) then return "wait" end
+        return nil, "playBuildEffects without a new building, and none came within the wait"
+      end
+      rec.obj = nb; rec.late = nil; rec.snap = identB(nb); stat(S, "t_buildLate")   -- (the tick: its live name)
+      A.log("TOWN BUILD: the building came %.0f ms after the game's build event: sent", (vnow() - rec.t) * 1000)
+      if not rec.snap then return nil, "the late building has no usable name" end
+    end
     if valid(rec.obj) then T.addB(rec.obj) end
     return bkeyYaw(rec.snap)
   end,
@@ -969,6 +1105,7 @@ def { name = "BUILD", status = "live", ref = "README s7b, s8, s14", helper = tru
     local e = decB(job.f[1]); if not e then return "bad fields" end
     -- types 100 and 483 would belong to the pawn that places them (lane_t1 T14, READ 4b9b100): refuse rather than give the helper a building
     if e.t == 100 or e.t == 483 then return "type " .. e.t .. " cannot be placed through the helper" end
+    T.dropNak(e.t, e.x, e.y)                                        -- (round 13) a new job for this place: the old watch goes
     if T.findB(e.t, e.x, e.y) then return "ok" end                  -- already there (a repeated line)
     if S.role == "host" and job.origin ~= S.name and T.cfg.placeGate ~= "off" then   -- (lane 81) never on a friend
       local P = T.outlineAt(S, e.t, e.x, e.y, e.yaw)
@@ -1064,9 +1201,16 @@ def { name = "ROAD", status = "live", ref = "README s7c, s8 (capture in tick: no
     for _, p in ipairs(pts) do sp:AddSplinePoint(p, 1, true) end
     local r = h:commitRoad()
     h:setRoadMode(false, { X = 0.0, Y = 0.0, Z = 0.0 }, false)
-    if not valid(r) then return "commitRoad made no road" end
-    T.addRoad(r); touch(r)
-    return "ok"
+    if valid(r) then T.addRoad(r); touch(r); return "ok" end
+    -- (lane 88, round 13) no road from the call: looked for each tick up to cfg.buildSeen s before the refusal
+    T.pend = { kind = "road", job = job, t0 = vnow(), check = function(S2, Pd)
+      local r2 = T.findRoad(a.X, a.Y, z.X, z.Y)
+      if T.lateWait(S2, Pd, r2 ~= nil) then return nil end
+      if not r2 then return "commitRoad made no road" end
+      T.addRoad(r2); touch(r2)
+      return "ok"
+    end }
+    return "pending"
   end }
 
 -- ================================================================ FIELD, PASTURE, HOUSE plots (addCommitFieldRequest)
@@ -1168,9 +1312,10 @@ local function applyField(plotType, t)
       local i = 0
       if job.f[8] and job.f[8] ~= "-" then for _, w in ipairs(split(job.f[8], "/")) do i = i + 1; h.marketTransforms[i] = decTr(w) end end
     end
-    local b = h:commitField()
+    local n0 = #S.eng.buildingArr
+    local b0 = h:commitField()
     h:setFieldMode(false, 0)
-    if not valid(b) then return "commitField made nothing" end
+    local function post(b)
     -- the blank corners came out at the origin: rewrite them (session 7c). The field then renders, without border shrubs.
     for i, p in ipairs(corners) do pcall(function() b.fieldBorderPoints[i] = p end) end
     -- the game worked this flag out from the blank corners: store the sender's value (lane_t1 T3). What reads it later
@@ -1186,6 +1331,17 @@ local function applyField(plotType, t)
     end
     T.addB(b); touch(b)
     return "ok"
+    end
+    if valid(b0) then return post(b0) end
+    -- (lane 88, round 13) no building from the call: looked for each tick (the game can make it a frame later, as a
+    -- house: HOUSE's note) up to cfg.buildSeen s before "made nothing", which makes the friend remove its own
+    T.pend = { kind = "field", job = job, t0 = vnow(), check = function(S2, Pd)
+      local nb = findNew(S2, t, c.X, c.Y, n0)
+      if T.lateWait(S2, Pd, nb ~= nil) then return nil end
+      if not nb then return "commitField made nothing" end
+      return post(nb)
+    end }
+    return "pending"
   end
 end
 
@@ -1423,7 +1579,7 @@ def { name = "DEMOLISH", status = "static", ref = "lane_t1 T5", helper = true, w
     T.noteGone(e)                                                        -- (lane 81) removed here by this replay
     local h = A.helper(); if not valid(h) then return "no helper" end
     if not T.requestDemolish(h, b) then return "could not add the building to the helper's demolishRequests" end
-    T.pend = { kind = "demolish", job = job, e = e, t0 = vnow() }
+    T.pend = { kind = "demolish", job = job, e = e, t0 = vnow(), addr = addrOf(b) }
     return "pending"
   end }
 
@@ -1455,7 +1611,19 @@ def { name = "ROADDEL", status = "static", ref = "lane_t1 T5b", helper = true,
     local r = T.findRoad(n[1], n[2], n[3], n[4]); if not r then return "road not found" end
     local h = A.helper(); if not valid(h) then return "no helper" end
     h:removeRoad(r)
-    return "ok"
+    -- (lane 88, round 13) "ok" was said without a look: now the road is looked for each tick up to cfg.demLate s after
+    -- the call. A road still there is LOGGED (stat t_roadStill), not refused: a refusal makes the friend ask for the
+    -- repair, and this path (static, lane_t1 T5b) has not been measured in a game; cfg.roadDelRefuse = true refuses it
+    if not T.findRoad(n[1], n[2], n[3], n[4]) then return "ok" end
+    T.pend = { kind = "roaddel", job = job, t0 = vnow(), check = function(S2, Pd)
+      local still = T.findRoad(n[1], n[2], n[3], n[4]) ~= nil
+      if T.lateWait(S2, Pd, not still, T.cfg.demLate or 8.0) then return nil end
+      if not still then return "ok" end
+      stat(S2, "t_roadStill")
+      A.log("TOWN ROADDEL %s:%s: the road is still there %.1f s after the helper's removeRoad (copies may differ)", job.origin, tostring(job.n), vnow() - Pd.t0)
+      return T.cfg.roadDelRefuse == true and "road still there after the helper's removeRoad" or "ok"
+    end }
+    return "pending"
   end }
 
 -- ================================================================ UPGRADE, EXT, ARTISAN (add*Request on the lord)
@@ -1574,6 +1742,7 @@ def { name = "UPGRADE", status = "static", ref = "lane_t1 T8a", ready = readyReq
       if okC and can == false then return "cannot upgrade on the host" end
     end
     b:BeginUpgrade(id); touch(b); begun(S, b)
+    local Qs = rawget(C, "scene"); if Qs and Qs.changedHere then pcall(Qs.changedHere, b) end   -- (lane 87, round 3)
     return "ok"
   end }
 -- EXT and ARTISAN have no check of their own and no "already done" guard in the game (lane_u Q5): a line applied twice
@@ -1669,19 +1838,35 @@ local function applyFam(fn)
     return (r == "ok") and "ok" or ("families " .. r)
   end
 end
+-- (lane 82) on a friend the game's own pick and the families of the host's word under the stall hold
+local function applyFamHeld(fn)
+  local inner = applyFam(fn)
+  return function(S, job)
+    if S.role ~= "friend" then return inner(S, job) end
+    local b = findBkey(job.f[1])
+    local back = b and stallHold(b, decIds(job.f[2]))
+    local ok, r, f, more = pcall(inner, S, job)
+    stallBack(back)
+    if not ok then error(r) end
+    return r, f, more
+  end
+end
 hook(P .. "SMBuildingMaster:addActiveWorkerFamily", { "ADDW" }, seeObj("ADDW", ""))
 hook(P .. "SMBuildingMaster:removeActiveWorkerFamily", { "REMW" }, seeObj("REMW", ""))
 -- status: proven live on one copy (README session 14: hook sees it; the game picked another family and
 -- Region:unassignFamily + assignFamily restored it exactly)
-def { name = "ADDW", status = "live1", ref = "README s7c, s14", rel = true, ready = readyFam, apply = applyFam("addActiveWorkerFamily") }
+def { name = "ADDW", status = "live1", ref = "README s7c, s14", rel = true, ready = readyFam, apply = applyFamHeld("addActiveWorkerFamily") }
 -- status: proven live on one copy (README session 14, as ADDW)
-def { name = "REMW", status = "live1", ref = "README s7c, s14", rel = true, ready = readyFam, apply = applyFam("removeActiveWorkerFamily") }
+def { name = "REMW", status = "live1", ref = "README s7c, s14", rel = true, ready = readyFam, apply = applyFamHeld("removeActiveWorkerFamily") }
 -- status: unassignFamily + assignFamily proven live on one copy (README session 14); reassignFamily (a family that works
 -- elsewhere) static (lane_t2 T6). No SEE: sent by the host only; on whenever ADDW or REMW is on.
 def { name = "FAMS", status = "live1", ref = "README s14; lane_t2 T6", follows = { "ADDW", "REMW" },
   apply = function(S, job)
     local b = findBkey(job.f[1]); if not b then return "retry:building not found" end
-    local r = T.fixFamilies(b, decIds(job.f[2]))
+    local back = stallHold(b, decIds(job.f[2]))                       -- (lane 82)
+    local okF, r = pcall(T.fixFamilies, b, decIds(job.f[2]))
+    stallBack(back)
+    if not okF then error(r) end
     local n = int(job.f[3])
     if int(b.numActiveWorkerFamilies) ~= n then A.log("TOWN families: active count here %d, host %d", int(b.numActiveWorkerFamilies), n) end
     return (r == "ok") and "ok" or ("families " .. r)
@@ -1965,15 +2150,63 @@ hook(P .. "PawnCPP:setReassignMode", { "REASSIGN" }, function(self, a1)        -
   local u = a1 and a1:get(); if not valid(u) then return nil end
   local fam, old = -1, nil
   pcall(function() fam = int(u.workerFamilyID); old = u:getWorkplace() end)
-  if fam and fam >= 0 then T.reassignW = { u = u, fam = fam, old = valid(old) and addrOf(old) or 0, t = os.clock() } end
+  if fam and fam >= 0 then
+    T.reassignW = { u = u, fam = fam, old = valid(old) and addrOf(old) or 0, t = os.clock() }
+    -- (lane 82) the move runs in native code (no hook): on a friend the region's free stall places are held empty from
+    -- the button to the move (the town tick puts them back when the move is seen, or after 90 s)
+    if C.s and C.s.role == "friend" and valid(old) and not T.reassignBack then T.reassignBack = stallHold(old, {}) end
+  end
   return nil
 end)
+-- (lane 82, the lead's item 2 on int21) THE CANCEL: THE GAME HAS NONE. Real input on the test copies (rc83, rc84):
+-- a right click hides the game's banner ("SELECT A NEW WORKPLACE") and Esc opens its menu, but neither ends the mode:
+-- the pawn's reassignMode_FamilyMember keeps the member, and a later click on a workplace still moves the family (rc84:
+-- REASSIGN hof 3, 40 s after the right click). No PawnCPP or HudCPP function runs at the right click or at the move
+-- (count hooks on all 403, rs82, hk84). So the hold stays while the game still names that member (the move can come at
+-- any click); it goes at the move, when the game no longer names the member (another family's button, or anything
+-- else that clears it: 1 s with no move), or after 90 s as before. THE WATCH (which sends REASSIGN) outlives the
+-- hold: past 90 s it goes on while the game still names the member, because the mode is still armed and a move can
+-- still come (it used to end at 90 s, and a later move never reached the host: the advisor, from rc84).
 function T.reassignWatch()
   local w = T.reassignW; if not w then return end
-  if os.clock() - w.t > 90 or not valid(w.u) then T.reassignW = nil; A.log("TOWN reassign of family %d: no new workplace seen in 90 s", w.fam); return end
+  if not valid(w.u) then T.reassignW = nil; stallBack(T.reassignBack); T.reassignBack = nil; A.log("TOWN reassign of family %d: the member is gone", w.fam); return end
+  if os.clock() - w.t > 90 and not w.long then
+    w.long = true; stallBack(T.reassignBack); T.reassignBack = nil
+    A.log("TOWN reassign of family %d: no new workplace seen in 90 s: the stall places put back; still watched while the game names its member", w.fam)
+  end
   local b; pcall(function() b = w.u:getWorkplace() end)
-  if not valid(b) or addrOf(b) == w.old then return end
+  if not valid(b) or addrOf(b) == w.old then
+    -- (lane 82) past 90 s: watched until the game no longer names the member, 2 s with no move (the move clears the
+    -- name in the same click: rc85, where a check before the workplace's dropped the watch and the move was not sent)
+    if w.long then
+      local named = true
+      pcall(function() local m = C.s.p1.reassignMode_FamilyMember; named = valid(m) and addrOf(m) == addrOf(w.u) end)
+      if named then w.goneT = nil
+      else
+        w.goneT = w.goneT or os.clock()
+        if os.clock() - w.goneT >= 2.0 then T.reassignW = nil; A.log("TOWN reassign of family %d: the game no longer names its member and no move in 2 s: not watched", w.fam) end
+      end
+      return
+    end
+    -- (lane 82) the game no longer names this member (its mode ended or moved to another family) and no move for 1 s
+    if T.reassignBack and T.cancelWatch ~= false then
+      local same = false
+      local okR = pcall(function() local m = C.s.p1.reassignMode_FamilyMember; same = valid(m) and addrOf(m) == addrOf(w.u) end)
+      if not okR then same = true end                                  -- unread: kept (only a read that says so ends it)
+      if same then w.offT = nil
+      else
+        w.offT = w.offT or os.clock()
+        if os.clock() - w.offT >= 1.0 then
+          stallBack(T.reassignBack); T.reassignBack = nil
+          T.stats = T.stats or {}; T.stats.reassignEnded = (T.stats.reassignEnded or 0) + 1
+          A.log("TOWN reassign of family %d: the game no longer names its member and no move (%.1f s after the button): the stall places put back", w.fam, os.clock() - w.t)
+        end
+      end
+    end
+    return
+  end
   T.reassignW = nil
+  stallBack(T.reassignBack); T.reassignBack = nil                    -- (lane 82) the move is done: the places back
   local r; pcall(function() r = b:GetRegion() end)
   if not valid(r) or not T.isOn("REASSIGN") then A.log("TOWN reassign of family %d seen, region not found or REASSIGN off: not sent", w.fam); return end
   push({ k = "REASSIGN", obj = r, addr = addrOf(r), fam = w.fam, b = b, t = vnow() })
@@ -1991,7 +2224,11 @@ def { name = "REASSIGN", status = "console2", ref = "README s21", rel = true,
     -- (lane 55) a family id is its place in the region's family list (0-based): never past its end
     local fid = int(job.f[2]); local okF, nf = pcall(function() return #r.workerFamilies end)
     if not okF or fid < 0 or fid >= nf then return "retry:no family " .. tostring(fid) .. " here (" .. tostring(nf) .. ")" end
-    r:reassignFamily(fid, b); touch(r); touch(b)
+    local back = stallHold(b, { fid })                                -- (lane 82)
+    local okR, eR = pcall(function() r:reassignFamily(fid, b) end)
+    stallBack(back)
+    if not okR then error(eR) end
+    touch(r); touch(b)
     return "ok"
   end }
 
@@ -2093,6 +2330,19 @@ end
 
 local function processApply(S, limit)
   if T.pend then checkPending(S) end
+  if T.nak and #T.nak > 0 then
+    local keep = {}
+    for _, w in ipairs(T.nak) do
+      local b = vnow() <= w.untilT and T.findB(w.t, w.x, w.y)
+      if b then
+        local h = A.helper()
+        local ok = valid(h) and T.requestDemolish(h, b)
+        stat(S, ok and "t_nakLateRemoved" or "t_nakLateFailed", 1)
+        A.log("TOWN a refused building (type %d at %.0f,%.0f) appeared after its refusal: %s", w.t, w.x, w.y, ok and "handed to the helper's demolish" or "could not be removed (FAILED)")
+      elseif vnow() <= w.untilT then keep[#keep + 1] = w end
+    end
+    T.nak = keep
+  end
   local n = 0
   while #T.aq > 0 and n < (limit or 2) do
     local job = T.aq[1]; local d = T.defs[job.act]
@@ -2193,8 +2443,11 @@ local function tick(S, clock)
   ensureHooks(false)
   scanStep(S)
   if T.reassignW then T.reassignWatch() end
+  -- (lane 82) safety net: a click hold still open at the next tick (its after-call did not come): put back, counted
+  if T.clickBack and os.clock() - (T.clickT or 0) > 0.05 then local back = T.clickBack; T.clickBack = nil; stallBack(back); T.stats = T.stats or {}; T.stats.clickHoldNet = (T.stats.clickHoldNet or 0) + 1 end
+  if T.reassignBack and not T.reassignW then stallBack(T.reassignBack); T.reassignBack = nil end
   if #T.q > 0 then processSeen(S, false) end
-  if T.pend or #T.aq > 0 then processApply(S) end
+  if T.pend or #T.aq > 0 or (T.nak and #T.nak > 0) then processApply(S) end   -- (lane 88: a refusal's watch too)
   if T.undoQ and #T.undoQ > 0 and T.undoStep then T.undoStep(S) end
   if T.undoPiles and #T.undoPiles > 0 then undoPileStep(S) end
   if clock - (T.pruneT or 0) > 5.0 then
@@ -2330,7 +2583,12 @@ end
 T.undoStep = undoStep
 
 C.register("town", {
-  onWorld = function(S) T.reset(); A.log("TOWN world reset: caches and queues cleared") end,
+  onWorld = function(S)
+    -- (lane 82, advisor) a click or reassign hold of the old world: dropped, never put back (its handles are gone)
+    if T.clickBack or T.reassignBack then T.stats = T.stats or {}; T.stats.holdDroppedWorld = (T.stats.holdDroppedWorld or 0) + 1 end
+    T.clickBack = nil; T.reassignBack = nil
+    T.reset(); A.log("TOWN world reset: caches and queues cleared")
+  end,
   tick = tick,
   onMessage = onMessage,
 })

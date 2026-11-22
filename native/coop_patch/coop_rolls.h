@@ -745,6 +745,13 @@ static int sitehp_scan(void)
 }
 
 /* the site still that object, in the game, with a sane part list: its parts (NULL when not) */
+/* (lane 87, 0.9.25) a live building whose part list is still empty: the engine's array has no data pointer while its
+ * count is 0 (a site in its first tick). It was returned as NULL, which every caller takes for "gone": the host's
+ * watch of a new site named in its first tick was dropped at its first poll and read again only at the values module's
+ * next naming (10 s; session l87i: A2's stall 91@9249,7403 was built in 3.4 s and never read), and a friend's hold was
+ * dropped the same way. Now such a site is alive with no parts: POLL reports "no parts" (FFFFFFFF), a hold writes
+ * nothing, and both keep it. */
+static uint8_t *const sh_none[1] = { NULL };
 static uint8_t *const *sh_parts(const sh_ent *e, int *n)
 {
     const uint8_t *b = e->b; uint8_t *const *d; int32_t num, mx, i;
@@ -753,6 +760,7 @@ static uint8_t *const *sh_parts(const sh_ent *e, int *n)
     if (*(void *const *)(b + 0x2C8) == NULL) return NULL;                       /* no region: it left the game */
     d = *(uint8_t *const *const *)(b + SH_PARTS); num = *(const int32_t *)(b + SH_PARTS + 8); mx = *(const int32_t *)(b + SH_PARTS + 12);
     if (num < 0 || num > SH_PMAX || mx < num || (num && (!d || !range_readable(d, (size_t)num * 8)))) return NULL;
+    if (num == 0) { *n = 0; return sh_none; }                                   /* (0.9.25) alive, no parts yet */
     for (i = 0; i < num; i++) {
         uintptr_t vt;
         if (!d[i] || ((uintptr_t)d[i] & 7) || !range_readable(d[i], SH_HPMAX + 4)) return NULL;

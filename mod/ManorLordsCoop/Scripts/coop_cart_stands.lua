@@ -764,6 +764,43 @@ local function endOwnPickups(S)
         end
     end
 end
+-- (lane 88, round 13) KEEPCART (coop_patch 0.9.28): the host-named carriers' units on this copy go to the DLL, which keeps
+-- such a villager's hand cart when its own game makes it a conversation partner (task 30) or an ox's guide (41): the
+-- drop lane 74 measured (given back here 20 to 51 ms later, a loose cart in that gap). cfg.keepCart (C.jobs.cfg):
+-- "off" (default), "count" (the hook counts every call by return address, both copies) or "skip". The list is sent
+-- when it changes and every 10 s.
+-- OFF BY DEFAULT (game runs l88K1 skip, l88K2 count): with skip on at the three sites, 3 calls were skipped and the
+-- module still lost 9 carts, 8 with task 30; in count mode the one cart-holding call came from another site
+-- (return 4E14FA7), not one of the three. The skip does not remove the drop; it waits for the read of that site.
+local kcSent, kcT, kcModeSent, kcModeT = nil, nil, nil, nil
+local function keepcartStep(S,clock)
+    local Pt, J = C.patch, C.jobs
+    if not (Pt and Pt.keepCart and Pt.keepCartSet and J) then return end
+    local mode = J.cfg.keepCart or "off"
+    -- the host counts too (no list: nothing is skipped there): whether the host's carriers drop at the same calls
+    if S.role == "host" then
+        local m = mode == "off" and "off" or "count"
+        if m == "off" and (kcModeSent == nil or kcModeSent == "off") then return end      -- off and never on: nothing sent
+        if kcModeSent ~= m or (m ~= "off" and clock - (kcModeT or -1e9) >= 30.0) then kcModeSent = m; kcModeT = clock; pcall(Pt.keepCart, m) end
+        return
+    end
+    local on = mode ~= "off" and active(S,clock) and hostCarriers ~= nil
+    if not on then
+        if kcSent ~= "-" then kcSent = "-"; kcT = clock; pcall(Pt.keepCartSet, {}) end
+        if kcModeSent ~= "off" and mode == "off" then kcModeSent = "off"; pcall(Pt.keepCart, "off") end
+        return
+    end
+    if kcModeSent ~= mode or clock - (kcModeT or -1e9) >= 30.0 then kcModeSent = mode; kcModeT = clock; pcall(Pt.keepCart, mode) end
+    local units = {}
+    for key, g in pairs(hostCarriers) do
+        local e = g == 218 and J.byKey and J.byKey[key]
+        if e and live(e.u) then local a = addr(e.u); if a then units[#units + 1] = a end end
+    end
+    table.sort(units)
+    local k = #units > 0 and table.concat(units, ",") or "-"
+    if k ~= kcSent or clock - (kcT or -1e9) >= 10.0 then kcSent = k; kcT = clock; pcall(Pt.keepCartSet, units) end
+end
+P.keepcartStep = keepcartStep
 local hcCls, hcT = 0, nil
 local function handcartStep(S,clock)
     local Pt, J = C.patch, C.jobs
@@ -788,11 +825,13 @@ function P.tick(S,clock)
             if Pt.pickTimber then pcall(Pt.pickTimber, 0) end
             if Pt.pickOxen then pcall(Pt.pickOxen, {}) end
             if Pt.pickHandcart then pcall(Pt.pickHandcart, 0) end
+            if Pt.keepCartSet then pcall(Pt.keepCartSet, {}) end      -- (lane 88, round 13) KEEPCART: no unit of the old world
         end
-        oxCls = 0; hcCls = 0
+        oxCls = 0; hcCls = 0; kcSent = "-"
     end
     oxcartStep(S,clock)
     handcartStep(S,clock)
+    keepcartStep(S,clock)
     if not active(S,clock) then
         if epoch or nonce then P.reset(S) end
         return

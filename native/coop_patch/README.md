@@ -1212,6 +1212,9 @@ builders fill them, 4d27780) so that the game's own sum over its own max sum is 
 this copy's float grid has no such sum, the nearest (one float step; counted `near`). `POLL` reports a site when the
 bits of its fraction changed (was: moved by 0.0005). `SITEHP FILL <b>` (lane 87) sets every part of a site to its max at
 once and ends its hold: sent ahead of `FINISH`, so a friend's finished building has full parts like the host's.
+0.9.25 (lane 87): a live site whose part list is still empty and unallocated (a new site in its first tick) is kept: `POLL`
+reports it as having no parts (`FFFFFFFF`) and a hold writes nothing; it was dropped as gone at its first poll, so a site
+named in its first tick was read only at the values module's next naming, 10 s later.
 **Status:** `SITEHP available held= watched= writes= polls= lines= gone= bad= faults= hx= near= cap= fills=` (`hx`: of the held
 sites, those held exactly) or `SITEHP unavailable <why>`.
 **Offline:** tests C1-C4 and SH1-SH3 in `test/patch_test.c` (2026-11-17: 732 passed, 0 failed; 80 of 80 signatures
