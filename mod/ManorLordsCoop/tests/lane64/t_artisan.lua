@@ -5,6 +5,9 @@
 -- made the same call here (changeArtisanType), which cleared it: 0 here for 28 to 33 s. The families are now read
 -- before the call and given back right after it (the town module's fixFamilies), in the same tick.
 -- The made-up building's changeArtisanType clears its families, as the game's did here.
+-- (lane 64, the lead's call on rel-0.2.9-int6; sitting l64yr1) the job's line names the families the call met.
+local T0 = 1000.0
+os.clock = function() return T0 end
 local module
 -- (the game's Lua is 5.4; the desk's may be 5.1)
 if not math.tointeger then math.tointeger = function(x) x = tonumber(x); if x and x == math.floor(x) then return x end; return nil end end
@@ -35,6 +38,7 @@ local function upvalue(fn, name, seen)
   end
 end
 local doUpgrade = assert(upvalue(module.tick, "doUpgrade"), "doUpgrade not found")
+local P = Coop.people
 local function house(fams, keep)
   local b = { alive = true, isBeingUpgraded = false, Data = { constructed = true }, Extensions = { 1 }, assignedFamilyIDs = fams, calls = {} }
   function b:changeArtisanType(t) self.calls[#self.calls + 1] = "artisan " .. t; if not keep then self.assignedFamilyIDs = {} end; self.isBeingUpgraded = true end
@@ -55,6 +59,7 @@ fixed = {}
 b = house({ 5 }, true)
 ok, how = doUpgrade(S, { m = { b = b }, miss = { 110 } })
 check(ok == true and #fixed == 0 and b.assignedFamilyIDs[1] == 5, "a change that kept the family: no fixFamilies (" .. tostring(how) .. ")")
+check(how:find("families before: 5", 1, true) ~= nil, "(item 1's A/B) the job's line names the families the call met: " .. tostring(how))
 -- 3. a house with no family: nothing to give back
 fixed = {}
 b = house({})
@@ -78,6 +83,20 @@ check(ok == true and b.calls[1] == "upgrade 12" and #fixed == 0, "a building upg
 b = house({ 5 }); b.isBeingUpgraded = true
 ok, how = doUpgrade(S, { m = { b = b }, miss = { 111 } })
 check(ok == nil and #b.calls == 0, "a house still under an upgrade here: not now (nil), nothing called")
+-- 8. (lane 64, item 1's diagnostics) the job notes when this copy upgraded the building (the facts module's worker
+-- rule logs every step for it for 90 s)
+fixed = {}; P.upgT = {}
+b = house({ 5 }, true)
+ok, how = doUpgrade(S, { m = { b = b }, miss = { 110 }, key = "8@9639,7581" })
+check(ok == true and P.upgT["8@9639,7581"] == T0, "doUpgrade notes the time of its call for the building (P.upgT)")
+-- 9. (the lead's call on rel-0.2.9-int20, log only) the game's call reassigns the house's occupant families to it
+-- (4d2c9dc): the line names the occupants and the families after the call
+fixed = {}
+b = house({}, true); b.occupantFamilyIDs = { 7 }
+function b:changeArtisanType(t) self.calls[#self.calls + 1] = "artisan " .. t; self.assignedFamilyIDs = { 7 }; self.isBeingUpgraded = true end
+ok, how = doUpgrade(S, { m = { b = b }, miss = { 110 }, key = "8@9639,7581" })
+check(ok == true and #fixed == 0 and how:find("families before: none, occupants: 7, families after: 7", 1, true) ~= nil,
+  "a first workshop: no family before, the occupant 7 moved in by the call, named; nothing given back (" .. tostring(how) .. ")")
 -- 7. the family not given back (fixFamilies fails): the change stands, the job's line names it
 Coop.town.fixFamilies = function() return "still differs: have - want 5" end
 b = house({ 5 })

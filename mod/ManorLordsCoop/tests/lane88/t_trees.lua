@@ -320,6 +320,8 @@ frame12(1602.25); frame12(1602.5)
 ok((CF12.trees.stats.release_done_now or 0) == 1 and ft.belongsTo == fb, "the friend's tree from FELL NOW is found by its standing place; its owner = the friend's building with the host's key")
 ok(#nows == 1, "and no second FELL NOW")
 -- B: a villager of the friend fells the next tree (standing at 2000,-2000 m): FELL NOW waits cfg.nowAfter for its stroke
+-- (lane 89: the wait is 0.25 s, was 1 s; the frames below are those of the 1 s rule with it set for this part)
+CF12.trees.cfg.nowAfter = 1.0
 fams[1].familyMembers = { uIdle, uFell }
 local ht2 = standing(item("FallenTreeBP_C", 200800, -200000, 20), 200000, -200000); ht2.Type = 257
 h12[2] = ht2
@@ -338,6 +340,7 @@ frame12(1609.0); frame12(1609.25)
 f12[2] = standing(item("FallenTreeBP_C", 300500, -200000, 20), 300000, -200000)
 frame12(1609.5); frame12(1609.75); frame12(1610.0); frame12(1610.5); frame12(1611.0)
 ok(#nows == 4 and (CF12.trees.stats.release_done or 0) == 1, "the friend's own stroke fells it within the wait: no FELL NOW, the release done")
+CF12.trees.cfg.nowAfter = 0.25                                            -- (lane 89) the shipped wait again
 -- (n88a) a villager whose task fells that tree but who is still on its way (over cfg.nowReach off): FELL NOW at once
 local uWalk = unit(0x5500, { Type = 3, targetEntityLocation = { X = 500000, Y = -200000 } }); uWalk.realPos = { X = 520000, Y = -200000 }
 fams[1].familyMembers = { uIdle, uWalk }
@@ -355,6 +358,16 @@ h12[#h12 + 1] = ht4
 for i = 1, 12 do frame12(1612.0 + i * 0.25) end
 ok(#nows == nD, "on.now = false: no FELL NOW")
 CF12.trees.on.now = true
+-- (lane 89) E: with the shipped wait (0.25 s) a friend villager's own tree gets FELL NOW within half a second of the
+-- host's word (l89d: 1.3 and 1.4 s with the wait of 1 s)
+local uFellE = unit(0x5600, { Type = 3, targetEntityLocation = { X = 600000, Y = -200050 } }); uFellE.realPos = { X = 600200, Y = -200000 }
+fams[1].familyMembers = { uIdle, uFellE }
+local htE = standing(item("FallenTreeBP_C", 600800, -200000, 20), 600000, -200000); htE.Type = 257
+h12[#h12 + 1] = htE
+local nE = #nows
+for i = 0, 2 do frame12(1616.0 + i * 0.25) end
+local nE6 = 0; for i = nE + 1, #nows do if nows[i].u == 0x5600 and math.abs(nows[i].x - 600000) < 1 then nE6 = nE6 + 1 end end
+ok(nE6 == 1, "(lane 89) the shipped wait of 0.25 s: FELL NOW with this copy's feller within half a second of the host's word (" .. nE6 .. ")")
 -- (l88t) two felled trees lying 19 cm apart (their standing places 2 m apart): each copy keys them by the standing place,
 -- so the host's tree A used up takes the friend's A within a second, and the friend's B stays
 local MH13, CH13 = load("host13")
@@ -568,4 +581,22 @@ ok((fs.fish_THIS_COPY_S_GAME or 0) == 1 and fF17.amt == 33, "fish: a change by t
 table.remove(h17); table.remove(f17)
 for i = 10, 12 do frame17(t + 0.25) end
 end)()
+-- (round 18, l83r36a's class: an address is not a name) an item freed and another put into its memory between two
+-- looks: the kept class and place are not the new one's
+do
+  local T = CH.trees
+  local a1 = item("Resource_Stone_C", 70000, 70000, 5); a1.GetFName = function() return { ToString = function() return "Stone_1" end } end
+  world.list = { a1 }; T.known = nil
+  local l1 = T.items()
+  local a2 = item("Resource_Berries_C", 80000, 80000, 7)
+  local addr = a1:GetAddress(); a2.GetAddress = function() return addr end
+  a2.GetFName = function() return { ToString = function() return "Berries_9" end } end
+  world.list = { a2 }
+  local l2 = T.items()
+  local e = l2[1]
+  ok(l1[1] and e and e.x == 80000 and e.c ~= l1[1].c and (T.reusedAddr or 0) >= 1, "a new item at a reused address: its own class and place, not the kept ones (" .. tostring(e and e.c) .. " at " .. tostring(e and e.x) .. ")")
+  world.list = { a2 }
+  local l3 = T.items()
+  ok(l3[1] and l3[1].x == 80000, "the same item at the next look: as kept")
+end
 print(string.format("ALL %d PASS", pass))

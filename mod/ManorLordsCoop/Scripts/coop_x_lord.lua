@@ -431,7 +431,7 @@ function M.onMessage(S, from, kind, w, line)
         local ids = {}; if w[6] and w[6] ~= "-" then for x in w[6]:gmatch("[^,]+") do ids[#ids + 1] = math.tointeger(tonumber(x)) end end
         table.sort(ids)
         local back = T.stallHold and T.stallHold(b, ids)               -- (lane 82) the stall hold (coop_town.lua)
-        local okF, rF = pcall(T.fixFamilies, b, ids)
+        local okF, rF = pcall(T.fixFamilies, b, ids, "lord")
         if back then pcall(back) end
         if not okF then error(rF) end
         return rF

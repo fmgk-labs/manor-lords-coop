@@ -104,6 +104,18 @@ __declspec(noinline) static void fake_recount_impl(uint8_t *b, int dl, int flag,
     g_rc_amt17 = stock(b, 17);
     g_rc_k = arg ? ((double *)arg)[2] : -1.0;
 }
+/* lane 87, round 4 (WORKHIT): what the "game's" work hit does to the building's goods places before its recount:
+ * 0 nothing, 1 the first place's first record one less (the D8h branch's take), 2 the first two places swapped */
+static volatile int g_wh_edit;
+__declspec(noinline) static void fake_wh_edit(uint8_t *unit)
+{
+    uint8_t *b = *(uint8_t **)(*(uint8_t **)(unit + 0x898) + 0x98);    /* the task's building, as the game reads it */
+    uintptr_t *pl;
+    if (!g_wh_edit) return;
+    pl = *(uintptr_t **)(b + 0x308);
+    if (g_wh_edit == 1) { int32_t *rec = *(int32_t **)((uint8_t *)pl[0] + 0x3A8); rec[1] -= 1; }
+    else if (g_wh_edit == 2) { uintptr_t t = pl[0]; pl[0] = pl[1]; pl[1] = t; }
+}
 __declspec(noinline) static void fake_refresh_impl(void *region, uint8_t *b, int mode, void *delta)
 {
     InterlockedIncrement(&g_rf_calls); g_rf_region = region; g_rf_b = b; g_rf_mode = mode; g_rf_delta = delta;
@@ -217,10 +229,19 @@ typedef struct {
     size_t nm_patch;                                                         /* lane 64, round 5: the NOMOURN jle */
     size_t md_patch, mkt_add, mkt_drift, tl_add;   /* lane 83: + the trade log's add (TLHOLD) */
     size_t kc_zero, kc_ent, kc_conv, kc_wrap;      /* lane 88, round 13: KEEPCART (unequipAllTools, the partner's call, a wrapper) */
+    size_t uq_ent, uq_cookie;                       /* lane 88, round 16: UNEQSEEN (unequip, its cookie's place) */
+    size_t rk_ent, rk_site, rk_wrap;               /* lane 88, round 16: RETKEEP (newTask_returnCart, the ox's call, a wrapper) */
+    size_t rk_fsite, rk_fwrap;                     /* lane 88, round 18: RETKEEP SKIP2 (assignFamily's call, a wrapper) */
+    size_t sn_join;                                /* lane 82, task 82g: JOINSEEN (turnToSoldierJoinSquad's entry) */
+    size_t sq_kit, sq_e8;                          /* lane 82, task 82h: SQJOIN (a kit routine, its join call's E8) */
+    size_t oh_find, oh_rally, oh_setpl, oh_tab, oh_build, oh_re8, oh_ssa, oh_disb, oh_lib, oh_thk;   /* lane 82, task 82i: OWNHOLD */
+    size_t fe_fn, fe_pat;                          /* lane 82, task 82r: FLEEEND (a fleeing squad's step, its ends' pattern) */
+    size_t fh_tss, fh_step, fh_e8;                 /* lane 82, task 82l: FATHOLD (tickSquadSkills, a step holding its call, the call's E8) */
                                         /* lane 83: the MKTHOLD dl byte, the supply add, the drift */
     size_t nb_patch;                                                         /* lane 83: the NOBURN call */
     size_t p1_patch, p1_patch2, p2_patch, p3a_patch, p3b_patch;
     size_t helper, recount, refresh, addinv, konst;                          /* GOODS */
+    size_t wh_ent, wh_ret;                                                   /* lane 87, round 4: WORKHIT (the work hit, a ret stub) */
     size_t addlist, notify;                                                  /* TOTALS */
     size_t l28_movesel;                                                      /* lane 28: MoveSelected's entry */
     size_t happr, horder, hsuppl, hwadd, hwsub, hpadd, hprem, hgrow, hwmon, hprmall;  /* HOLD (lane 31); hwmon: a function holding the site */
@@ -288,6 +309,10 @@ typedef struct {
     int barnan;             /* lane 87: 0 = no progress function, 1 = one, 2 = two */
     int fellnow;            /* lane 88, round 8: 0 = none of FELL NOW's routines, 1 = the fall, the edge swap and the site, 2 = the site's first call reaches another routine */
     int amt;                /* lane 88, round 9: 0 = none of AMT's patterns, 1 = all four, 2 = the 10-day regrowth twice */
+    int sqkit;              /* lane 82, task 82h: 0 = no kit routine, 1 = one (its join call's E8 at 7 mod 8, as the game's), 2 = two, 3 = one whose rel32 crosses an 8-byte block */
+    int ownhold;            /* lane 82, task 82i: 0 = none of OWNHOLD's routines, 1 = all, 2 = no build() call, 3 = the send-home's call aimed elsewhere, 4 = build()'s rel32 across a block, 5 = RallySquads twice */
+    int fleeend;            /* lane 82, task 82r: 0 = no fleeing squad's step, 1 = one (its ends at 0 mod 8, as the game's), 2 = two, 3 = one at 4 mod 8 (B's rel32 across an 8-byte block) */
+    int fathold;            /* lane 82, task 82l: 0 = no squad step, 1 = one (its call's rel32 at 2 mod 8, as the game's), 2 = two steps, 3 = the rel32 across a block, 4 = the call reaches another routine */
 } opts_t;
 
 static void emit_hex(img_t *m, const char *s)
@@ -441,11 +466,234 @@ static void emit_mkthold(img_t *m)
         rel = (int32_t)((intptr_t)m->kc_ent - (intptr_t)(m->kc_conv + 8)); memcpy(m->text + m->kc_conv + 4, &rel, 4);
         emit_hex(m, "48 83 C4 28 41 5E 5D 5F 5E C3");
     }
+    /* lane 88, round 16: UNEQSEEN. unequip (UNEQUIP): the game's 50 bytes (its cookie read aimed at 8 bytes of this image),
+     * then a marker (inc dword [rdi+10h]) and the epilogue */
+    {
+        int32_t rel;
+        align_to(m, 16, 0); m->uq_cookie = m->pos;
+        emit_hex(m, "00 00 00 00 00 00 00 00");
+        align_to(m, 16, 0); m->uq_ent = m->pos;
+        emit_hex(m, "40 55 53 57 41 57 48 8D AC 24 D8 FE FF FF 48 81 EC 28 02 00 00 48 8B 05 00 00 00 00 48 33 C4 48 89 45 60 48 83 B9 18 03 00 00 00 48 8B F9 44 0F B6 FA");
+        rel = (int32_t)((intptr_t)m->uq_cookie - (intptr_t)(m->uq_ent + 28)); memcpy(m->text + m->uq_ent + 24, &rel, 4);
+        emit_hex(m, "FF 47 10 48 81 C4 28 02 00 00 41 5F 5F 5B 5D C3");
+    }
+    /* lane 88, round 16: RETKEEP. newTask_returnCart (RETCART): the game's 63 bytes (its two calls aimed at KEEPCART's
+     * stand-in that clears [rcx], the dropsTo test's jz aimed at the next byte), then a marker (inc dword [rdi+10h])
+     * and the epilogue. The ox's call (OXRETCART) is entered at its +66 by a wrapper (rsi = the unit); after the call
+     * the pattern reads [rsi+8A0h] and its jg goes to the wrapper's end either way. */
+    {
+        int32_t rel;
+        align_to(m, 16, 0); m->rk_ent = m->pos;
+        emit_hex(m, "48 89 7C 24 10 55 48 8D 6C 24 A0 48 81 EC 60 01 00 00 48 8B F9 48 8D 15 00 00 00 00 48 8D 4C 24 20 E8 00 00 00 00 48 8B 4C 24 20 48 85 C9 74 05 E8 00 00 00 00 48 83 BF C0 0C 00 00 00 0F 84");
+        rel = (int32_t)((intptr_t)m->kc_zero - (intptr_t)(m->rk_ent + 38)); memcpy(m->text + m->rk_ent + 34, &rel, 4);
+        rel = (int32_t)((intptr_t)m->kc_zero - (intptr_t)(m->rk_ent + 53)); memcpy(m->text + m->rk_ent + 49, &rel, 4);
+        emit_hex(m, "00 00 00 00 FF 47 10 48 81 C4 60 01 00 00 5D 48 8B 7C 24 10 C3");
+        align_to(m, 16, 0); m->rk_wrap = m->pos;
+        emit_hex(m, "56 48 83 EC 20 48 8B F1 E9 00 00 00 00");
+        m->rk_site = m->pos + 8;
+        emit_hex(m, "CC CC CC CC CC CC CC CC");
+        rel = (int32_t)((intptr_t)(m->rk_site + 66) - (intptr_t)(m->rk_wrap + 13)); memcpy(m->text + m->rk_wrap + 9, &rel, 4);
+        emit_hex(m, "BA 6D 00 00 00 48 8B CE E8 00 00 00 00 84 C0 75 11 BA 59 01 00 00 48 8B CE E8 00 00 00 00 84 C0 74 35 48 8D 15 00 00 00 00 48 8D 4C 24 60 E8 00 00 00 00 48 8B 4C 24 60 48 85 C9 74 05 E8 00 00 00 00 48 8B CE E8 00 00 00 00 83 BE A0 08 00 00 00 0F 8F");
+        rel = (int32_t)((intptr_t)m->rk_ent - (intptr_t)(m->rk_site + 74)); memcpy(m->text + m->rk_site + 70, &rel, 4);
+        emit_hex(m, "00 00 00 00 48 83 C4 20 5E C3");
+        /* lane 88, round 18 (0.9.32): assignFamily's call (FAMRETCART), entered at its +35 (mov rcx,rsi; call) by a
+         * wrapper (rsi = the unit); after the call: the wrapper's epilogue */
+        align_to(m, 16, 0); m->rk_fwrap = m->pos;
+        emit_hex(m, "56 48 83 EC 20 48 8B F1 E9 00 00 00 00");
+        m->rk_fsite = m->pos + 8;
+        emit_hex(m, "CC CC CC CC CC CC CC CC");
+        rel = (int32_t)((intptr_t)(m->rk_fsite + 35) - (intptr_t)(m->rk_fwrap + 13)); memcpy(m->text + m->rk_fwrap + 9, &rel, 4);
+        emit_hex(m, "83 BE A0 08 00 00 00 75 22 BA DA 00 00 00 48 8B CE E8 00 00 00 00 84 C0 74 11 4C 39 BE C0 0C 00 00 74 08 48 8B CE E8");
+        emit_hex(m, "00 00 00 00 48 83 C4 20 5E C3");
+        rel = (int32_t)((intptr_t)m->rk_ent - (intptr_t)(m->rk_fsite + 43)); memcpy(m->text + m->rk_fsite + 39, &rel, 4);
+    }
     /* the drift (MKTDRIFT): the game's first 28 bytes (up to "test dl,dl"), then: [engine +6E0h] = 1 + dl (a marker) */
     align_to(m, 16, 0); m->mkt_drift = m->pos;
     emit_hex(m, "4C 8B DC 49 89 5B 08 49 89 6B 18 49 89 73 20 57 48 81 EC A0 00 00 00 48 8B E9 84 D2");
     emit_hex(m, "0F B6 C2 FF C0 89 85 E0 06 00 00");
     emit_hex(m, "48 81 C4 A0 00 00 00 5F 48 8B 5C 24 08 48 8B 6C 24 18 48 8B 74 24 20 C3");
+    /* lane 82, task 82g: JOINSEEN. turnToSoldierJoinSquad (JOINSQ): the game's first 78 bytes, its four calls aimed at
+     * KEEPCART's stand-in that clears [rcx] (the first clears [rsp+20h], so the second is jumped over; the unit's +328h
+     * is 0, so the third is too; the fourth clears the qword at the unit's +318h), then a marker (inc dword [rdi+10h])
+     * and the epilogue */
+    {
+        int32_t rel;
+        align_to(m, 16, 0); m->sn_join = m->pos;
+        emit_hex(m, "48 89 5C 24 18 57 48 83 EC 30 8B DA 48 8B F9 48 8D 15 00 00 00 00 48 8D 4C 24 20 E8 00 00 00 00 48 8B 4C 24 20 48 85 C9 74 05 E8 00 00 00 00 48 8B 8F 28 03 00 00 48 85 C9 74 08 48 8B D7 E8 00 00 00 00 48 8B 8F 18 03 00 00 48 8B D7 E8 00 00 00 00");
+        rel = (int32_t)((intptr_t)m->kc_zero - (intptr_t)(m->sn_join + 32)); memcpy(m->text + m->sn_join + 28, &rel, 4);
+        rel = (int32_t)((intptr_t)m->kc_zero - (intptr_t)(m->sn_join + 47)); memcpy(m->text + m->sn_join + 43, &rel, 4);
+        rel = (int32_t)((intptr_t)m->kc_zero - (intptr_t)(m->sn_join + 67)); memcpy(m->text + m->sn_join + 63, &rel, 4);
+        rel = (int32_t)((intptr_t)m->kc_zero - (intptr_t)(m->sn_join + 82)); memcpy(m->text + m->sn_join + 78, &rel, 4);
+        emit_hex(m, "FF 47 10 48 83 C4 30 5F 48 8B 5C 24 18 C3");
+    }
+}
+
+/* lane 82, task 82h: SQJOIN. kit(unit rcx, squad edx) holds the game's kit-path pattern (from 4df9097): movss xmm0,[the
+ * training floor]; comiss xmm0,[rsi+0AE0h]; jbe; mov [rsi+0AE0h],1.0; mov edx,edi; mov rcx,rsi; call <the join: JOINSQ's
+ * test routine, marker unit+10h>; mov rax,[rsi+318h]; mov edx,edi; mov rcx,[rax+2D0h]; call <the pace lookup: returns
+ * g_pc_squad>; mov r8d,[rax+20h]; mov r9d,[rax+360h]; then inc dword [rsi+14h] (the routine went on) and its end.
+ * Variant 3 puts the E8 at 4 mod 8 (its rel32 across a block). Needs the pace lookup (o.pace) for the second call. */
+static void emit_sqkit(img_t *m, int variant)
+{
+    size_t konst, h1, h2, h3, mov;
+    align_to(m, 16, 0); konst = m->pos; emit_hex(m, "00 00 00 3F");
+    align_to(m, 16, 0); m->sq_kit = m->pos;
+    emit_hex(m, "56 57 48 83 EC 28 48 8B F1 8B FA");                       /* push rsi; push rdi; sub rsp,28h; rsi = unit; edi = squad */
+    while ((TEXT_RVA + m->pos + 32) % 8 != (variant == 3 ? 4u : 7u)) emit_hex(m, "90");
+    mov = m->pos;
+    emit_hex(m, "F3 0F 10 05"); h1 = emit_rel_hole(m);
+    emit_hex(m, "0F 2F 86 E0 0A 00 00 76 0A C7 86 E0 0A 00 00 00 00 80 3F 8B D7 48 8B CE E8"); h2 = emit_rel_hole(m);
+    emit_hex(m, "48 8B 86 18 03 00 00 8B D7 48 8B 88 D0 02 00 00 E8"); h3 = emit_rel_hole(m);
+    emit_hex(m, "44 8B 40 20 44 8B 88 60 03 00 00 FF 46 14 48 83 C4 28 5F 5E C3");
+    fix_rel(m, h1, konst); fix_rel(m, h2, m->sn_join); fix_rel(m, h3, m->pc_find);
+    m->sq_e8 = mov + 32;
+}
+
+/* lane 82, task 82r: FLEEEND. flee(comp rcx, squad handle edx, mode r8d, record r9) holds the game's bytes of
+ * updateFleeingSquad's three ends (from 4d81560, 212 bytes) with a frame that fits them (ebx = the handle, rdi = the
+ * component, rsi = the record, r15 = the owner [comp+40h], r14 = 0, [rbp+B0h] a local). mode 1: end A (the company's
+ * end: engine [comp+158h] +10h counts, +14h the company); 2: end B (the remove list: comp+138h the handle, +13Ch
+ * counts); 3 and more: the in-region branch (no owner: end C, the disband: comp+28h the handle, +2Ch counts, then the
+ * block after the call: comp+20h counts; an owner with +B80h 0 and no company: the reform, comp+30h counts). The far
+ * branch (comp+24h counts) and the routine's end stand where the game's jumps point (+158h, +2ABh). Variant 3 puts the
+ * pattern at 4 mod 8. */
+static void emit_fleeend(img_t *m, int variant)
+{
+    size_t X, Y, T, R, D, G, K1, K2, P, hx, hy, hk1, ht, hk2, hr, hd, hg, j0, j3, je1, je2;
+    align_to(m, 16, 0); K1 = m->pos; emit_hex(m, "00 00 00 00 00 00 F0 3F");
+    align_to(m, 16, 0); K2 = m->pos; emit_hex(m, "00 00 00 3F");
+    align_to(m, 16, 0); X = m->pos; emit_hex(m, "89 51 14 FF 41 10 C3");
+    align_to(m, 16, 0); Y = m->pos; emit_hex(m, "8B 02 89 01 FF 41 04 C3");
+    align_to(m, 16, 0); T = m->pos; emit_hex(m, "0F 57 C0 C3");
+    align_to(m, 16, 0); R = m->pos; emit_hex(m, "FF 41 30 C3");
+    align_to(m, 16, 0); D = m->pos; emit_hex(m, "89 51 28 FF 41 2C C3");
+    align_to(m, 16, 0); G = m->pos; emit_hex(m, "33 C0 C3");
+    align_to(m, 16, 0); m->fe_fn = m->pos;
+    emit_hex(m, "55 53 56 57 41 56 41 57 48 81 EC 08 01 00 00 48 8D 6C 24 20 8B DA 48 8B F9 49 8B F1 4C 8B 7F 40 45 33 F6");
+    emit_hex(m, "41 83 F8 01 75 06 41 BE 01 00 00 00 41 83 F8 03 0F 8D"); j3 = emit_rel_hole(m);
+    emit_hex(m, "E9"); j0 = emit_rel_hole(m);
+    while ((TEXT_RVA + m->pos) % 8 != (variant == 3 ? 4u : 0u)) emit_hex(m, "90");
+    P = m->pos; m->fe_pat = P;
+    emit_hex(m, "41 83 FE 01 75 17 8B 96 4C 01 00 00 48 8B 8F 58 01 00 00 E8"); hx = emit_rel_hole(m);
+    emit_hex(m, "E9 8E 02 00 00 48 8D 8F 38 01 00 00 89 9D B0 00 00 00 48 8D 95 B0 00 00 00 E8"); hy = emit_rel_hole(m);
+    emit_hex(m, "E9 70 02 00 00 F2 0F 10 8E 98 00 00 00 F2 0F 10 86 A0 00 00 00 F2 0F 5C 86 00 04 00 00 F2 0F 5C 8E F8 03 00 00");
+    emit_hex(m, "F2 0F 59 C0 F2 0F 59 C9 F2 0F 58 C1 66 0F 2F 05"); hk1 = emit_rel_hole(m);
+    emit_hex(m, "0F 83 D8 00 00 00 4D 85 FF 74 46 45 38 B7 80 0B 00 00 75 3D 44 39 B6 4C 01 00 00 7D 34 48 8B 8F 58 01 00 00 E8"); ht = emit_rel_hole(m);
+    emit_hex(m, "F3 0F 10 8E C0 03 00 00 F3 0F 5C C8 0F 2F 0D"); hk2 = emit_rel_hole(m);
+    emit_hex(m, "0F 86 FA 01 00 00 8B D3 48 8B CF E8"); hr = emit_rel_hole(m);
+    emit_hex(m, "E9 EB 01 00 00 8B D3 48 8B CF E8"); hd = emit_rel_hole(m);
+    emit_hex(m, "8B D3 48 8B CF E8"); hg = emit_rel_hole(m);
+    if (m->pos != P + 0xD4) { printf("emit_fleeend: the pattern is %Iu bytes, not 212\n", m->pos - P); exit(3); }
+    emit_hex(m, "FF 47 20 E9"); je1 = emit_rel_hole(m);                       /* the block after the disband call */
+    while (m->pos < P + 0x158) emit_u8(m, 0xCC);
+    emit_hex(m, "FF 47 24 E9"); je2 = emit_rel_hole(m);                       /* the far branch */
+    while (m->pos < P + 0x2AB) emit_u8(m, 0xCC);
+    emit_hex(m, "48 81 C4 08 01 00 00 41 5F 41 5E 5F 5E 5B 5D C3");           /* the routine's end */
+    fix_rel(m, hx, X); fix_rel(m, hy, Y); fix_rel(m, hk1, K1); fix_rel(m, ht, T); fix_rel(m, hk2, K2); fix_rel(m, hr, R); fix_rel(m, hd, D); fix_rel(m, hg, G);
+    fix_rel(m, j0, P); fix_rel(m, j3, P + 0x3B); fix_rel(m, je1, P + 0x2AB); fix_rel(m, je2, P + 0x2AB);
+}
+
+/* lane 82, task 82l: FATHOLD. tss(comp rcx, squad edx, dt xmm2 a double) has tickSquadSkills' entry (the game's first
+ * 32 bytes, its first call the pace lookup: returns g_pc_squad), keeps dt in g_fh_dt, counts its calls in g_fh_calls and
+ * takes 0.25 off each man's stamina (+928h) of the record (+18h men, +20h count). step(comp rcx, squad edx, dt xmm2 a
+ * float) holds the game's pattern of tickSquad's two calls (from 4d8882c: the first reaches tss, the second a ret).
+ * Variant 3 puts the call's rel32 across an 8-byte block; variant 4 aims the call at a routine with another entry. */
+static volatile double g_fh_dt; static volatile LONG g_fh_calls;
+static void emit_fathold(img_t *m, int variant)
+{
+    size_t konst, hl, j1, j2, jl, out, loop, ret, h1, h2, other, k;
+    align_to(m, 16, 0); konst = m->pos; emit_hex(m, "00 00 80 3E");                 /* 0.25f */
+    align_to(m, 16, 0); ret = m->pos; emit_hex(m, "C3");
+    align_to(m, 16, 0); other = m->pos; emit_hex(m, "48 89 5C 24 08 C3");           /* another routine (variant 4) */
+    align_to(m, 16, 0); m->fh_tss = m->pos;
+    emit_hex(m, "48 89 5C 24 08 48 89 74 24 10 57 48 81 EC 80 00 00 00 0F 29 74 24 70 8B DA 0F 28 F2 48 8B F1 E8"); hl = emit_rel_hole(m);
+    emit_hex(m, "48 89 C7 48 B8"); emit_imm64(m, (uint64_t)(uintptr_t)&g_fh_dt); emit_hex(m, "F2 0F 11 30");   /* rdi = record; g_fh_dt = dt */
+    emit_hex(m, "48 B8"); emit_imm64(m, (uint64_t)(uintptr_t)&g_fh_calls); emit_hex(m, "FF 00");               /* g_fh_calls++ */
+    emit_hex(m, "48 85 FF 0F 84"); j1 = emit_rel_hole(m);                                                   /* no record: out */
+    emit_hex(m, "48 8B 4F 18 48 63 57 20 48 8D 14 D1");                                                     /* rcx = men, rdx = their end */
+    loop = m->pos;
+    emit_hex(m, "48 39 D1 0F 84"); j2 = emit_rel_hole(m);
+    emit_hex(m, "4C 8B 01 F3 41 0F 10 80 28 09 00 00 F3 0F 5C 05"); k = emit_rel_hole(m);
+    emit_hex(m, "F3 41 0F 11 80 28 09 00 00 48 83 C1 08 E9"); jl = emit_rel_hole(m);
+    out = m->pos;
+    emit_hex(m, "0F 28 74 24 70 48 81 C4 80 00 00 00 5F 48 8B 5C 24 08 48 8B 74 24 10 C3");
+    fix_rel(m, hl, m->pc_find); fix_rel(m, j1, out); fix_rel(m, j2, out); fix_rel(m, k, konst); fix_rel(m, jl, loop);
+    /* step: push rbp; push rbx; push r14; mov rbp,rsp; sub rsp,40h; movaps [rsp+20h],xmm15; mov ebx,edx; mov r14,rcx;
+     * movaps xmm15,xmm2 (xmm15 kept at [rsp+30h]); mov [rbp-20h],0 (the leader the second call reads); <the pattern>; restore; ret */
+    align_to(m, 16, 0); m->fh_step = m->pos;
+    emit_hex(m, "55 53 41 56 48 89 E5 48 83 EC 40 44 0F 29 7C 24 30 8B DA 4C 8B F1 44 0F 28 FA 48 C7 45 E0 00 00 00 00");
+    while ((TEXT_RVA + m->pos + 14) % 8 != (variant == 3 ? 6u : 2u)) emit_hex(m, "90");
+    emit_hex(m, "0F 57 D2 8B D3 F3 41 0F 5A D7 49 8B CE E8"); m->fh_e8 = m->pos - 1; h1 = emit_rel_hole(m);
+    emit_hex(m, "4C 8B 45 E0 41 0F 28 DF 8B D3 49 8B CE E8"); h2 = emit_rel_hole(m);
+    emit_hex(m, "44 0F 28 7C 24 30 48 89 EC 41 5E 5B 5D C3");
+    fix_rel(m, h1, variant == 4 ? other : m->fh_tss); fix_rel(m, h2, ret);
+}
+
+/* lane 82, task 82i: OWNHOLD. A squad lookup (returns g_oh_squad); RallySquads (its entry pattern; then inc dword
+ * [comp+10h]); setPlacedBuilding (mov [rcx+5F8h],edx) and switchTab (inc dword [rcx+5F0h]); build(pawn rcx, type edx)
+ * holding the game's pattern from "cmp ecx,35h" (its rally call's rel32 at 4 mod 8, as the game's; variant 4: at 7);
+ * SetSkillActive(comp, handle, skill, on, skip) with the game's entry, skill 0's case at +0FEh (mercenary: inc dword
+ * [squad+150h]) and the militia send-home at +1FAh (mov edx,ebx; call RequestDisbandSquad; jmp out; the next case's
+ * test r8,r8; je); RequestDisbandSquad (its entry pattern; then [comp+140h] = the handle, inc dword [comp+144h]); the
+ * army panel's library loop lib(comp, handles, count, skill) and the reflected thunk's call thk(comp, handle, skill,
+ * scratch), each holding the game's pattern of its call. */
+static uint8_t *volatile g_oh_squad;
+static void emit_ownhold(img_t *m, int variant)
+{
+    size_t hr, hs, ht, j1, jm, js, hd, jt1, jt2, out, hl, hk, at, k;
+    align_to(m, 16, 0); m->oh_find = m->pos;
+    emit_hex(m, "48 A1"); emit_imm64(m, (uint64_t)(uintptr_t)&g_oh_squad); emit_hex(m, "C3");
+    for (k = 0; k < (variant == 5 ? 2u : 1u); k++) {
+        align_to(m, 16, 0); if (k == 0) m->oh_rally = m->pos;
+        emit_hex(m, "4C 8B DC 4D 89 43 18 49 89 53 10 55 56 41 54 41 55 41 56 41 57 49 8D AB 28 FD FF FF 48 81 EC A8 03 00 00 4C 8B 32 45 33 E4 48 63 42 08 4C 8B F9");
+        /* inc dword [r15+10h]; (task 82j) what it was given: mov [r15+18h],eax (the count); test eax,eax; je +7;
+         * mov ecx,[r14]; mov [r15+1Ch],ecx (the first handle); mov [r15+20h],r14 (the data pointer) */
+        emit_hex(m, "41 FF 47 10 41 89 47 18 85 C0 74 07 41 8B 0E 41 89 4F 1C 4D 89 77 20");
+        emit_hex(m, "48 81 C4 A8 03 00 00 41 5F 41 5E 41 5D 41 5C 5E 5D C3");
+    }
+    align_to(m, 16, 0); m->oh_setpl = m->pos; emit_hex(m, "89 91 F8 05 00 00 C3");
+    align_to(m, 16, 0); m->oh_tab = m->pos; emit_hex(m, "FF 81 F0 05 00 00 C3");
+    if (variant != 2) {
+        align_to(m, 8, variant == 4 ? 1 : 6); m->oh_build = m->pos;          /* the call's rel32 at build + 54 */
+        emit_hex(m, "56 48 81 EC 80 00 00 00 48 8B F1 8B CA");
+        at = m->pos;
+        emit_hex(m, "83 F9 35 75 4E 48 8B 8E 40 03 00 00 48 8D 96 50 05 00 00 4C 8B 86 00 06 00 00 49 81 C0 D0 01 00 00 48 8B 89 D0 02 00 00 E8");
+        m->oh_re8 = m->pos - 1; hr = emit_rel_hole(m);
+        emit_hex(m, "33 D2 48 8B CE E8"); hs = emit_rel_hole(m);
+        emit_hex(m, "48 8D 54 24 78 C7 44 24 78 02 00 00 00 48 8B CE E8"); ht = emit_rel_hole(m);
+        emit_hex(m, "EB 05 CC CC CC CC CC");
+        if (m->pos != at + 0x53) { printf("emit_ownhold: build's layout is off (%Iu)\n", m->pos - at); exit(3); }
+        emit_hex(m, "48 81 C4 80 00 00 00 5E C3");
+        fix_rel(m, hr, m->oh_rally); fix_rel(m, hs, m->oh_setpl); fix_rel(m, ht, m->oh_tab);
+    }
+    align_to(m, 16, 0); m->oh_disb = m->pos;
+    emit_hex(m, "40 53 56 57 41 56 48 83 EC 48 48 8D B9 48 01 00 00 8B DA 4C 8B 07 48 8B F1 48 63 57 08 4C 8D 34 95 00 00 00 00");
+    emit_hex(m, "89 9E 40 01 00 00 FF 86 44 01 00 00 48 83 C4 48 41 5E 5F 5E 5B C3");
+    align_to(m, 16, 0); m->oh_ssa = m->pos;
+    emit_hex(m, "48 89 5C 24 18 44 88 4C 24 20 89 54 24 10 48 89 4C 24 08 55 56 57 41 54 41 55 41 56 41 57 48 8D 6C 24 E1 48 81 EC C0 00 00 00 45 0F B6 F9 41 0F B6 F0 8B DA 48 8B F9 E8");
+    j1 = emit_rel_hole(m);
+    emit_hex(m, "4C 8B F0 40 84 F6 0F 85"); jm = emit_rel_hole(m);
+    while (m->pos < m->oh_ssa + 0xFE) emit_u8(m, 0x90);
+    emit_hex(m, "45 8B 86 4C 01 00 00 48 8B 4D 5F 45 85 C0 0F 88"); js = emit_rel_hole(m);
+    emit_hex(m, "41 FF 86 50 01 00 00 E9"); jt1 = emit_rel_hole(m);
+    while (m->pos < m->oh_ssa + 0x1FA) emit_u8(m, 0x90);
+    emit_hex(m, "8B D3 E8"); hd = emit_rel_hole(m);
+    emit_hex(m, "E9"); jt2 = emit_rel_hole(m);
+    emit_hex(m, "4D 85 C0 0F 84"); { size_t je = emit_rel_hole(m);
+    out = m->pos;
+    emit_hex(m, "B0 01 48 81 C4 C0 00 00 00 41 5F 41 5E 41 5D 41 5C 5F 5E 5D 48 8B 5C 24 18 C3");
+    fix_rel(m, j1, m->oh_find); fix_rel(m, jm, out); fix_rel(m, js, m->oh_ssa + 0x1FA); fix_rel(m, jt1, out);
+    fix_rel(m, hd, variant == 3 ? m->oh_find : m->oh_disb); fix_rel(m, jt2, out); fix_rel(m, je, out); }
+    align_to(m, 16, 0); m->oh_lib = m->pos;
+    emit_hex(m, "53 55 56 57 41 56 48 83 EC 30 4C 8B F1 48 8B DA 49 63 C0 48 8D 3C 83 41 8B E9 BE 01 00 00 00 48 3B DF 74 20");
+    emit_hex(m, "8B 13 44 0F B6 CE 44 0F B6 C5 C6 44 24 20 00 49 8B CE E8"); hl = emit_rel_hole(m);
+    emit_hex(m, "48 83 C3 04 48 3B DF 75 E0 48 83 C4 30 41 5E 5F 5E 5D 5B C3");
+    fix_rel(m, hl, m->oh_ssa);
+    align_to(m, 16, 0); m->oh_thk = m->pos;
+    emit_hex(m, "53 55 56 57 41 56 48 83 EC 40 48 8B E9 49 8B D9 4D 8B F1 41 B9 01 00 00 00 C6 44 24 20 00 31 C0");
+    emit_hex(m, "48 8B CD 40 0F 95 C7 48 03 F8 48 89 7B 20 E8"); hk = emit_rel_hole(m);
+    emit_hex(m, "41 88 06 48 83 C4 40 41 5E 5F 5E 5D 5B C3");
+    fix_rel(m, hk, m->oh_ssa);
 }
 
 /* combat(unit rcx, args rdx): rsi = unit (health at +0x2E8), rbp = args (avoidKilling byte at +0x448), xmm15 = 0 */
@@ -548,6 +796,24 @@ static void emit_goods(img_t *m, int wrong_target)
     {   double k = 1234.5; memcpy(m->text + m->pos, &k, 8); m->pos += 8; }
     fix_rel(m, h1, m->helper); fix_rel(m, h2, m->konst);
     fix_rel(m, h3, wrong_target ? m->stub : m->recount); fix_rel(m, h4, m->refresh);
+    /* lane 87, round 4 (WORKHIT): the work hit (WORKHIT's 48 entry bytes, the game's prologue), then: r13 = the unit,
+     * rcx = its task ([rbx] = [unit+898h]), r15 = the task's building (+98h), rcx = the unit again, C edits the places
+     * (g_wh_edit), the recount with WHRECOUNT's site bytes around its
+     * call, the next call (to a ret stub), the task's own call ([unit+898h]+10h: the test points it at the ret stub),
+     * and the epilogue */
+    {
+        size_t c1, c2;
+        align_to(m, 16, 0); m->wh_ret = m->pos; emit_hex(m, "C3");
+        align_to(m, 16, 0); m->wh_ent = m->pos;
+        emit_hex(m, "48 8B C4 44 88 48 20 4C 89 40 18 48 89 50 10 48 89 48 08 55 53 56 57 41 55 41 57 48 8D A8 28 FE FF FF 48 81 EC A8 02 00 00 48 8D 99 98 08 00 00");
+        emit_hex(m, "4C 8B E9 48 8B 0B 4C 8B B9 98 00 00 00 49 8B CD 48 B8"); emit_imm64(m, (uint64_t)(uintptr_t)&fake_wh_edit); emit_hex(m, "FF D0");
+        emit_hex(m, "49 8B CF 33 D2 41 B8 01 00 00 00 45 33 C9");
+        emit_hex(m, "F2 0F 11 4C 24 50 E8"); c1 = emit_rel_hole(m);
+        emit_hex(m, "B2 01 49 8B CD E8"); c2 = emit_rel_hole(m);
+        emit_hex(m, "48 8B 03 48 8B CB FF 50 10");
+        emit_hex(m, "48 81 C4 A8 02 00 00 41 5F 41 5D 5F 5E 5B 5D C3");
+        fix_rel(m, c1, m->recount); fix_rel(m, c2, m->wh_ret);
+    }
 }
 
 /* TOTALS (lane 22): ADDLIST and NOTIFY with their real entry bytes (they run; then the prologue is undone and C does
@@ -1631,6 +1897,10 @@ static img_t *build_image(const opts_t *o)
         if (o->barnan) emit_barnan(m, o->barnan);           /* lane 87 (the bar's cure 2) */
         emit_nomourn(m);                                    /* lane 64, round 5 */
         emit_mkthold(m);                                    /* lane 83 (last) */
+        if (o->sqkit) { emit_sqkit(m, o->sqkit); if (o->sqkit == 2) { size_t k1 = m->sq_kit, k2 = m->sq_e8; emit_sqkit(m, 1); m->sq_kit = k1; m->sq_e8 = k2; } }   /* lane 82, task 82h (after JOINSQ and the pace lookup) */
+        if (o->ownhold) emit_ownhold(m, o->ownhold);       /* lane 82, task 82i */
+        if (o->fathold) { emit_fathold(m, o->fathold); if (o->fathold == 2) { size_t a = m->fh_tss, b = m->fh_step, c = m->fh_e8; emit_fathold(m, 1); m->fh_tss = a; m->fh_step = b; m->fh_e8 = c; } }   /* lane 82, task 82l (after the pace lookup) */
+        if (o->fleeend) { emit_fleeend(m, o->fleeend); if (o->fleeend == 2) { size_t f1 = m->fe_fn, f2 = m->fe_pat; emit_fleeend(m, 1); m->fe_fn = f1; m->fe_pat = f2; } }   /* lane 82, task 82r */
         if (m->pos > TEXT_SIZE - 0x100) { printf("synthetic .text too small (%Iu bytes used)\n", m->pos); exit(3); }
     }
     memcpy(m->snapshot, m->text, TEXT_SIZE);
@@ -1678,6 +1948,8 @@ static long status_val(const char *key) { const char *t = read_file(g_status), *
 /* (lane 87) the number after <key> on the SITEHP line (-1: not there) */
 static long sh_val(const char *key) { const char *t = read_file(g_status), *m = strstr(t, "SITEHP available"), *p = m ? strstr(m, key) : NULL; return p ? strtol(p + strlen(key), NULL, 10) : -1; }
 static long mt_val(const char *key) { const char *t = read_file(g_status), *m = strstr(t, "MAINT available"), *p = m ? strstr(m, key) : NULL; return p ? strtol(p + strlen(key), NULL, 10) : -1; }
+/* (lane 89, round 5) the number after <key> on the BARNAN line (-1: not there) */
+static long bn_val(const char *key) { const char *t = read_file(g_status), *m = strstr(t, "BARNAN "), *e = m ? strstr(m, "\r\n") : NULL, *p = m ? strstr(m, key) : NULL; return (p && (!e || p < e)) ? strtol(p + strlen(key), NULL, 10) : -1; }
 
 static void append_raw(const char *text)
 {
@@ -1887,6 +2159,10 @@ static unsigned long long hold_num(const char *key)
     p = strstr(p, key);
     return p ? _strtoui64(p + strlen(key), NULL, 10) : 999999;
 }
+
+/* lane 82, task 82i: OWNHOLD's call-up from another thread (it must pass) */
+typedef struct { void (*b)(void *pawn, int type); void *pawn; } oh_thr_arg;
+static DWORD WINAPI oh_other_thread(LPVOID p) { oh_thr_arg *a = (oh_thr_arg *)p; a->b(a->pawn, 53); return 0; }
 
 /* ------------------------------------------------------------------ main */
 
@@ -2650,6 +2926,62 @@ int main(void)
             cmd("GOODS ON");
             check(m->text[m->recount] == 0x48, "GOODS ON is refused after that");
         }
+    }
+
+    /* ======================================================== H2: WORKHIT (lane 87, round 4: a count of the work hit's goods places) */
+    {
+        typedef void (*whfn)(void *unit, void *a2, void *a3, int a4);
+        opts_t o = { 1, 0, 0, 0, 0, 0, 0, 0 };
+        img_t *m; whfn wh;
+        uint8_t *b, *unit = (uint8_t *)VirtualAlloc(NULL, 0x1000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        uint8_t *task = (uint8_t *)VirtualAlloc(NULL, 0x1000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        uint8_t *pa = (uint8_t *)VirtualAlloc(NULL, 0x1000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE), *pb = pa + 0x800;
+        uintptr_t *pl = (uintptr_t *)VirtualAlloc(NULL, 0x1000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        int32_t *ra = (int32_t *)VirtualAlloc(NULL, 0x1000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE), *rb = ra + 64;
+        o.goods = 1;
+        m = build_image(&o);
+        wh = (whfn)(void *)(m->text + m->wh_ent);
+        b = mk_building(m, 18, NULL);
+        ra[0] = 17; ra[1] = 3; rb[0] = 16; rb[1] = 2;
+        *(int32_t **)(pa + 0x3A8) = ra; *(int32_t *)(pa + 0x3B0) = 1; *(int32_t *)(pa + 0x3B4) = 4;
+        *(int32_t **)(pb + 0x3A8) = rb; *(int32_t *)(pb + 0x3B0) = 1; *(int32_t *)(pb + 0x3B4) = 4;
+        pl[0] = (uintptr_t)pa; pl[1] = (uintptr_t)pb;
+        *(uintptr_t **)(b + 0x308) = pl; *(int32_t *)(b + 0x310) = 2; *(int32_t *)(b + 0x314) = 4;
+        *(uint8_t **)(task + 0x98) = b; *(uint8_t **)(unit + 0x898) = task;   /* the task's building (+98h), the unit's task (+898h) */
+        *(int32_t *)(task + 0x90) = 0xD8; *(uint8_t **)(task + 0x10) = m->text + m->wh_ret;
+        start("H2: WORKHIT, the work hit's goods places counted before and at its own recount", m, NULL, NULL, NULL);
+        check(status_line("WORKHIT off calls=0 d8=0 nobld=0 matched=0 changed=0 unchanged=0 unmatched=0 other=0 faults=0 bad=0", 0), "WORKHIT available (the work hit and its recount call found once each), off");
+        g_wh_edit = 1; g_rc_calls = 0;
+        wh(unit, NULL, NULL, 0);
+        check(g_rc_calls == 1 && ra[1] == 2, "(setup) off: the work hit runs whole (its take of the place, its recount)");
+        cmd("GOODS ON"); cmd("WORKHIT ON"); cmd("STATUS");
+        check(status_line("WORKHIT count ", 0) && m->text[m->wh_ent] == 0xE9 && m->text[m->wh_ent + 5] == 0x90 && m->text[m->wh_ent + 6] == 0x90
+              && memcmp(m->text + m->wh_ent + 7, m->snapshot + m->wh_ent + 7, 64) == 0, "WORKHIT ON: jmp + 2 nops at the entry, the rest untouched; the line says count, never on (the host's off rule)");
+        wh(unit, NULL, NULL, 0); cmd("STATUS");
+        check(g_rc_calls == 2 && ra[1] == 1 && status_has("calls=1 d8=1 nobld=0 matched=1 changed=1 unchanged=0 ") && status_has(" 18/1/1x1"),
+              "a D8h hit that takes from a place: the places changed before its recount, counted (type 18, d8, changed)");
+        g_wh_edit = 0; wh(unit, NULL, NULL, 0); cmd("STATUS");
+        check(g_rc_calls == 3 && status_has("matched=2 changed=1 unchanged=1 ") && status_has(" 18/1/0x1"), "a hit that leaves the places: unchanged");
+        *(int32_t *)(task + 0x90) = 0x10; g_wh_edit = 2; wh(unit, NULL, NULL, 0); cmd("STATUS");
+        check(pl[0] == (uintptr_t)pb && status_has("calls=3 d8=2 ") && status_has(" 18/0/1x1"), "another task (10h) that swaps two places' lists: changed, not D8h (the hash takes the place's index)");
+        g_rc_calls = 0; mod_write(m, b, 17, 1); cmd("STATUS");
+        check(g_rc_calls == 1 && status_has("matched=3 "), "a recount from elsewhere (the mod's own write): not the work hit's, nothing paired");
+        cmd("WORKHIT MAYBE"); cmd("STATUS");
+        check(status_has("bad=1"), "an unknown word: refused, counted");
+        cmd("WORKHIT OFF"); cmd("STATUS");
+        check(status_line("WORKHIT off ", 0) && memcmp(m->text + m->wh_ent, m->snapshot + m->wh_ent, 64) == 0, "OFF: the entry's bytes back");
+        wh(unit, NULL, NULL, 0); cmd("STATUS");
+        check(status_has("calls=3 "), "off: the work hit runs, nothing counted");
+        cmd("WORKHIT ON"); cmd("ALLOFF"); cmd("STATUS");
+        check(status_line("WORKHIT off ", 0) && memcmp(m->text, m->snapshot, TEXT_SIZE) == 0, "ALLOFF takes WORKHIT out (and GOODS): .text byte-identical");
+    }
+    {   /* an image without the work hit: WORKHIT unavailable, its command refused */
+        opts_t o = { 1, 0, 0, 0, 0, 0, 0, 0 };
+        img_t *m = build_image(&o);
+        start("H3: WORKHIT unavailable without the work hit", m, NULL, NULL, NULL);
+        check(status_line("WORKHIT unavailable WORKHIT signature has 0 hits (need exactly 1)", 0), "WORKHIT unavailable in a module without the work hit");
+        cmd("WORKHIT ON"); cmd("STATUS");
+        check(status_line("WORKHIT unavailable ", 0), "WORKHIT ON refused there");
     }
 
     /* ======================================================== I: GOODS when addToInventory does not call recountStorage */
@@ -4323,6 +4655,138 @@ int main(void)
             pace((void *)0x1234, 79);
             check(g_pc_id == 79 && *fb == 0.5f, "and the rule runs as the game's own");
         }
+        {   /* lane 82, task 82d: RALLYST, a squad's rally status (+369h) set from -> to through the squad lookup that MEN
+             * found (MV.p_find: the test's lookup returns g_pc_squad); only that byte; refusals write nothing */
+            opts_t o = { 1 };
+            img_t *m;
+            static uint8_t sq[0x410], before[0x410];
+            static __declspec(align(16)) uint8_t rcomp[0x1000], rnovt[0x1000];
+            unsigned long long rc = (unsigned long long)(uintptr_t)rcomp;
+            uint8_t *ro;
+            o.known = 1; o.men = 1; o.pace = 1;
+            m = build_image(&o);
+            memset(rcomp, 0, sizeof(rcomp)); *(uint64_t *)rcomp = (uint64_t)(uintptr_t)(m->base + DATA_RVA);
+            memset(rnovt, 0, sizeof(rnovt)); *(uint64_t *)rnovt = 0x123ull;
+            memset(sq, 0, sizeof(sq));
+            *(int32_t *)(sq + 0x64) = 31; sq[0x369] = 1; *(int32_t *)(sq + 0x20) = 6; *(int32_t *)(sq + 0x350) = 6; *(int32_t *)(sq + 0x360) = 5;
+            sq[0x368] = 0; sq[0x36A] = 0x5A; sq[0x36B] = 0;
+            start("V1r: RALLYST, a squad's rally status set through the squad lookup (known build)", m, NULL, NULL, NULL);
+            check(status_line("MEN idle", 1) && status_has(" pace=out "), "MEN idle, the squad lookup found (the pace rule's)");
+            g_pc_squad = sq; memcpy(before, sq, sizeof(sq));
+            cmd("RALLYST r1 %llu 31 1 2", rc);
+            check(reply_is("R r1 RALLYST ok was=1 now=2 n=6 eq=5 as=6") && sq[0x369] == 2, "RALLYST 1 -> 2: written, answered with the record's counts");
+            before[0x369] = 2;
+            check(memcmp(before, sq, sizeof(sq)) == 0, "nothing but the status byte changed in the record (0x410 bytes compared)");
+            cmd("RALLYST r2 %llu 31 2 1", rc);
+            check(reply_is("R r2 RALLYST ok was=2 now=1") && sq[0x369] == 1, "RALLYST 2 -> 1 (the friend's own early 2 set back to the host's 1)");
+            cmd("RALLYST r3 %llu 31 2 1", rc);
+            check(reply_is("R r3 RALLYST refused status is 1, not 2 (n=6 eq=5 as=6)") && sq[0x369] == 1, "the byte now is not 'from': refused, nothing written");
+            sq[0x369] = 0;
+            cmd("RALLYST r4 %llu 31 1 2", rc);
+            check(reply_is("R r4 RALLYST refused status is 0, not 1") && sq[0x369] == 0, "a unit at home (0): refused, it stays 0");
+            /* (task 82o, 0.9.41) 0 -> 2: only the byte 0, men > 0, men = equipped, equipped < 5 */
+            check(status_line("RALLYST0 available", 1), "the status line RALLYST0 (the Lua side's capability)");
+            cmd("RALLYST z1 %llu 31 0 2", rc);
+            check(reply_is("R z1 RALLYST refused 0 -> 2 only for a unit under 5 whose men equal its equipped list (n=6 eq=5 as=6)") && sq[0x369] == 0, "0 -> 2, men 6 against 5 equipped: refused");
+            *(int32_t *)(sq + 0x20) = 5; *(int32_t *)(sq + 0x360) = 5;
+            cmd("RALLYST z2 %llu 31 0 2", rc);
+            check(reply_is("R z2 RALLYST refused 0 -> 2 only for a unit under 5") && sq[0x369] == 0, "0 -> 2, 5 men of 5 equipped (the game sets 1 for such a unit): refused");
+            *(int32_t *)(sq + 0x20) = 2; *(int32_t *)(sq + 0x360) = 3;
+            cmd("RALLYST z3 %llu 31 0 2", rc);
+            check(reply_is("R z3 RALLYST refused 0 -> 2 only for a unit under 5 whose men equal its equipped list (n=2 eq=3") && sq[0x369] == 0, "0 -> 2, 2 men of 3: refused");
+            *(int32_t *)(sq + 0x20) = 0; *(int32_t *)(sq + 0x360) = 0;
+            cmd("RALLYST z4 %llu 31 0 2", rc);
+            check(reply_is("R z4 RALLYST refused 0 -> 2 only for a unit under 5") && sq[0x369] == 0, "0 -> 2, no man: refused");
+            *(int32_t *)(sq + 0x20) = 3; *(int32_t *)(sq + 0x360) = 3;
+            cmd("RALLYST z5 %llu 31 0 1", rc);
+            check(reply_is("R z5 RALLYST refused from and to must be 1 or 2 and differ") && sq[0x369] == 0, "0 -> 1: refused");
+            cmd("RALLYST z6 %llu 31 2 0", rc);
+            check(reply_is("R z6 RALLYST refused from and to must be 1 or 2 and differ") && sq[0x369] == 0, "2 -> 0: refused");
+            cmd("RALLYST z7 %llu 31 1 0", rc);
+            check(reply_is("R z7 RALLYST refused from and to must be 1 or 2 and differ") && sq[0x369] == 0, "1 -> 0: refused");
+            memcpy(before, sq, sizeof(sq));
+            cmd("RALLYST z8 %llu 31 0 2", rc);
+            check(reply_is("R z8 RALLYST ok was=0 now=2 n=3 eq=3 as=6") && sq[0x369] == 2, "0 -> 2, 3 men of 3 equipped: written");
+            before[0x369] = 2;
+            check(memcmp(before, sq, sizeof(sq)) == 0, "nothing but the status byte changed in the record");
+            cmd("RALLYST z9 %llu 31 0 2", rc);
+            check(reply_is("R z9 RALLYST refused status is 2, not 0") && sq[0x369] == 2, "0 -> 2 asked of a unit at 2: refused");
+            *(int32_t *)(sq + 0x20) = 6; *(int32_t *)(sq + 0x360) = 5;
+            sq[0x369] = 1;
+            cmd("RALLYST r5 %llu 31 1 0", rc);
+            check(reply_is("R r5 RALLYST refused from and to must be 1 or 2 and differ") && sq[0x369] == 1, "to 0 (a send-home): refused");
+            cmd("RALLYST r6 %llu 31 1 3", rc);
+            check(reply_is("R r6 RALLYST refused from and to must be 1 or 2 and differ") && sq[0x369] == 1, "to 3: refused");
+            cmd("RALLYST r7 %llu 31 1 1", rc);
+            check(reply_is("R r7 RALLYST refused from and to must be 1 or 2 and differ") && sq[0x369] == 1, "from = to: refused");
+            cmd("RALLYST r8 %llu 32 1 2", rc);
+            check(reply_is("R r8 RALLYST refused the record's own id 31 is not the handle 32") && sq[0x369] == 1, "the record found is not the handle's: refused");
+            g_pc_squad = NULL;
+            cmd("RALLYST r9 %llu 31 1 2", rc);
+            check(reply_is("R r9 RALLYST refused no squad 31 in this component"), "the lookup finds no record: refused");
+            g_pc_squad = sq;
+            cmd("RALLYST r10 %llu 0 1 2", rc);
+            check(reply_is("R r10 RALLYST refused needs <token>") && sq[0x369] == 1, "handle 0: refused");
+            cmd("RALLYST r11 %llu 31 1 2", (unsigned long long)(uintptr_t)rnovt);
+            check(reply_is("R r11 RALLYST refused object at ") && sq[0x369] == 1, "a component with no vtable in the module: refused");
+            cmd("RALLYST r12 %llu 31", rc);
+            check(reply_is("R r12 RALLYST refused needs <token>"), "too few words: refused");
+            cmd("RALLYST r13 %llu 31 ?", rc);
+            check(reply_is("R r13 RALLYST ok rs=1 n=6 eq=5 as=6 id=31 day=0") && sq[0x369] == 1, "the read form: the status, counts and stamp, nothing written");
+            /* (task 82j) the day form: Squad.ralliedOnDay (+344h, int32) from -> to, the host's stamp on a friend */
+            *(int32_t *)(sq + 0x344) = 295; memcpy(before, sq, sizeof(sq));
+            cmd("RALLYST d1 %llu 31 day 295 296", rc);
+            check(reply_is("R d1 RALLYST ok day was=295 now=296 rs=1") && *(int32_t *)(sq + 0x344) == 296, "the day form: the stamp 295 -> 296 written, answered with the status");
+            *(int32_t *)(before + 0x344) = 296;
+            check(memcmp(before, sq, sizeof(sq)) == 0, "nothing but the stamp's 4 bytes changed in the record (0x410 bytes compared)");
+            cmd("RALLYST d2 %llu 31 day 295 297", rc);
+            check(reply_is("R d2 RALLYST refused day is 296, not 295 (rs=1)") && *(int32_t *)(sq + 0x344) == 296, "the stamp now is not 'from': refused, nothing written");
+            cmd("RALLYST d3 %llu 31 day 296 296", rc);
+            check(reply_is("R d3 RALLYST refused day: from and to must be 0 to 1000000 and differ") && *(int32_t *)(sq + 0x344) == 296, "from = to: refused");
+            cmd("RALLYST d4 %llu 31 day 296 -1", rc);
+            check(reply_is("R d4 RALLYST refused day: from and to must be 0 to 1000000 and differ") && *(int32_t *)(sq + 0x344) == 296, "a negative day: refused");
+            cmd("RALLYST d5 %llu 31 day 296 1000001", rc);
+            check(reply_is("R d5 RALLYST refused day: from and to must be 0 to 1000000 and differ") && *(int32_t *)(sq + 0x344) == 296, "a day past 1000000: refused");
+            cmd("RALLYST d6 %llu 31 day 296", rc);
+            check(reply_is("R d6 RALLYST refused from and to must be 1 or 2 and differ") && *(int32_t *)(sq + 0x344) == 296 && sq[0x369] == 1, "the day form with one number: read as the status form, refused");
+            cmd("RALLYST d7 %llu 32 day 296 297", rc);
+            check(reply_is("R d7 RALLYST refused the record's own id 31 is not the handle 32") && *(int32_t *)(sq + 0x344) == 296, "the record found is not the handle's: refused");
+            sq[0x369] = 0; cmd("RALLYST d8 %llu 31 day 296 297", rc);
+            check(reply_is("R d8 RALLYST ok day was=296 now=297 rs=0") && *(int32_t *)(sq + 0x344) == 297, "a unit at home: its stamp is written too (the record's own day, not its status)");
+            sq[0x369] = 1; cmd("RALLYST d9 %llu 31 ?", rc);
+            check(reply_is("R d9 RALLYST ok rs=1 n=6 eq=5 as=6 id=31 day=297"), "the read form answers the stamp");
+            /* a record the game would not let us write (a read-only page): the fault is caught, RALLYST off for the session */
+            ro = (uint8_t *)VirtualAlloc(NULL, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+            if (ro) {
+                DWORD op;
+                memcpy(ro, sq, sizeof(sq)); VirtualProtect(ro, 0x1000, PAGE_READONLY, &op);
+                g_pc_squad = ro;
+                cmd("RALLYST r14 %llu 31 1 2", rc);
+                check(reply_is("R r14 RALLYST exception C0000005") && ro[0x369] == 1, "a write that faults: caught, answered, the byte unchanged");
+                g_pc_squad = sq;
+                cmd("RALLYST r15 %llu 31 1 2", rc);
+                check(reply_is("R r15 RALLYST refused unavailable (exception C0000005 in an earlier call)") && sq[0x369] == 1, "after a fault RALLYST stays off for the session");
+                VirtualFree(ro, 0, MEM_RELEASE);
+            } else check(0, "VirtualAlloc for the read-only record");
+            g_pc_squad = NULL;
+        }
+        {   /* RALLYST without the squad lookup (the pace rule's second call reaches another routine) and on another build */
+            opts_t o = { 1 };
+            img_t *m;
+            static __declspec(align(16)) uint8_t rcomp2[0x1000];
+            o.known = 1; o.men = 1; o.pace = 2;
+            m = build_image(&o);
+            memset(rcomp2, 0, sizeof(rcomp2)); *(uint64_t *)rcomp2 = (uint64_t)(uintptr_t)(m->base + DATA_RVA);
+            start("V1s: RALLYST without the squad lookup", m, NULL, NULL, NULL);
+            cmd("RALLYST r1 %llu 31 1 2", (unsigned long long)(uintptr_t)rcomp2);
+            check(reply_is("R r1 RALLYST refused unavailable (the squad lookup was not found: "), "no lookup: refused unavailable");
+            o.known = 0; o.pace = 1;
+            m = build_image(&o);
+            *(uint64_t *)rcomp2 = (uint64_t)(uintptr_t)(m->base + DATA_RVA);
+            start("V1t: RALLYST on another game build", m, NULL, NULL, NULL);
+            cmd("RALLYST r1 %llu 31 1 2", (unsigned long long)(uintptr_t)rcomp2);
+            check(reply_is("R r1 RALLYST refused unavailable (not the known build"), "another build: refused unavailable");
+        }
         {
             opts_t o = { 1 };
             img_t *m;
@@ -4537,6 +5001,55 @@ int main(void)
                       "lane 47: table 1: counts as fields, then the uint8 list (3, 7), then goods 17x5, 18x9, then 2x40");
             }
             cmd("SNAP TABLE 1 OFF");
+        }
+        {   /* lane 87, round 4 (0.9.30): the field kind w, the goods places' hash. ob[1] a building whose list at +500h
+             * holds three places: ob[2] and ob[3] (alive, each with a goods list at +3A8h) and a stray one the array does
+             * not hold. The answer's entry: number, place, version, then the two fields (an int and the hash). */
+            uint8_t *stray = (uint8_t *)VirtualAlloc(NULL, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+            uintptr_t *places = (uintptr_t *)VirtualAlloc(NULL, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+            int32_t *l2 = (int32_t *)VirtualAlloc(NULL, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE), *l3 = l2 + 64;
+            int64_t h0, h1, h2, h3, h4; uint32_t ver0, ver1;
+            #define W_ENTRY(hv, vv) do { const uint8_t *b_ = (const uint8_t *)read_file(outp); uint32_t c_; memcpy(&c_, b_ + 28, 4);                 vv = 0; hv = 0; if (c_ >= 1) { memcpy(&vv, b_ + 36 + 16, 4); memcpy(&hv, b_ + 36 + 20 + 8, 8); } } while (0)
+            *(int32_t *)(stray + 0x0C) = 40;                                 /* a number the array has no entry for */
+            *(uint8_t **)(items + (size_t)12 * 24) = ob[2]; *(uint8_t **)(items + (size_t)13 * 24) = NULL;
+            *(int32_t *)(ob[3] + 0x0C) = 13; *(uint8_t **)(ob[3] + 0x10) = cls; *(uint8_t **)(items + (size_t)13 * 24) = ob[3];
+            l2[0] = 17; l2[1] = 3; l3[0] = 18; l3[1] = 5; l3[6] = 16; l3[7] = 1;   /* 24-byte records: type, amount */
+            *(int32_t **)(ob[2] + 0x3A8) = l2; *(int32_t *)(ob[2] + 0x3B0) = 1; *(int32_t *)(ob[2] + 0x3B4) = 4;
+            *(int32_t **)(ob[3] + 0x3A8) = l3; *(int32_t *)(ob[3] + 0x3B0) = 2; *(int32_t *)(ob[3] + 0x3B4) = 4;
+            places[0] = (uintptr_t)ob[2]; places[1] = (uintptr_t)ob[3]; places[2] = (uintptr_t)stray;
+            *(uintptr_t **)(ob[1] + 0x500) = places; *(int32_t *)(ob[1] + 0x508) = 3; *(int32_t *)(ob[1] + 0x50C) = 8;
+            list[0] = (uintptr_t)ob[1]; *(int32_t *)(ob[0] + 0x108) = 1;
+            cmd("SNAP TABLE 0 %IX 100 i200,w500:3A8", (uintptr_t)ob[0]);
+            W_ENTRY(h0, ver0);
+            check(h0 != 0 && h0 != INT64_MIN && ver0 == 1, "lane 87: field w: the building's entry with its places' hash (a place the array does not hold marks it, the entry stays)");
+            g_tick(NULL); g_snap(NULL); cmd("STATUS");
+            {   unsigned long long w0 = snap_num("writes=");
+                g_tick(NULL); g_snap(NULL); cmd("STATUS");
+                check(snap_num("writes=") == w0, "lane 87: the places unchanged: no answer (the same hash)"); }
+            l3[1] = 4; g_tick(NULL); g_snap(NULL);                           /* an amount in a place's list: the work hit's take */
+            W_ENTRY(h1, ver1);
+            check(h1 != h0 && ver1 == 2, "lane 87: an amount of one place's list changed (the Inventory not): the hash moves, the version too");
+            places[0] = (uintptr_t)ob[3]; places[1] = (uintptr_t)ob[2];      /* the places swapped: the same lists, other places */
+            g_tick(NULL); g_snap(NULL); W_ENTRY(h2, ver1);
+            check(h2 != h1 && ver1 == 3, "lane 87: two places' lists swapped (proximityAction's swap): the hash moves (it takes the place's index)");
+            places[0] = (uintptr_t)ob[2]; places[1] = (uintptr_t)ob[3];
+            g_tick(NULL); g_snap(NULL); W_ENTRY(h3, ver1);
+            check(h3 == h1, "lane 87: swapped back: the hash of before (it is the lists' content, not a counter)");
+            *(int32_t *)(ob[3] + 0x3B0) = 9;                                 /* a place's list count above its room: a mark, the entry stays */
+            g_tick(NULL); g_snap(NULL); W_ENTRY(h4, ver1);
+            {   const uint8_t *b_ = (const uint8_t *)read_file(outp); uint32_t c_, g_; memcpy(&c_, b_ + 24, 4); memcpy(&g_, b_ + 32, 4);
+                check(h4 != h3 && h4 != INT64_MIN && c_ == 1 && g_ == 0, "lane 87: a place's list out of bounds: the hash marks it; the building is not dropped (1 entry, none gone)"); }
+            *(int32_t *)(ob[3] + 0x3B0) = 2;
+            *(int32_t *)(ob[1] + 0x508) = 9;                                 /* the building's own place list out of bounds */
+            g_tick(NULL); g_snap(NULL); W_ENTRY(h4, ver1);
+            {   const uint8_t *b_ = (const uint8_t *)read_file(outp); uint32_t c_; memcpy(&c_, b_ + 24, 4);
+                check(h4 == 0x7FF0000000000001ll && c_ == 1, "lane 87: the building's place list out of bounds: the field's mark (PL_BADLIST), the entry stays"); }
+            *(int32_t *)(ob[1] + 0x508) = 3;
+            {   unsigned long long r0; cmd("STATUS"); r0 = snap_num("refused=");
+                cmd("SNAP TABLE 0 %IX 100 i200,w500:0", (uintptr_t)ob[0]); cmd("STATUS");
+                check(snap_num("refused=") == r0 + 1, "lane 87: w with a list offset 0: the table refused (bad field list)"); }
+            cmd("SNAP TABLE 0 OFF");
+            #undef W_ENTRY
         }
         cmd("SNAP OFF"); cmd("STATUS");
         check(status_line("SNAP off", 0), "lane 47: SNAP OFF");
@@ -5931,7 +6444,7 @@ int main(void)
             char setl[64];
             memset(unit, 0, sizeof(unit)); memset(other, 0, sizeof(other));
             *(int32_t *)(unit + 0x948) = 218; *(int32_t *)(other + 0x948) = 218;
-            check(status_line("KEEPCART off skip=off sites=1 listed=0 calls=0 cart=0 skipped=0 other=0 faults=0 bad=0", 0), "KEEPCART available (UNEQALL once, the partner's call found; the guide's two not in this image), off");
+            check(status_line("KEEPCART off skip=off sites=1 listed=0 calls=0 cart=0 skipped=0 would=0 other=0 faults=0 bad=0", 0), "KEEPCART available (UNEQALL once, the partner's call found; the guide's two not in this image), off");
             ua(unit); wr(unit, buf);
             check(*(int32_t *)(unit + 0x10) == 2, "off: unequipAllTools runs (called directly and from the partner's site)");
             cmd("KEEPCART SKIP ON"); cmd("STATUS");
@@ -5942,9 +6455,14 @@ int main(void)
             _snprintf(setl, sizeof(setl), "%X/1x1", (unsigned)(TEXT_RVA + m->kc_conv + 8));
             check(status_has(setl), "KCSEEN names the partner's return address, holding the cart");
             _snprintf(setl, sizeof(setl), "KEEPCART SET %llX", (unsigned long long)(uintptr_t)unit);
-            cmd(setl); cmd("KEEPCART SKIP ON");
+            cmd(setl);
+            wr(unit, buf); cmd("STATUS");
+            check(*(int32_t *)(unit + 0x10) == 5 && status_has("would=1 ") && status_has("skipped=0 "), "count mode: a listed carrier from the partner's site runs, counted as would=1 (the per-event proof)");
+            *(int32_t *)(unit + 0x10) = 4;
+            cmd("KEEPCART SKIP ON");
             wr(unit, buf); cmd("STATUS");
             check(*(int32_t *)(unit + 0x10) == 4 && status_line("KEEPCART on ", 0) && status_has("listed=1 ") && status_has("skipped=1 "), "SKIP ON: the listed carrier's call from the partner's site returns at once (skipped)");
+            check(status_has("KCLOG ") && status_has("/W") && status_has("/S"), "KCLOG lists the would-skip and the skipped call (per-event line)");
             ua(unit);
             check(*(int32_t *)(unit + 0x10) == 5, "... a call from anywhere else (the job chooser's, a direct one) still runs");
             wr(other, buf);
@@ -5960,6 +6478,675 @@ int main(void)
             check(status_line("KEEPCART off ", 0) && memcmp(m->text, m->snapshot, TEXT_SIZE) == 0, "OFF: the entry's bytes back");
             cmd(setl); cmd("KEEPCART ON"); cmd("ALLOFF"); cmd("STATUS");
             check(status_line("KEEPCART off ", 0) && status_has("listed=0 ") && memcmp(m->text, m->snapshot, TEXT_SIZE) == 0, "ALLOFF takes KEEPCART out and empties the list");
+        }
+        /* lane 88, round 16: UNEQSEEN (count only at unequip) */
+        {
+            typedef void (*uqfn)(void *unit, int slot);
+            static __declspec(align(16)) uint8_t ox[0x1000], plain[0x1000];
+            uqfn uq = (uqfn)(void *)(m->text + m->uq_ent);
+            memset(ox, 0, sizeof(ox)); memset(plain, 0, sizeof(plain));
+            *(int32_t *)(ox + 0x950) = 345;
+            check(status_line("UNEQSEEN off calls=0 carts=0 faults=0 bad=0", 0), "UNEQSEEN available (UNEQUIP once), off");
+            uq(ox, 1);
+            check(*(int32_t *)(ox + 0x10) == 1 && status_line("UNEQSEEN off calls=0", 0), "off: unequip runs, nothing counted");
+            cmd("UNEQSEEN ON"); uq(ox, 1); uq(plain, 2); cmd("STATUS");
+            check(*(int32_t *)(ox + 0x10) == 2 && *(int32_t *)(plain + 0x10) == 1 && m->text[m->uq_ent] == 0xE9 && m->text[m->uq_ent + 5] == 0x90
+                  && status_line("UNEQSEEN count calls=2 carts=1 faults=0", 0), "ON: both calls run (count only), the one on a timber cart counted; the line says count, never on");
+            check(status_has("/1/0/345x1") && status_has("UQLOG ") && status_has("/1/0/345"), "UQSEEN and UQLOG name the slot and the two ids");
+            cmd("UNEQSEEN MAYBE"); cmd("STATUS");
+            check(status_has("bad=1"), "an unknown word: refused, counted");
+            cmd("UNEQSEEN OFF"); cmd("STATUS");
+            check(status_line("UNEQSEEN off ", 0) && memcmp(m->text, m->snapshot, TEXT_SIZE) == 0, "OFF: the entry's bytes back");
+            cmd("UNEQSEEN ON"); cmd("ALLOFF"); cmd("STATUS");
+            check(status_line("UNEQSEEN off ", 0) && memcmp(m->text, m->snapshot, TEXT_SIZE) == 0, "ALLOFF takes UNEQSEEN out");
+        }
+        /* lane 88, round 16: RETKEEP (the ox keeps its timber cart at its own newTask_returnCart with no owner) */
+        {
+            typedef void (*rkfn)(void *unit);
+            static __declspec(align(16)) uint8_t ox[0x1000], owned[0x1000];
+            rkfn rc = (rkfn)(void *)(m->text + m->rk_ent);
+            rkfn ws = (rkfn)(void *)(m->text + m->rk_wrap);
+            char setl[64];
+            memset(ox, 0, sizeof(ox)); memset(owned, 0, sizeof(owned));
+            *(int32_t *)(ox + 0x948) = 345; *(int32_t *)(owned + 0x948) = 345; *(uint64_t *)(owned + 0xCC0) = 0x1234;
+            check(status_line("RETKEEP off skip=off site=found listed=0 calls=0 carts=0 skipped=0 faults=0 bad=0", 0), "RETKEEP available (RETCART once, the ox's call found), off");
+            ws(ox); check(*(int32_t *)(ox + 0x10) == 1, "off: the ox's call runs the routine");
+            cmd("RETKEEP ON"); ws(ox); rc(ox); ws(owned); cmd("STATUS");
+            check(*(int32_t *)(ox + 0x10) == 3 && *(int32_t *)(owned + 0x10) == 1 && m->text[m->rk_ent] == 0xE9 && status_line("RETKEEP count ", 0) && status_has("calls=3 carts=2 skipped=0 "),
+                  "ON (count only): every call runs; the two with a cart and no owner counted (not the owned one)");
+            _snprintf(setl, sizeof(setl), "RETKEEP SET %llX", (unsigned long long)(uintptr_t)ox);
+            cmd(setl); cmd("RETKEEP SKIP ON"); ws(ox); rc(ox); ws(owned); cmd("STATUS");
+            check(*(int32_t *)(ox + 0x10) == 4 && *(int32_t *)(owned + 0x10) == 2 && status_line("RETKEEP on ", 0) && status_has("skipped=1 "),
+                  "SKIP ON: the listed ox from the ox's call returns at once; a direct call and an ox with an owner run");
+            check(status_has("RKLOG ") && status_has("RKSEEN "), "RKSEEN and RKLOG lines");
+            *(int32_t *)(ox + 0x948) = 218; ws(ox);
+            check(*(int32_t *)(ox + 0x10) == 5, "... a hand cart (218) at the ox's call is not skipped");
+            *(int32_t *)(ox + 0x948) = 345;
+            cmd("RETKEEP SET -"); ws(ox); check(*(int32_t *)(ox + 0x10) == 6, "SET -: not listed, runs");
+            cmd("RETKEEP SET zz"); cmd("RETKEEP MAYBE"); cmd("STATUS"); check(status_has("bad=2"), "bad words refused, counted");
+            /* lane 88, round 18 (0.9.32): SKIP2, assignFamily's call on a listed hand-cart carrier with no owner */
+            {
+                static __declspec(align(16)) uint8_t hc[0x1000], hc2[0x1000];
+                rkfn fs = (rkfn)(void *)(m->text + m->rk_fwrap);
+                char set2[96];
+                memset(hc, 0, sizeof(hc)); memset(hc2, 0, sizeof(hc2));
+                *(int32_t *)(hc + 0x948) = 218; *(int32_t *)(hc2 + 0x948) = 218;
+                _snprintf(set2, sizeof(set2), "RETKEEP SET %llX,%llX", (unsigned long long)(uintptr_t)ox, (unsigned long long)(uintptr_t)hc);
+                cmd(set2); cmd("STATUS");
+                check(status_has("skip2=off site2=found skipped2=0"), "SKIP2: the family-move site found, off");
+                fs(hc); check(*(int32_t *)(hc + 0x10) == 1, "SKIP2 off: the family move's call runs");
+                cmd("RETKEEP SKIP2 ON"); fs(hc); fs(hc2); cmd("STATUS");
+                check(*(int32_t *)(hc + 0x10) == 1 && *(int32_t *)(hc2 + 0x10) == 1 && status_has("skip2=on ") && status_has("skipped2=1"),
+                      "SKIP2 ON: the listed carrier holding 218 keeps its cart (skipped); an unlisted one runs");
+                *(uint64_t *)(hc + 0xCC0) = 0x1234; fs(hc); check(*(int32_t *)(hc + 0x10) == 2, "... with an owner building (dropsTo): runs");
+                *(uint64_t *)(hc + 0xCC0) = 0; *(int32_t *)(hc + 0x948) = 345; fs(hc); check(*(int32_t *)(hc + 0x10) == 3, "... another good (345) at the family move: runs");
+                *(int32_t *)(hc + 0x948) = 218; rc(hc); check(*(int32_t *)(hc + 0x10) == 4, "... another site (a direct call): runs");
+                ws(ox); check(*(int32_t *)(ox + 0x10) == 6, "the ox rule unchanged: the listed ox at the ox's call still skipped");
+                cmd("RETKEEP SKIP OFF"); fs(hc); check(*(int32_t *)(hc + 0x10) == 4, "SKIP OFF leaves SKIP2: still skipped");
+                cmd("RETKEEP SKIP2 OFF"); fs(hc); check(*(int32_t *)(hc + 0x10) == 5, "SKIP2 OFF: runs");
+                cmd("RETKEEP SKIP ON");
+            }
+            cmd("RETKEEP OFF"); cmd("STATUS");
+            check(status_line("RETKEEP off ", 0) && memcmp(m->text, m->snapshot, TEXT_SIZE) == 0, "OFF: the entry's bytes back");
+            cmd(setl); cmd("RETKEEP ON"); cmd("ALLOFF"); cmd("STATUS");
+            check(status_line("RETKEEP off ", 0) && status_has("listed=0 ") && memcmp(m->text, m->snapshot, TEXT_SIZE) == 0, "ALLOFF takes RETKEEP out and empties the list");
+        }
+    }
+
+    /* ======================================================== SW: DIESEEN and JOINSEEN, two count-only watches (lane 82, task 82g) */
+    {
+        static __declspec(align(16)) uint8_t unit[0x1000], scratch[0x40];
+        opts_t o = { 1 };
+        img_t *m;
+        typedef void (*die_fn)(void *u);
+        typedef void (*join_fn)(void *u, int32_t squad);
+        die_fn die; join_fn join;
+        uint8_t *sp = scratch;
+        o.known = 1; o.nodeath = 1;
+        m = build_image(&o);
+        die = (die_fn)(void *)(m->text + m->nd_die); join = (join_fn)(void *)(m->text + m->sn_join);
+        memset(unit, 0, sizeof(unit)); memcpy(unit + 0x318, &sp, 8); *(int32_t *)(unit + 0x2B8) = 7; *(uint64_t *)scratch = 5;
+        start("SW1: DIESEEN and JOINSEEN (known build)", m, NULL, L"friend", NULL);
+        check(status_line("DIESEEN off calls=0 refl=0 other=0 faults=0 bad=0 logged=0", 1) && status_line("JOINSEEN off calls=0 kit=0 refl=0 again=0 other=0 faults=0 bad=0 logged=0", 1),
+              "both available (JUSTDIE and JOINSQ once each, their first bytes known), off");
+        die(unit); join(unit, 31);
+        check(unit[0x30C] == 1 && *(int32_t *)(unit + 0x10) == 1 && *(uint64_t *)scratch == 0 && status_line("DIESEEN off calls=0", 0) && status_line("JOINSEEN off calls=0", 0), "off: both routines run, nothing counted");
+        cmd("DIESEEN ON"); cmd("JOINSEEN ON");
+        check(m->text[m->nd_die] == 0xE9 && m->text[m->sn_join] == 0xE9 && bytes_are(m->text + m->nd_die + 5, "48 89 74 24 18") && bytes_are(m->text + m->sn_join + 5, "57 48 83 EC 30"),
+              "ON: each entry's first instruction (5 bytes) is a jmp, the next instruction untouched");
+        unit[0x30C] = 0; *(uint64_t *)scratch = 5; die(unit); join(unit, 31); join(unit, 32); cmd("STATUS");
+        check(unit[0x30C] == 1 && *(int32_t *)(unit + 0x10) == 3 && *(uint64_t *)scratch == 0, "ON: just_die and the join run as before (count only)");
+        check(status_line("DIESEEN count calls=1 refl=1 other=0 faults=0 bad=0", 0) && status_line("JOINSEEN count calls=2 kit=0 refl=0 again=0 other=0 faults=0 bad=0", 0),
+              "the calls counted; the lines say count, never on (a call from outside the game's known sites is refl for just_die)");
+        check(status_has("DSSEEN reflx1") && status_has("/31x1") && status_has("/32x1"), "DSSEEN names the site, JSSEEN the squad of each join");
+        {   const char *lg = read_file(g_log);
+            check(strstr(lg, "DIESEEN death ms=") != NULL && strstr(lg, "squad=7 site=refl") != NULL && strstr(lg, "JOINSEEN join ms=") != NULL && strstr(lg, "squad=31 was=7") != NULL,
+                  "each call in the log at the next tick (unit, squad, site)"); }
+        cmd("DIESEEN MAYBE"); cmd("JOINSEEN"); cmd("STATUS");
+        check(status_has("DIESEEN count calls=1 refl=1 other=0 faults=0 bad=1") && status_has("JOINSEEN count calls=2 kit=0 refl=0 again=0 other=0 faults=0 bad=1"), "bad forms refused, counted");
+        cmd("DIESEEN OFF"); cmd("STATUS");
+        check(status_line("DIESEEN off ", 0) && memcmp(m->text + m->nd_die, m->snapshot + m->nd_die, 8) == 0 && m->text[m->sn_join] == 0xE9, "DIESEEN OFF: its entry's bytes back, JOINSEEN still on");
+        die(unit); cmd("STATUS");
+        check(status_line("DIESEEN off calls=1 ", 0), "off: a death not counted");
+        cmd("DIESEEN ON"); cmd("ALLOFF"); cmd("STATUS");
+        check(status_line("DIESEEN off ", 0) && status_line("JOINSEEN off ", 0) && memcmp(m->text, m->snapshot, TEXT_SIZE) == 0, "ALLOFF takes both out: .text byte-identical");
+        cmd("JOINSEEN ON"); cmd("JOINSEEN ON"); cmd("STATUS");
+        check(status_line("JOINSEEN count ", 0) && m->text[m->sn_join] == 0xE9, "ON again after ALLOFF (the same stub), twice: nothing changes");
+        cmd("JOINSEEN OFF");
+        check(memcmp(m->text, m->snapshot, TEXT_SIZE) == 0, "OFF: .text byte-identical");
+    }
+    {
+        opts_t o = { 1 };
+        img_t *m;
+        o.known = 1;
+        m = build_image(&o);
+        start("SW2: DIESEEN with no just_die in the module", m, NULL, L"friend", NULL);
+        check(status_line("DIESEEN unavailable JUSTDIE signature has 0 hits (need exactly 1)", 1) && status_line("JOINSEEN off ", 0), "DIESEEN unavailable, JOINSEEN available");
+        cmd("DIESEEN ON"); cmd("STATUS");
+        check(memcmp(m->text, m->snapshot, TEXT_SIZE) == 0, "ON refused, nothing written");
+    }
+    {
+        opts_t o = { 1 };
+        img_t *m;
+        o.nodeath = 1;                          /* another game build */
+        m = build_image(&o);
+        start("SW3: DIESEEN and JOINSEEN on another game build", m, NULL, L"friend", NULL);
+        check(status_has("DIESEEN unavailable another game build") && status_has("JOINSEEN unavailable another game build"), "both unavailable on another build");
+    }
+
+    /* ======================================================== SQ: SQJOIN, the kit path's join held while this copy is at the host's count (lane 82, task 82h) */
+    {
+        static __declspec(align(16)) uint8_t unit[0x1000], unit2[0x1000], eng[0x1000], sqc[0x1000], sq[0x410];
+        opts_t o = { 1 };
+        img_t *m;
+        typedef void (*kit_fn)(void *u, int32_t squad);
+        kit_fn kit;
+        uint8_t *ep = eng, *cp = sqc;
+        o.known = 1; o.men = 1; o.pace = 1; o.sqkit = 1;
+        m = build_image(&o);
+        kit = (kit_fn)(void *)(m->text + m->sq_kit);
+        memset(unit, 0, sizeof(unit)); memset(eng, 0, sizeof(eng)); memset(sqc, 0, sizeof(sqc)); memset(sq, 0, sizeof(sq));
+        memcpy(unit + 0x318, &ep, 8); memcpy(eng + 0x2D0, &cp, 8); *(uint64_t *)sqc = (uint64_t)(uintptr_t)(m->base + DATA_RVA);
+        *(int32_t *)(sq + 0x64) = 31; *(int32_t *)(sq + 0x20) = 6; *(int32_t *)(sq + 0x360) = 7;
+        memcpy(unit2, unit, sizeof(unit2));
+        g_pc_squad = sq;
+        start("SQ1: SQJOIN, the kit path's join held while this copy's count is at the host's (known build)", m, NULL, L"friend", NULL);
+        check(status_line("SQJOIN off listed=0 lease=- calls=0 passed=0 held=0 tests=0 stale=0 unlisted=0 nolook=0 other=0 faults=0 bad=0 logged=0", 1) && status_line("SQHELD -", 1),
+              "available (the kit path's call found by its pattern, aimed at JOINSQ; the squad lookup found), off");
+        kit(unit, 31);
+        check(*(int32_t *)(unit + 0x10) == 1 && *(int32_t *)(unit + 0x14) == 1, "off: the man joins, the kit routine goes on");
+        cmd("SQJOIN ON");
+        check(m->text[m->sq_e8] == 0xE8 && memcmp(m->text + m->sq_e8 + 1, m->snapshot + m->sq_e8 + 1, 4) != 0 && memcmp(m->text, m->snapshot, m->sq_e8 + 1) == 0
+              && memcmp(m->text + m->sq_e8 + 5, m->snapshot + m->sq_e8 + 5, TEXT_SIZE - m->sq_e8 - 5) == 0 && status_line("SQJOIN on ", 0),
+              "ON: only the call's rel32 (4 bytes) differs from before; the E8 stays");
+        kit(unit, 31); cmd("STATUS");
+        check(*(int32_t *)(unit + 0x10) == 2 && *(int32_t *)(unit + 0x14) == 2 && status_line("SQJOIN on listed=0 lease=- calls=1 passed=0 held=0 tests=0 stale=0 unlisted=1 ", 0), "no table: the join runs (unlisted)");
+        cmd("SQJOIN SET 31=6,32=3");
+        kit(unit, 31); cmd("STATUS");
+        check(*(int32_t *)(unit + 0x10) == 2 && *(int32_t *)(unit + 0x14) == 3 && status_has("SQJOIN on listed=2 ") && status_has(" held=1 tests=0 "), "6 men here, the host's 6: held; the kit routine goes on (he takes his kit)");
+        kit(unit, 31); cmd("STATUS");
+        {   char want[80]; _snprintf(want, sizeof(want), "SQHELD %llX/31/", (unsigned long long)(uintptr_t)unit);
+            check(*(int32_t *)(unit + 0x10) == 2 && status_has(" held=2 ") && status_has(want) && status_has("/2/6/6"), "held again: one entry in SQHELD, its tries 2, here 6, host 6"); }
+        *(int32_t *)(sq + 0x20) = 5; kit(unit, 31); cmd("STATUS");
+        check(*(int32_t *)(unit + 0x10) == 3 && status_has(" passed=1 held=2 "), "5 men here, the host's 6: the join runs");
+        cmd("SQJOIN SET 31=4"); *(int32_t *)(sq + 0x20) = 7; kit(unit, 31); cmd("STATUS");
+        check(*(int32_t *)(unit + 0x10) == 3 && status_has(" held=3 "), "7 here, the host's 4 (above it): held");
+        cmd("SQJOIN SET 32=1"); kit(unit, 31); cmd("STATUS");
+        check(*(int32_t *)(unit + 0x10) == 4 && status_has(" unlisted=2 "), "a squad not in the table: the join runs");
+        cmd("SQJOIN TEST 31 1"); kit(unit2, 31); kit(unit, 31); cmd("STATUS");
+        check(*(int32_t *)(unit2 + 0x10) == 0 && *(int32_t *)(unit2 + 0x14) == 1 && *(int32_t *)(unit + 0x10) == 5 && status_has(" held=4 tests=1 "), "TEST 31 1: the next join (another man) held whatever the count, the one after runs");
+        cmd("SQJOIN SET 31=9"); *(int32_t *)(sq + 0x64) = 99; kit(unit, 31); *(int32_t *)(sq + 0x64) = 31; cmd("STATUS");
+        check(*(int32_t *)(unit + 0x10) == 6 && status_has(" nolook=1 "), "the record found is not the squad's: not read, the join runs");
+        memset(eng + 0x2D0, 0, 8); kit(unit, 31); memcpy(eng + 0x2D0, &cp, 8); cmd("STATUS");
+        check(*(int32_t *)(unit + 0x10) == 7 && status_has(" nolook=2 "), "no SquadComponent on the engine: the join runs");
+        {   const char *lg = read_file(g_log);
+            check(strstr(lg, "SQJOIN held ms=") != NULL && strstr(lg, "squad=31 here=6 host=6 why=count tries=1") != NULL && strstr(lg, "why=test") != NULL && strstr(lg, "tries=2") == NULL,
+                  "each man's first hold in the log at the tick (here, host, why); a repeat only in SQHELD"); }
+        cmd("SQJOIN SET 31=9"); Sleep(2200); *(int32_t *)(sq + 0x20) = 6; kit(unit, 31); cmd("STATUS");
+        check(*(int32_t *)(unit + 0x10) == 8 && status_has(" stale=1 "), "a table older than 2 s holds nobody");
+        cmd("SQJOIN SET 31"); cmd("SQJOIN SET x=1"); cmd("SQJOIN SET 31=-1"); cmd("SQJOIN TEST 31"); cmd("SQJOIN MAYBE"); cmd("STATUS");
+        check(status_has(" bad=5 ") && status_has("SQJOIN on listed=1 "), "bad forms refused (the table kept), counted");
+        cmd("SQJOIN OFF"); cmd("STATUS");
+        check(memcmp(m->text, m->snapshot, TEXT_SIZE) == 0 && status_line("SQJOIN off listed=0 lease=- ", 0), "OFF: .text byte-identical, the table emptied");
+        kit(unit, 31);
+        check(*(int32_t *)(unit + 0x10) == 9, "off: the join runs");
+        cmd("SQJOIN ON"); cmd("SQJOIN ON"); cmd("SQJOIN SET 31=1"); kit(unit, 31); cmd("STATUS");
+        check(*(int32_t *)(unit + 0x10) == 9 && status_has("SQJOIN on listed=1 "), "ON again (the same stub), twice: held as before");
+        cmd("ALLOFF"); cmd("STATUS");
+        check(memcmp(m->text, m->snapshot, TEXT_SIZE) == 0 && status_line("SQJOIN off listed=0 ", 0), "ALLOFF: .text byte-identical, the table emptied");
+        cmd("JOINSEEN ON"); cmd("SQJOIN ON"); cmd("SQJOIN SET 31=7"); *(int32_t *)(sq + 0x20) = 6; kit(unit, 31); cmd("STATUS");
+        check(*(int32_t *)(unit + 0x10) == 10 && status_line("JOINSEEN count calls=1 kit=0 refl=0 ", 0), "with JOINSEEN on: a passed join reaches the entry's jmp and is counted (the return address is the test's)");
+        cmd("ALLOFF");
+        check(memcmp(m->text, m->snapshot, TEXT_SIZE) == 0, "ALLOFF with both: .text byte-identical");
+        g_pc_squad = NULL;
+    }
+    {
+        opts_t o = { 1 };
+        img_t *m;
+        o.known = 1; o.men = 1; o.pace = 1;
+        m = build_image(&o);
+        start("SQ2: SQJOIN with no kit routine in the module", m, NULL, L"friend", NULL);
+        check(status_line("SQJOIN unavailable the kit path's join call has 0 hits (need exactly 1)", 1), "unavailable: the site not found");
+        cmd("SQJOIN ON"); cmd("STATUS");
+        check(memcmp(m->text, m->snapshot, TEXT_SIZE) == 0, "ON refused, nothing written");
+    }
+    {
+        opts_t o = { 1 };
+        img_t *m;
+        o.known = 1; o.men = 1; o.pace = 1; o.sqkit = 2;
+        m = build_image(&o);
+        start("SQ3: SQJOIN with the kit routine twice", m, NULL, L"friend", NULL);
+        check(status_line("SQJOIN unavailable the kit path's join call has 2 hits (need exactly 1)", 1), "unavailable: two sites");
+    }
+    {
+        opts_t o = { 1 };
+        img_t *m;
+        o.known = 1; o.men = 1; o.pace = 1; o.sqkit = 3;
+        m = build_image(&o);
+        start("SQ4: SQJOIN whose call's rel32 lies across an 8-byte block", m, NULL, L"friend", NULL);
+        check(status_line("SQJOIN unavailable the call's rel32 would cross an 8-byte block", 1), "unavailable: the 4 bytes cannot be written at once");
+    }
+    {
+        opts_t o = { 1 };
+        img_t *m;
+        o.known = 1; o.pace = 1; o.sqkit = 1;
+        m = build_image(&o);
+        start("SQ5: SQJOIN with no squad lookup (no MEN routine)", m, NULL, L"friend", NULL);
+        check(status_has("SQJOIN unavailable the squad lookup was not found"), "unavailable: no lookup to read the count with");
+    }
+    {
+        opts_t o = { 1 };
+        img_t *m;
+        o.men = 1; o.pace = 1; o.sqkit = 1;     /* another game build */
+        m = build_image(&o);
+        start("SQ6: SQJOIN on another game build", m, NULL, L"friend", NULL);
+        check(status_has("SQJOIN unavailable another game build"), "unavailable on another build");
+    }
+
+    /* ======================================================== FA: FATHOLD, a friend's squad step keeps the men's held stamina (lane 82, task 82l) */
+    {
+        static __declspec(align(16)) uint8_t u1[0x1000], u2[0x1000], sqc[0x1000], sq[0x410];
+        static uint8_t *men[2];
+        opts_t o = { 1 };
+        img_t *m;
+        typedef void (*step_fn)(void *comp, int32_t squad, float dt);
+        step_fn step;
+        float fv, a[13]; int k;
+        o.known = 1; o.men = 1; o.pace = 1; o.fathold = 1;
+        m = build_image(&o);
+        step = (step_fn)(void *)(m->text + m->fh_step);
+        memset(u1, 0, sizeof(u1)); memset(u2, 0, sizeof(u2)); memset(sqc, 0, sizeof(sqc)); memset(sq, 0, sizeof(sq));
+        *(uint64_t *)sqc = (uint64_t)(uintptr_t)(m->base + DATA_RVA);
+        fv = 1.0f; memcpy(u1 + 0x928, &fv, 4); memcpy(u2 + 0x928, &fv, 4);
+        men[0] = u1; men[1] = u2;
+        { uint8_t **mp = men; memcpy(sq + 0x18, &mp, 8); }
+        *(int32_t *)(sq + 0x20) = 2; *(int32_t *)(sq + 0x64) = 41;
+        for (k = 0; k < 13; k++) a[k] = 0.5f;
+        memcpy(sq + 0x200, a, sizeof(a));
+        g_pc_squad = sq; g_fh_calls = 0; g_fh_dt = 0;
+#define FH_ST(u) (*(float *)((u) + 0x928))
+#define FH_AV(k) (*(float *)(sq + 0x200 + 4 * (k)))
+        start("FA1: FATHOLD, a listed squad's men keep their stamina through this copy's own squad step (known build)", m, NULL, L"friend", NULL);
+        check(status_line("FATHOLD off listed=0 lease=- calls=0 held=0 put=0 stale=0 unlisted=0 nolook=0 big=0 other=0 nested=0 faults=0 bad=0 avg=0 avgput=0 avgmiss=0 comp=0 avglive=0", 1),
+              "available (the step's call found by its pattern, reaching tickSquadSkills' entry; the squad lookup found), off");
+        step(sqc, 41, 0.5f);
+        check(g_fh_calls == 1 && g_fh_dt == 0.5 && FH_ST(u1) == 0.75f && FH_ST(u2) == 0.75f, "off: the routine drains each man (0.25), dt reaches it as a double");
+        cmd("FATHOLD ON");
+        check(m->text[m->fh_e8] == 0xE8 && memcmp(m->text + m->fh_e8 + 1, m->snapshot + m->fh_e8 + 1, 4) != 0 && memcmp(m->text, m->snapshot, m->fh_e8 + 1) == 0
+              && memcmp(m->text + m->fh_e8 + 5, m->snapshot + m->fh_e8 + 5, TEXT_SIZE - m->fh_e8 - 5) == 0 && status_line("FATHOLD on ", 0),
+              "ON: only the call's rel32 (4 bytes) differs from before; the E8 stays");
+        g_fh_dt = 0; step(sqc, 41, 0.25f); cmd("STATUS");
+        check(g_fh_calls == 2 && g_fh_dt == 0.25 && FH_ST(u1) == 0.5f && FH_ST(u2) == 0.5f && status_line("FATHOLD on listed=0 lease=- calls=1 held=0 put=0 stale=0 unlisted=1 ", 0),
+              "no table: the routine runs through the hook (dt passed as a double), the men drain (unlisted)");
+        cmd("FATHOLD SET 41,42"); step(sqc, 41, 0.5f); cmd("STATUS");
+        check(g_fh_calls == 3 && FH_ST(u1) == 0.5f && FH_ST(u2) == 0.5f && status_has("FATHOLD on listed=2 ") && status_has(" held=1 put=2 "),
+              "listed: the routine ran (its count), each man's stamina back (put 2)");
+        fv = 0.3f; memcpy(u2 + 0x928, &fv, 4); step(sqc, 41, 0.5f); cmd("STATUS");
+        check(g_fh_calls == 4 && FH_ST(u1) == 0.5f && FH_ST(u2) == 0.3f && status_has(" held=2 put=4 "), "each man keeps his own value (the mod's write before the step)");
+        *(int32_t *)(sq + 0x64) = 99; step(sqc, 41, 0.5f); *(int32_t *)(sq + 0x64) = 41; cmd("STATUS");
+        check(FH_ST(u1) == 0.25f && status_has(" nolook=1 "), "the record found is not the squad's: not held, the men drain");
+        fv = 0.5f; memcpy(u1 + 0x928, &fv, 4); memcpy(u2 + 0x928, &fv, 4);
+        *(int32_t *)(sq + 0x20) = 0; step(sqc, 41, 0.5f); *(int32_t *)(sq + 0x20) = 2; cmd("STATUS");
+        check(FH_ST(u1) == 0.5f && status_has(" held=2 put=4 "), "no man in the record: nothing to hold (the routine has nothing to drain)");
+        cmd("FATHOLD SET 42"); step(sqc, 41, 0.5f); cmd("STATUS");
+        check(FH_ST(u1) == 0.25f && status_has(" unlisted=2 "), "a squad not in the table: the men drain");
+        cmd("FATHOLD SET 41"); Sleep(2200); fv = 0.5f; memcpy(u1 + 0x928, &fv, 4); step(sqc, 41, 0.5f); cmd("STATUS");
+        check(FH_ST(u1) == 0.25f && status_has(" stale=1 "), "a table older than 2 s holds nobody");
+        cmd("FATHOLD SET 41,x"); cmd("FATHOLD SET 0"); cmd("FATHOLD MAYBE"); cmd("FATHOLD AVG 41 1 1,2"); cmd("FATHOLD AVG 41 16384 1,2,3,4,5,6,7,8,9,10,11,12,13"); cmd("FATHOLD COMP 0"); cmd("STATUS");
+        check(status_has(" bad=6 ") && status_has("FATHOLD on listed=1 "), "bad forms refused (the table kept), counted");
+        /* AVG: the host's numbers over the record; stamina and morale only with no man in it */
+        cmd("FATHOLD SET 41"); cmd("FATHOLD AVG 41 8191 1,2,3,4,5,6,7,8,9,10,0.875,1.75,13"); cmd("STATUS");
+        check(FH_AV(0) == 1.0f && FH_AV(1) == 2.0f && FH_AV(9) == 10.0f && FH_AV(10) == 0.5f && FH_AV(11) == 0.5f && FH_AV(12) == 13.0f
+              && status_has(" avg=1 avgput=11 ") && status_has(" comp=1"),
+              "AVG with men in the squad: the combat numbers and potential written (11), stamina and morale left to the step");
+        *(int32_t *)(sq + 0x20) = 0; cmd("STATUS");
+        check(FH_AV(10) == 0.875f && FH_AV(11) == 1.75f && status_has(" avgput=13 "), "no man in it: stamina and morale written too (the record the card draws at home)");
+        cmd("STATUS");
+        check(status_has(" avgput=13 "), "equal now: nothing written again");
+        FH_AV(3) = 99.0f; cmd("STATUS");
+        check(FH_AV(3) == 4.0f && status_has(" avgput=14 "), "this copy's own value back to the host's at the next tick");
+        *(int32_t *)(sq + 0x20) = 2;
+        cmd("FATHOLD AVG 41 1 7,2,3,4,5,6,7,8,9,10,0.875,1.75,13"); cmd("STATUS");
+        check(FH_AV(0) == 7.0f && status_has(" avg=1 avgput=15 "), "a new line for the squad replaces its entry (mask 1: att only)");
+        cmd("FATHOLD AVG 41 -"); FH_AV(0) = 3.0f; cmd("STATUS");
+        check(FH_AV(0) == 3.0f && status_has(" avg=0 "), "AVG <h> -: the entry out, nothing written");
+        /* (task 82q, 0.9.42) mask bit 8192: the host's stamina also with men, while the squad is in the SET table and its lease is fresh */
+        FH_AV(10) = 0.5f; FH_AV(11) = 0.5f;
+        cmd("FATHOLD SET 41"); cmd("FATHOLD AVG 41 8191 7,2,3,4,5,6,7,8,9,10,0.625,1.75,13"); cmd("STATUS");
+        check(FH_AV(10) == 0.5f && FH_AV(11) == 0.5f && status_has(" avglive=0"), "men in it, mask 8191: stamina left to the step (0.9.41's meaning)");
+        cmd("FATHOLD AVG 41 16383 7,2,3,4,5,6,7,8,9,10,0.625,1.75,13"); cmd("STATUS");
+        check(FH_AV(10) == 0.625f && FH_AV(11) == 0.5f && status_has(" avglive=1"), "men in it, mask 16383, the squad held and fresh: the host's stamina written, morale left to the step");
+        cmd("STATUS");
+        check(status_has(" avglive=1"), "equal now: not written again");
+        FH_AV(10) = 0.5f; cmd("FATHOLD SET 77"); cmd("STATUS");
+        check(FH_AV(10) == 0.5f && status_has(" avglive=1"), "the squad not in the SET table (another handle there): not written");
+        cmd("FATHOLD SET 41"); cmd("STATUS");
+        check(FH_AV(10) == 0.625f && status_has(" avglive=2"), "in the table again: this copy's own step value back to the host's");
+        FH_AV(10) = 0.5f; Sleep(2200); cmd("STATUS");
+        check(FH_AV(10) == 0.5f && status_has(" avglive=2"), "the table's lease over 2 s old: not written (the step's own average rules)");
+        *(int32_t *)(sq + 0x20) = 0; cmd("STATUS");
+        check(FH_AV(10) == 0.625f && FH_AV(11) == 1.75f && status_has(" avglive=2"), "no man in it, mask 16383: stamina and morale written as before, not counted as live");
+        *(int32_t *)(sq + 0x20) = 2; FH_AV(10) = 0.5f;
+        cmd("FATHOLD OFF"); cmd("FATHOLD ON"); cmd("FATHOLD AVG 41 16383 7,2,3,4,5,6,7,8,9,10,0.625,1.75,13"); cmd("STATUS");
+        check(FH_AV(10) == 0.5f && status_has(" avglive=2"), "after OFF and ON with no SET: not written");
+        cmd("FATHOLD AVG 41 -"); FH_AV(0) = 3.0f; cmd("STATUS");
+        cmd("FATHOLD AVG 41 1 7,2,3,4,5,6,7,8,9,10,0.875,1.75,13"); cmd("FATHOLD AVG 77 1 7,2,3,4,5,6,7,8,9,10,0.875,1.75,13"); cmd("STATUS");
+        check(status_has(" avg=2 ") && status_has(" avgmiss=2 "), "a squad the lookup does not give: counted at each tick (2), not written");
+        cmd("FATHOLD AVG -"); cmd("STATUS");
+        check(status_has(" avg=0 "), "AVG -: all out");
+        cmd("FATHOLD OFF"); cmd("STATUS");
+        check(memcmp(m->text, m->snapshot, TEXT_SIZE) == 0 && status_line("FATHOLD off listed=0 lease=- ", 0) && status_has(" avg=0 "), "OFF: .text byte-identical, both tables emptied");
+        fv = 0.5f; memcpy(u1 + 0x928, &fv, 4); step(sqc, 41, 0.5f);
+        check(FH_ST(u1) == 0.25f, "off: the men drain");
+        cmd("FATHOLD ON"); cmd("FATHOLD ON"); cmd("FATHOLD SET 41"); fv = 0.5f; memcpy(u1 + 0x928, &fv, 4); step(sqc, 41, 0.5f); cmd("STATUS");
+        check(FH_ST(u1) == 0.5f && status_has("FATHOLD on listed=1 "), "ON again (the same stub), twice: held as before");
+        cmd("FATHOLD AVG 41 1 7,2,3,4,5,6,7,8,9,10,0.875,1.75,13"); cmd("ALLOFF"); cmd("STATUS");
+        check(memcmp(m->text, m->snapshot, TEXT_SIZE) == 0 && status_line("FATHOLD off listed=0 ", 0) && status_has(" avg=0 "), "ALLOFF: .text byte-identical, both tables emptied");
+#undef FH_ST
+#undef FH_AV
+        g_pc_squad = NULL;
+    }
+    {
+        opts_t o = { 1 };
+        img_t *m;
+        o.known = 1; o.men = 1; o.pace = 1;
+        m = build_image(&o);
+        start("FA2: FATHOLD with no squad step in the module", m, NULL, L"friend", NULL);
+        check(status_line("FATHOLD unavailable the squad step's call of its skills routine has 0 hits (need exactly 1)", 1), "unavailable: the site not found");
+        cmd("FATHOLD ON"); cmd("STATUS");
+        check(memcmp(m->text, m->snapshot, TEXT_SIZE) == 0, "ON refused, nothing written");
+    }
+    {
+        opts_t o = { 1 };
+        img_t *m;
+        o.known = 1; o.men = 1; o.pace = 1; o.fathold = 2;
+        m = build_image(&o);
+        start("FA3: FATHOLD with the squad step twice", m, NULL, L"friend", NULL);
+        check(status_line("FATHOLD unavailable the squad step's call of its skills routine has 2 hits (need exactly 1)", 1), "unavailable: two sites");
+    }
+    {
+        opts_t o = { 1 };
+        img_t *m;
+        o.known = 1; o.men = 1; o.pace = 1; o.fathold = 3;
+        m = build_image(&o);
+        start("FA4: FATHOLD whose call's rel32 lies across an 8-byte block", m, NULL, L"friend", NULL);
+        check(status_line("FATHOLD unavailable the call's rel32 would cross an 8-byte block", 1), "unavailable: the 4 bytes cannot be written at once");
+    }
+    {
+        opts_t o = { 1 };
+        img_t *m;
+        o.known = 1; o.men = 1; o.pace = 1; o.fathold = 4;
+        m = build_image(&o);
+        start("FA5: FATHOLD whose call reaches another routine", m, NULL, L"friend", NULL);
+        check(status_line("FATHOLD unavailable the squad step's call does not reach a routine with tickSquadSkills' entry", 1), "unavailable: not tickSquadSkills");
+    }
+    {
+        opts_t o = { 1 };
+        img_t *m;
+        o.known = 1; o.pace = 1; o.fathold = 1;
+        m = build_image(&o);
+        start("FA6: FATHOLD with no squad lookup (no MEN routine)", m, NULL, L"friend", NULL);
+        check(status_has("FATHOLD unavailable the squad lookup was not found"), "unavailable: no lookup for the record");
+    }
+    {
+        opts_t o = { 1 };
+        img_t *m;
+        o.men = 1; o.pace = 1; o.fathold = 1;     /* another game build */
+        m = build_image(&o);
+        start("FA7: FATHOLD on another game build", m, NULL, L"friend", NULL);
+        check(status_has("FATHOLD unavailable another game build"), "unavailable on another build");
+    }
+
+    /* ======================================================== FE: FLEEEND, a fleeing squad ends here only when the host's list no longer holds it (lane 82, task 82r) */
+    {
+        static __declspec(align(16)) uint8_t fcomp[0x400], eng[0x100], sq[0x410], own[0x1000];
+        opts_t o = { 1 };
+        img_t *m;
+        typedef void (*flee_fn)(void *comp, int32_t squad, int32_t mode, void *rec);
+        flee_fn flee;
+        uint8_t *ep = eng, *op = own;
+        size_t i; int diff = 0, k;
+        o.known = 1; o.fleeend = 1;
+        m = build_image(&o);
+        flee = (flee_fn)(void *)(m->text + m->fe_fn);
+        memset(fcomp, 0, sizeof(fcomp)); memset(eng, 0, sizeof(eng)); memset(sq, 0, sizeof(sq)); memset(own, 0, sizeof(own));
+        memcpy(fcomp + 0x158, &ep, 8); *(int32_t *)(sq + 0x14C) = 7; *(float *)(sq + 0x3C0) = 1.0f;
+        start("FE1: FLEEEND, a fleeing squad's three ends held while the host's list holds the squad (known build)", m, NULL, L"friend", NULL);
+        check(status_line("FLEEEND off listed=0 lease=- calls=0 held=0/0/0 seen=0/0/0 unlisted=0/0/0 stale=0 other=0 faults=0 bad=0 sets=0 logged=0", 1) && status_line("FEHELD -", 1),
+              "available (the three ends found by one pattern), off");
+        flee(fcomp, 31, 1, sq); flee(fcomp, 31, 2, sq); flee(fcomp, 31, 3, sq);
+        check(*(int32_t *)(eng + 0x10) == 1 && *(int32_t *)(eng + 0x14) == 7 && *(int32_t *)(fcomp + 0x138) == 31 && *(int32_t *)(fcomp + 0x13C) == 1
+              && *(int32_t *)(fcomp + 0x28) == 31 && *(int32_t *)(fcomp + 0x2C) == 1 && *(int32_t *)(fcomp + 0x20) == 1, "off: the three ends run (the company's end, the remove list, the disband and the block after it)");
+        memcpy(fcomp + 0x40, &op, 8); *(int32_t *)(sq + 0x14C) = -1; flee(fcomp, 31, 4, sq); memset(fcomp + 0x40, 0, 8); *(int32_t *)(sq + 0x14C) = 7;
+        check(*(int32_t *)(fcomp + 0x30) == 1 && *(int32_t *)(fcomp + 0x2C) == 1, "off: an owned squad at its target reforms (no end)");
+        cmd("FLEEEND ON");
+        for (i = 0; i < TEXT_SIZE; i++) if (m->text[i] != m->snapshot[i]) {
+            size_t d = i - m->fe_pat;
+            if (!((d >= 0x14 && d <= 0x17) || (d >= 0x32 && d <= 0x35) || (d >= 0xC0 && d <= 0xC4))) diff++;
+        }
+        check(diff == 0 && m->text[m->fe_pat + 0x13] == 0xE8 && m->text[m->fe_pat + 0x31] == 0xE8 && m->text[m->fe_pat + 0xC0] == 0xE9 && m->text[m->fe_pat + 0xC5] == 0xE8
+              && memcmp(m->text + m->fe_pat + 0x14, m->snapshot + m->fe_pat + 0x14, 4) != 0 && memcmp(m->text + m->fe_pat + 0x32, m->snapshot + m->fe_pat + 0x32, 4) != 0
+              && status_line("FLEEEND on ", 0), "ON: only A's and B's rel32 and the five bytes before C's call differ; the calls stay");
+        flee(fcomp, 31, 1, sq); flee(fcomp, 31, 2, sq); flee(fcomp, 31, 3, sq); cmd("STATUS");
+        check(*(int32_t *)(eng + 0x10) == 2 && *(int32_t *)(fcomp + 0x13C) == 2 && *(int32_t *)(fcomp + 0x2C) == 2 && *(int32_t *)(fcomp + 0x20) == 2
+              && status_line("FLEEEND on listed=0 lease=- calls=3 held=0/0/0 seen=0/0/0 unlisted=1/1/1 ", 0), "no table: the three ends run (unlisted)");
+        cmd("FLEEEND SET 31,32");
+        flee(fcomp, 31, 1, sq); flee(fcomp, 31, 2, sq); flee(fcomp, 31, 3, sq); cmd("STATUS");
+        cmd("FLEEEND SET 31,32"); cmd("FLEEEND SET 31,32"); cmd("STATUS");
+        {   const char *lg = read_file(g_log); const char *q = strstr(lg, "command: FLEEEND SET 31,32");
+            check(q != NULL && strstr(q + 10, "command: FLEEEND SET 31,32") == NULL && status_has(" sets=3 "), "the same table again (the lease's renewal) is taken and not a log line"); }
+        check(*(int32_t *)(eng + 0x10) == 2 && *(int32_t *)(fcomp + 0x13C) == 2 && *(int32_t *)(fcomp + 0x2C) == 2 && *(int32_t *)(fcomp + 0x20) == 2
+              && status_has("FLEEEND on listed=2 ") && status_has(" held=1/1/1 "), "the host lists the squad: A, B and C held (no end; C's block after the call skipped too)");
+        flee(fcomp, 33, 3, sq); flee(fcomp, 33, 2, sq); cmd("STATUS");
+        check(*(int32_t *)(fcomp + 0x2C) == 3 && *(int32_t *)(fcomp + 0x28) == 33 && *(int32_t *)(fcomp + 0x138) == 33 && status_has(" unlisted=1/2/2 "), "a squad the host's list does not hold: its end runs");
+        memcpy(fcomp + 0x40, &op, 8); *(int32_t *)(sq + 0x14C) = -1; flee(fcomp, 31, 4, sq); memset(fcomp + 0x40, 0, 8); *(int32_t *)(sq + 0x14C) = 7;
+        check(*(int32_t *)(fcomp + 0x30) == 2, "on: the reform's call is not a site (it runs)");
+        for (k = 0; k < 10; k++) flee(fcomp, 31, 2, sq);
+        cmd("STATUS");
+        check(*(int32_t *)(fcomp + 0x13C) == 3 && status_has(" held=1/11/1 "), "held at every squad step while the host lists it");
+        {   const char *lg = read_file(g_log);
+            check(strstr(lg, "FLEEEND held ms=") != NULL && strstr(lg, "squad=31 site=B why=listed tries=1") != NULL && strstr(lg, "squad=31 site=B why=listed tries=10") != NULL
+                  && strstr(lg, "site=B why=listed tries=2") == NULL && strstr(lg, "FLEEEND pass ms=") != NULL && strstr(lg, "squad=33 site=C why=unlisted") != NULL,
+                  "a squad's first and tenth hold and every pass in the log at the tick"); }
+        cmd("FLEEEND WATCH"); cmd("STATUS");
+        check(status_line("FLEEEND watch listed=2 ", 0), "WATCH: the state says watch (never on)");
+        flee(fcomp, 31, 1, sq); flee(fcomp, 31, 3, sq); cmd("STATUS");
+        check(*(int32_t *)(eng + 0x10) == 3 && *(int32_t *)(fcomp + 0x2C) == 4 && status_has(" seen=1/0/1 ") && status_has(" held=1/11/1 "), "watching: the ends run, what ON would hold is counted (seen)");
+        {   const char *lg = read_file(g_log);
+            check(strstr(lg, "FLEEEND seen ms=") != NULL && strstr(lg, "squad=31 site=A why=listed (watching)") != NULL, "each seen end in the log"); }
+        cmd("FLEEEND ON"); cmd("FLEEEND SET 31"); Sleep(2200); flee(fcomp, 31, 2, sq); cmd("STATUS");
+        check(*(int32_t *)(fcomp + 0x13C) == 4 && status_has(" stale=1 "), "a table older than 2 s holds nobody");
+        cmd("FLEEEND SET"); cmd("FLEEEND SET x"); cmd("FLEEEND SET 31,0"); cmd("FLEEEND MAYBE"); cmd("STATUS");
+        check(status_has(" bad=4 ") && status_has("FLEEEND on listed=1 "), "bad forms refused (the table kept), counted");
+        cmd("FLEEEND SET -"); flee(fcomp, 31, 1, sq); cmd("STATUS");
+        check(*(int32_t *)(eng + 0x10) == 4 && status_has("FLEEEND on listed=0 "), "SET -: the table emptied, the end runs");
+        cmd("FLEEEND OFF"); cmd("STATUS");
+        check(memcmp(m->text, m->snapshot, TEXT_SIZE) == 0 && status_line("FLEEEND off listed=0 lease=- ", 0), "OFF: .text byte-identical, the table emptied");
+        flee(fcomp, 31, 3, sq);
+        check(*(int32_t *)(fcomp + 0x2C) == 5, "off: the disband runs");
+        cmd("FLEEEND ON"); cmd("FLEEEND ON"); cmd("FLEEEND SET 31"); flee(fcomp, 31, 3, sq); flee(fcomp, 31, 1, sq); cmd("STATUS");
+        check(*(int32_t *)(fcomp + 0x2C) == 5 && *(int32_t *)(eng + 0x10) == 4 && status_has("FLEEEND on listed=1 "), "ON again (the same stubs), twice: held as before");
+        cmd("ALLOFF"); cmd("STATUS");
+        check(memcmp(m->text, m->snapshot, TEXT_SIZE) == 0 && status_line("FLEEEND off listed=0 ", 0), "ALLOFF: .text byte-identical, the table emptied");
+    }
+    {
+        opts_t o = { 1 };
+        img_t *m;
+        o.known = 1;
+        m = build_image(&o);
+        start("FE2: FLEEEND with no fleeing squad's step in the module", m, NULL, L"friend", NULL);
+        check(status_line("FLEEEND unavailable the fleeing squad's ends have 0 hits (need exactly 1)", 1), "unavailable: the sites not found");
+        cmd("FLEEEND ON"); cmd("FLEEEND WATCH"); cmd("STATUS");
+        check(memcmp(m->text, m->snapshot, TEXT_SIZE) == 0, "ON and WATCH refused, nothing written");
+    }
+    {
+        opts_t o = { 1 };
+        img_t *m;
+        o.known = 1; o.fleeend = 2;
+        m = build_image(&o);
+        start("FE3: FLEEEND with the step twice", m, NULL, L"friend", NULL);
+        check(status_line("FLEEEND unavailable the fleeing squad's ends have 2 hits (need exactly 1)", 1), "unavailable: two hits");
+    }
+    {
+        opts_t o = { 1 };
+        img_t *m;
+        o.known = 1; o.fleeend = 3;
+        m = build_image(&o);
+        start("FE4: FLEEEND whose sites lie across 8-byte blocks", m, NULL, L"friend", NULL);
+        check(status_line("FLEEEND unavailable a site's bytes would cross an 8-byte block", 1), "unavailable: a site cannot be written at once");
+    }
+    {
+        opts_t o = { 1 };
+        img_t *m;
+        o.fleeend = 1;     /* another game build */
+        m = build_image(&o);
+        start("FE5: FLEEEND on another game build", m, NULL, L"friend", NULL);
+        check(status_has("FLEEEND unavailable another game build"), "unavailable on another build");
+    }
+
+    /* ======================================================== OH: OWNHOLD, the player's own call-up and send-home held for the host (lane 82, task 82i) */
+    {
+        static __declspec(align(16)) uint8_t pawn[0x800], pawn2[0x800], eng[0x400], ohc[0x400], bbox[0x400], sq[0x400], scr[0x100];
+        static int32_t sel[4];
+        typedef void (*build_fn)(void *pawn, int type);
+        typedef void (*lib_fn)(void *ohc, int32_t *h, int n, int skill);
+        typedef void (*thk_fn)(void *ohc, int32_t h, int skill, void *scratch);
+        opts_t o = { 1 };
+        img_t *m;
+        build_fn obld; lib_fn lib; thk_fn thk;
+        char line[200];
+        const char *r;
+        uint8_t *ep = eng, *cp = ohc, *bp = bbox;
+        double where[3] = { 120.5, -40.0, 7.0 };
+        int32_t one = 31, two[2] = { 31, 32 };
+        int i;
+        o.known = 1; o.ownhold = 1;
+        m = build_image(&o);
+        obld = (build_fn)(void *)(m->text + m->oh_build); lib = (lib_fn)(void *)(m->text + m->oh_lib); thk = (thk_fn)(void *)(m->text + m->oh_thk);
+        memset(pawn, 0, sizeof(pawn)); memset(eng, 0, sizeof(eng)); memset(ohc, 0, sizeof(ohc)); memset(bbox, 0, sizeof(bbox)); memset(sq, 0, sizeof(sq));
+        memcpy(pawn + 0x340, &ep, 8); memcpy(eng + 0x2D0, &cp, 8); memcpy(pawn + 0x600, &bp, 8); memcpy(bbox + 0x1F0, where, sizeof(where));   /* the transform at +1D0h, its place at +20h in it */
+        {   int32_t *sp = sel; memcpy(pawn + 0x550, &sp, 8); } *(int32_t *)(pawn + 0x558) = 1; *(int32_t *)(pawn + 0x55C) = 4; sel[0] = 31; sel[1] = 33;
+        memcpy(pawn2, pawn, sizeof(pawn2));
+        *(int32_t *)(sq + 0x14C) = -1;                               /* a militia unit (no mercenary company) */
+        g_oh_squad = sq;
+        start("OH1: OWNHOLD, the player's own call-up and send-home held for the host (known build)", m, NULL, L"friend", NULL);
+        check(status_line("OWNHOLD off listed=0 lease=- pawn=0 thunk=0 rally=0/0/0/0/0 home=0/0/0/0/0 other=0 faults=0 bad=0 waiting=0 taken=0 lost=0 logged=0 split=0", 1) && status_line("OWNRET -", 1),
+              "available (build()'s call, RallySquads, SetSkillActive's send-home, RequestDisbandSquad, the library's and the thunk's calls), off");
+        *(int32_t *)(pawn + 0x5F8) = 53; obld(pawn, 53);
+        check(*(int32_t *)(ohc + 0x10) == 1 && *(int32_t *)(pawn + 0x5F8) == 0 && *(int32_t *)(pawn + 0x5F0) == 1, "off: the click calls the unit up, the tool closes");
+        lib(ohc, &one, 1, 0);
+        check(*(int32_t *)(ohc + 0x144) == 1 && *(int32_t *)(ohc + 0x140) == 31, "off: the army panel's send-home reaches RequestDisbandSquad");
+        cmd("OWNHOLD ON");
+        {   size_t e8 = m->oh_re8, hh = m->oh_ssa + 0x1FA;
+            check(memcmp(m->text, m->snapshot, e8 + 1) == 0 && memcmp(m->text + e8 + 1, m->snapshot + e8 + 1, 4) != 0
+                  && memcmp(m->text + e8 + 5, m->snapshot + e8 + 5, hh - e8 - 5) == 0 && m->text[hh] == 0xE9 && memcmp(m->text + hh + 5, m->snapshot + hh + 5, TEXT_SIZE - hh - 5) == 0
+                  && status_line("OWNHOLD on ", 0), "ON: only the rally call's rel32 and the send-home's 5 bytes (a jmp) differ from before"); }
+        obld(pawn, 53); cmd("STATUS");
+        check(*(int32_t *)(ohc + 0x10) == 2 && status_has(" rally=1/0/1/0/0 "), "no table (no lord named): the call-up runs, counted as another pawn");
+        _snprintf(line, sizeof(line), "OWNHOLD SET %llu 31,32", (unsigned long long)(uintptr_t)pawn); cmd(line);
+        *(int32_t *)(pawn + 0x5F8) = 53; obld(pawn, 53); cmd("STATUS");
+        check(*(int32_t *)(ohc + 0x10) == 2 && *(int32_t *)(pawn + 0x5F8) == 0 && *(int32_t *)(pawn + 0x5F0) == 3 && status_has("OWNHOLD on listed=2 ") && status_has(" pawn=1 ") && status_has(" rally=2/1/1/0/0 ") && status_has(" waiting=1 "),
+              "the lord's click with his listed unit 31: RallySquads skipped, the tool closes as after a real rally, one event waiting");
+        obld(pawn2, 53); cmd("STATUS");
+        check(*(int32_t *)(ohc + 0x10) == 3 && status_has(" rally=3/1/2/0/0 "), "another pawn (the helper lord: the mirror's own call-up): it runs");
+        *(int32_t *)(pawn + 0x558) = 2; *(int32_t *)(ohc + 0x18) = -1; *(int32_t *)(ohc + 0x1C) = -1; obld(pawn, 53); cmd("STATUS");
+        {   int32_t *sp = sel, *got = NULL; memcpy(&got, ohc + 0x20, 8);
+            check(*(int32_t *)(ohc + 0x10) == 4 && *(int32_t *)(ohc + 0x18) == 1 && *(int32_t *)(ohc + 0x1C) == 33 && got != sp && got != NULL
+                  && status_has(" rally=4/1/2/0/0 ") && status_has(" split=1") && status_has(" waiting=2 "),
+                  "(task 82j) a mixed selection (31 listed, 33 not): 31 held for the host, RallySquads called here with 33 alone (its own array, count 1)");
+            memcpy(&got, pawn + 0x550, 8);
+            check(got == sp && *(int32_t *)(pawn + 0x558) == 2 && *(int32_t *)(pawn + 0x55C) == 4 && sel[0] == 31 && sel[1] == 33 && *(int32_t *)(pawn + 0x5F8) == 0,
+                  "the pawn's own selection unchanged (its data, count and max), the tool closed as after a rally"); }
+        *(int32_t *)(pawn + 0x558) = 0; obld(pawn, 53); cmd("STATUS");
+        check(*(int32_t *)(ohc + 0x10) == 5 && status_has(" rally=5/1/2/1/0 "), "no unit selected: it runs");
+        sel[1] = 32; *(int32_t *)(pawn + 0x558) = 2; obld(pawn, 53);
+        obld(pawn, 52); cmd("STATUS");
+        check(*(int32_t *)(ohc + 0x10) == 5 && status_has(" rally=6/2/2/1/0 "), "both listed units held in one event; another building type never reaches the call");
+        lib(ohc, two, 2, 0); cmd("STATUS");
+        check(*(int32_t *)(ohc + 0x144) == 1 && status_has(" home=2/2/0/0/0 ") && status_has(" waiting=5 ") && !status_has("OWNRET -"),
+              "the army panel's send-home of 31 and 32: RequestDisbandSquad skipped for each, SetSkillActive goes on");
+        lib(ohc, &one, 1, 2); cmd("STATUS");
+        check(*(int32_t *)(ohc + 0x144) == 1 && status_has(" home=2/2/0/0/0 "), "another skill never reaches the send-home");
+        cmd("OWNHOLD TAKE t1");
+        r = l28_file(L"patch_reply.txt");
+        {   const char *a = strstr(r, "/31/120.5,-40.0,7.0 R/"), *b = a ? strstr(a + 1, "/31/120.5,-40.0,7.0 R/") : NULL;
+            check(reply_is("R t1 OWNHOLD ok n=5 R/") && a != NULL && b != NULL && strstr(r, "/31,32/120.5,-40.0,7.0 H/") != NULL && strstr(r, "/31 H/") != NULL && strstr(r, "/32") != NULL,
+                  "TAKE: the three call-ups (the split's listed part 31 among them; the units and the marker's place) and the two send-homes, in order"); }
+        cmd("OWNHOLD t2 TAKE"); cmd("STATUS");
+        check(reply_is("R t2 OWNHOLD ok n=0") && status_has(" waiting=0 taken=5 "), "TAKE again: nothing left");
+        thk(ohc, 31, 0, scr); cmd("STATUS");
+        check(*(int32_t *)(ohc + 0x144) == 2 && *(int32_t *)(ohc + 0x140) == 31 && scr[0] == 1 && status_has(" home=3/2/1/0/0 "),
+              "the reflected thunk's send-home (a blueprint's or the mod's own call): it runs, through the stub's own push of the return address");
+        cmd("OWNHOLD THUNK ON"); thk(ohc, 31, 0, scr); cmd("STATUS");
+        check(*(int32_t *)(ohc + 0x144) == 2 && status_has(" thunk=1 ") && status_has(" home=4/3/1/0/0 "), "THUNK ON: the thunk's send-home held too");
+        cmd("OWNHOLD THUNK OFF");
+        {   int32_t u = 33; lib(ohc, &u, 1, 0); } cmd("STATUS");
+        check(*(int32_t *)(ohc + 0x144) == 3 && *(int32_t *)(ohc + 0x140) == 33 && status_has(" home=5/3/1/1/0 "), "a unit not in the table: it goes home");
+        *(int32_t *)(sq + 0x14C) = 5; lib(ohc, &one, 1, 0); *(int32_t *)(sq + 0x14C) = -1; cmd("STATUS");
+        check(*(int32_t *)(sq + 0x150) == 1 && *(int32_t *)(ohc + 0x144) == 3 && status_has(" home=5/3/1/1/0 "), "a mercenary company's send-home never reaches the site");
+        {   oh_thr_arg a; HANDLE th; a.b = obld; a.pawn = pawn;
+            th = CreateThread(NULL, 0, oh_other_thread, &a, 0, NULL); WaitForSingleObject(th, 5000); CloseHandle(th); }
+        cmd("STATUS");
+        check(*(int32_t *)(ohc + 0x10) == 6 && status_has(" other=1 "), "a call from another thread passes, counted");
+        {   const char *lg = read_file(g_log);
+            check(strstr(lg, "OWNHOLD held rally ms=") != NULL && strstr(lg, "units=31 at 120.5,-40.0,7.0") != NULL && strstr(lg, "OWNHOLD held home ms=") != NULL && strstr(lg, "squad=32 ret=") != NULL
+                  && strstr(lg, "OWNHOLD held rally (split: 1 held, 1 called up here) ms=") != NULL && strstr(lg, " units=31 here=33 at 120.5,-40.0,7.0") != NULL
+                  && strstr(lg, "rally passed (no unit selected) units=-") != NULL && strstr(lg, "command: OWNHOLD SET") == NULL && strstr(lg, "command: OWNHOLD TAKE") == NULL && strstr(lg, "command: OWNHOLD t2") == NULL && strstr(lg, "reply: R t2") == NULL,
+                  "each hold, split and pass in the log at the tick; SET and an empty TAKE not logged"); }
+        cmd("OWNHOLD WATCH"); obld(pawn, 53); lib(ohc, &one, 1, 0); cmd("STATUS");
+        check(*(int32_t *)(ohc + 0x10) == 7 && *(int32_t *)(ohc + 0x144) == 4 && status_line("OWNHOLD watch ", 0) && status_has(" waiting=1 "), "WATCH: nothing held (the one waiting is THUNK ON's)");
+        {   const char *lg = read_file(g_log);
+            check(strstr(lg, "OWNHOLD watch rally ms=") != NULL && strstr(lg, " mine=1 units=31,32 n=2 listed=1 lease=1 at 120.5,-40.0,7.0") != NULL && strstr(lg, "OWNHOLD watch home ms=") != NULL && strstr(lg, "(the army panel's library loop) listed=1") != NULL,
+                  "WATCH: each call in the log (the pawn, the units, the place; the caller)"); }
+        cmd("OWNHOLD ON"); cmd("OWNHOLD TAKE t9");
+        for (i = 0; i < 33; i++) lib(ohc, &one, 1, 0);
+        cmd("STATUS");
+        check(status_has(" waiting=32 ") && status_has(" lost=1 "), "the ring keeps 32 events; the oldest dropped is counted");
+        cmd("OWNHOLD TAKE t3");
+        check(reply_is("R t3 OWNHOLD ok n=32 H/"), "TAKE: the 32 kept");
+        _snprintf(line, sizeof(line), "OWNHOLD SET %llu 31,32 31,32,33", (unsigned long long)(uintptr_t)pawn); cmd(line);
+        sel[1] = 33; *(int32_t *)(pawn + 0x558) = 2; *(int32_t *)(ohc + 0x18) = -1; obld(pawn, 53); cmd("STATUS");
+        check(*(int32_t *)(ohc + 0x10) == 8 && *(int32_t *)(ohc + 0x18) == 2 && *(int32_t *)(ohc + 0x1C) == 31 && status_has(" rally=8/2/2/2/0 ") && status_has(" split=1") && status_has(" waiting=0 "),
+              "(task 82j) 33 not listed but one of his militia units (the SET's second list): the selection is not split, it runs whole as before");
+        sel[1] = 32; _snprintf(line, sizeof(line), "OWNHOLD SET %llu 31,32", (unsigned long long)(uintptr_t)pawn); cmd(line);
+        sel[0] = 33; *(int32_t *)(pawn + 0x558) = 1; obld(pawn, 53); cmd("STATUS");
+        check(*(int32_t *)(ohc + 0x10) == 9 && *(int32_t *)(ohc + 0x18) == 1 && *(int32_t *)(ohc + 0x1C) == 33 && status_has(" rally=9/2/2/3/0 ") && status_has(" split=1"),
+              "(task 82j) a selection of units the table does not hold only: it runs whole, as before (mixed), no split");
+        sel[0] = 31; *(int32_t *)(pawn + 0x558) = 2;
+        Sleep(2200); obld(pawn, 53); lib(ohc, &one, 1, 0); cmd("STATUS");
+        check(*(int32_t *)(ohc + 0x10) == 10 && *(int32_t *)(ohc + 0x144) == 5 && status_has(" rally=10/2/2/3/1 home=40/36/1/1/1 "), "a table older than 2 s holds nothing (both counted stale)");
+        cmd("OWNHOLD SET x 31"); cmd("OWNHOLD SET 0 31"); cmd("OWNHOLD SET 5 a"); cmd("OWNHOLD MAYBE"); cmd("STATUS");
+        check(status_has(" bad=4 ") && status_has("OWNHOLD on listed=2 "), "bad forms refused (the table kept), counted");
+        cmd("OWNHOLD OFF"); cmd("STATUS");
+        check(memcmp(m->text, m->snapshot, TEXT_SIZE) == 0 && status_line("OWNHOLD off listed=0 lease=- pawn=0 ", 0), "OFF: .text byte-identical, the table emptied");
+        cmd("OWNHOLD ON"); cmd("OWNHOLD ON"); _snprintf(line, sizeof(line), "OWNHOLD SET %llu 31,32", (unsigned long long)(uintptr_t)pawn); cmd(line);
+        obld(pawn, 53); cmd("STATUS");
+        check(*(int32_t *)(ohc + 0x10) == 10 && status_line("OWNHOLD on listed=2 ", 0), "ON again (the same stubs), twice: held as before");
+        cmd("ALLOFF"); cmd("STATUS");
+        check(memcmp(m->text, m->snapshot, TEXT_SIZE) == 0 && status_line("OWNHOLD off listed=0 ", 0), "ALLOFF: .text byte-identical, the table emptied");
+        obld(pawn, 53); lib(ohc, &one, 1, 0);
+        check(*(int32_t *)(ohc + 0x10) == 11 && *(int32_t *)(ohc + 0x144) == 6, "after ALLOFF both run");
+        g_oh_squad = NULL;
+    }
+    {
+        static const struct { int v; const char *title, *want; } OHV[] = {
+            { 2, "OH2: OWNHOLD with no build() call in the module", "OWNHOLD unavailable build()'s rally call has 0 hits (need exactly 1)" },
+            { 3, "OH3: OWNHOLD whose send-home calls another routine", "OWNHOLD unavailable the militia send-home's call does not reach RequestDisbandSquad" },
+            { 4, "OH4: OWNHOLD whose rally call's rel32 lies across an 8-byte block", "OWNHOLD unavailable build()'s rally call's rel32 would cross an 8-byte block" },
+            { 5, "OH5: OWNHOLD with RallySquads twice", "OWNHOLD unavailable RallySquads has 2 hits (need exactly 1)" } };
+        int i;
+        for (i = 0; i < 4; i++) {
+            opts_t o = { 1 };
+            img_t *m;
+            o.known = 1; o.ownhold = OHV[i].v;
+            m = build_image(&o);
+            start(OHV[i].title, m, NULL, L"friend", NULL);
+            check(status_line(OHV[i].want, 1), "unavailable: %s", OHV[i].want + 20);
+            cmd("OWNHOLD ON"); cmd("STATUS");
+            check(memcmp(m->text, m->snapshot, TEXT_SIZE) == 0 && status_has(OHV[i].want), "ON refused, nothing written");
+        }
+        {
+            opts_t o = { 1 };
+            img_t *m;
+            o.ownhold = 1;                      /* another game build */
+            m = build_image(&o);
+            start("OH6: OWNHOLD on another game build", m, NULL, L"friend", NULL);
+            check(status_has("OWNHOLD unavailable another game build"), "unavailable on another build");
+        }
+        {
+            opts_t o = { 1 };
+            img_t *m;
+            o.known = 1; o.ownhold = 1;          /* a second module after OH1: its own stubs */
+            m = build_image(&o);
+            start("OH7: OWNHOLD in a second module (after OH1's)", m, NULL, L"friend", NULL);
+            cmd("OWNHOLD ON"); cmd("STATUS");
+            {   size_t e8 = m->oh_re8, hh = m->oh_ssa + 0x1FA; int32_t r1, r2; const uint8_t *sr, *sh;
+                memcpy(&r1, m->text + e8 + 1, 4); memcpy(&r2, m->text + hh + 1, 4);
+                sr = m->text + e8 + 5 + r1; sh = m->text + hh + 5 + r2;
+                check(status_line("OWNHOLD on ", 0) && r1 != 0 && m->text[hh] == 0xE9 && r2 != 0 && sr[0] == 0x51 && sr[1] == 0x52 && sh[0] == 0x8B && sh[1] == 0xD3,
+                      "ON: both sites jump to this module's own stubs (stub R: push rcx, rdx; stub H: mov edx,ebx)"); }
+            cmd("OWNHOLD OFF");
+            check(memcmp(m->text, m->snapshot, TEXT_SIZE) == 0, "OFF: .text byte-identical");
         }
     }
 
@@ -6458,7 +7645,7 @@ int main(void)
         typedef float (*progfn)(void *b);
         progfn prog;
         float three = 3.0f, five = 5.0f, ten = 10.0f, g = 0.5f, g2 = 0.8f, r, want, w;
-        o.known = 1; o.barnan = 1;
+        o.known = 1; o.barnan = 1; o.sprog = 1;            /* (lane 89, round 5) and SITEHP, for the held fraction below */
         m = build_image(&o);
         prog = (progfn)(void *)(m->text + m->bn_prog);
         memset(bnb, 0, sizeof(bnb)); memset(p1, 0, sizeof(p1)); memset(p2, 0, sizeof(p2));
@@ -6489,6 +7676,56 @@ int main(void)
         memcpy(bnb + 0x450, &g2, 4);
         r = prog(bnb); want = (0.0f / 1.0f + 0.8f) * 0.5f;
         check(memcmp(&r, &want, 4) == 0, "ON: the goods half is the game's own, from the building (G 0.8: 0.4)");
+        /* (lane 89, round 5; 0.9.36) a bar that is not a finite number for a site WITH parts (their max hp 0: l89j day 410,
+         * a replayed house upgrade) is answered with the made-up part, and the made-up part carries the work fraction
+         * SITEHP holds for the site (the host's) */
+        {
+            static __declspec(align(16)) uint8_t bs[0x1000], q1[0x400], q2[0x400], q3[0x400], rg[0x100], before4[0x1000];
+            static uint8_t *qparts[2], *qfull[1];
+            float zero = 0.0f, hp3 = 3.0f, f04 = 0.4f, two = 2.0f, gg = 0.5f;
+            uint32_t hb4; long z0, n0, h0;
+            memset(bs, 0, sizeof(bs)); memset(q1, 0, sizeof(q1)); memset(q2, 0, sizeof(q2)); memset(q3, 0, sizeof(q3));
+            *(uint8_t **)bs = m->base + 0x100; *(uint8_t **)q1 = m->base + 0x100; *(uint8_t **)q2 = m->base + 0x100; *(uint8_t **)q3 = m->base + 0x100;
+            *(uint32_t *)(bs + 0x0C) = 89; *(uint64_t *)(bs + 0x18) = 0x8989;
+            *(uint8_t **)(bs + 0x2C8) = rg;                                   /* a region: in the game */
+            memcpy(q1 + 0x314, &zero, 4); memcpy(q1 + 0x318, &zero, 4); memcpy(q2 + 0x314, &zero, 4); memcpy(q2 + 0x318, &zero, 4);
+            qparts[0] = q1; qparts[1] = q2;
+            *(uint8_t ***)(bs + 0x2F8) = qparts; *(int32_t *)(bs + 0x300) = 2; *(int32_t *)(bs + 0x304) = 2; memcpy(bs + 0x450, &gg, 4);
+            memcpy(&hb4, &f04, 4);
+            cmd("STATUS"); z0 = bn_val("zeroed="); n0 = bn_val("nan="); h0 = bn_val("held=");
+            check(status_line("SITEHP available held=0", 0) && n0 == 0 && h0 == 0, "(lane 89) SITEHP there too; nan=0 held=0 at the start");
+            memcpy(before4, bs, sizeof(bs));
+            r = prog(bs); cmd("STATUS"); want = (0.0f / 1.0f + 0.5f) * 0.5f;
+            check(memcmp(&r, &want, 4) == 0 && bn_val("nan=") == 1 && bn_val("zeroed=") == z0 && bn_val("held=") == 0,
+                  "(lane 89) ON: two parts whose max is 0 (0/0): the bar with no work done (G 0.5: 0.25), counted nan, not zeroed");
+            check(memcmp(before4, bs, sizeof(bs)) == 0, "(lane 89) ON: the building's bytes are unchanged (the game's function ran on a copy)");
+            memcpy(q1 + 0x314, &hp3, 4);
+            r = prog(bs); cmd("STATUS");
+            check(memcmp(&r, &want, 4) == 0 && bn_val("nan=") == 2, "(lane 89) ON: hp 3 over max 0 (an infinite bar): answered the same way");
+            memcpy(q1 + 0x314, &zero, 4);
+            cmd("SITEHP HOLDX %llu %08X", (unsigned long long)(uintptr_t)bs, hb4); g_tick(NULL); cmd("STATUS");
+            check(sh_val("held=") == 1 && *(float *)(q1 + 0x314) == 0.0f && *(float *)(q2 + 0x314) == 0.0f, "(lane 89) SITEHP holds the site at 0.4 and writes nothing (its parts have no max)");
+            r = prog(bs); cmd("STATUS"); want = (0.4f / 1.0f + 0.5f) * 0.5f;
+            check(memcmp(&r, &want, 4) == 0 && bn_val("nan=") == 3 && bn_val("held=") == 1,
+                  "(lane 89) ON + the hold: the made-up part carries the held 0.4: (0.4 + G) x 0.5 = 0.45, the host's bar");
+            *(int32_t *)(bs + 0x300) = 0;
+            r = prog(bs); cmd("STATUS");
+            check(memcmp(&r, &want, 4) == 0 && bn_val("zeroed=") == z0 + 1 && bn_val("held=") == 2, "(lane 89) ON + the hold, an empty part list (lane 87's case): the held 0.4 too");
+            *(int32_t *)(bs + 0x300) = 2;
+            *(uint64_t *)(bs + 0x18) = 0x9898;                                /* another object at that address now */
+            r = prog(bs); cmd("STATUS"); want = (0.0f / 1.0f + 0.5f) * 0.5f;
+            check(memcmp(&r, &want, 4) == 0 && bn_val("held=") == 2 && bn_val("nan=") == 4, "(lane 89) the hold of another object (its name) is not taken: no work done (nan 4)");
+            *(uint64_t *)(bs + 0x18) = 0x8989;
+            memcpy(q3 + 0x314, &two, 4); memcpy(q3 + 0x318, &ten, 4);
+            qfull[0] = q3; *(uint8_t ***)(bs + 0x2F8) = qfull; *(int32_t *)(bs + 0x300) = 1; *(int32_t *)(bs + 0x304) = 1;
+            r = prog(bs); cmd("STATUS"); want = (2.0f / 10.0f + 0.5f) * 0.5f;
+            check(memcmp(&r, &want, 4) == 0 && bn_val("nan=") == 4, "(lane 89) a site whose parts have a max: the game's own bar, bit for bit, nothing answered");
+            cmd("SITEHP DROP %llu", (unsigned long long)(uintptr_t)bs);
+            *(uint8_t ***)(bs + 0x2F8) = qparts; *(int32_t *)(bs + 0x300) = 2;
+            cmd("BARNAN OFF");
+            r = prog(bs); check(r != r, "(lane 89) OFF: parts of no max read not a number again (the game's own)");
+            cmd("BARNAN ON");
+        }
         cmd("BARNAN ON"); cmd("STATUS"); check(status_line("BARNAN on ", 0) && m->text[m->bn_prog] == 0xE9, "ON twice: one hook");
         cmd("BARNAN MAYBE"); cmd("STATUS"); check(status_has("bad=1"), "a bad form refused");
         cmd("BARNAN OFF");

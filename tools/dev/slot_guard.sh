@@ -14,7 +14,7 @@ mine() { ls "$PH" 2>/dev/null | wc -l; }
 while :; do
   a=$(above); m=$(mine)
   # give placeholders back that are no longer needed
-  while [ "$m" -gt "$a" ]; do f=$(ls "$PH" | head -1); rm -rf "$SLOTS/$f" "$PH/$f"; m=$(mine); done
+  while [ "$m" -gt "$a" ]; do f=$(ls "$PH" | head -1); case "$f" in s[0-9]|s[0-9][0-9]) rm -rf -- "$SLOTS/$f"; rm -f -- "$PH/$f";; *) echo "slot guard: odd placeholder '$f', stopped" >&2; exit 1;; esac; m=$(mine); done
   [ "$a" -eq 0 ] && break
   # take a free number up to the limit for every slot above it
   i=1; while [ "$m" -lt "$a" ] && [ $i -le "$N" ]; do

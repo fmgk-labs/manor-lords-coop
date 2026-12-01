@@ -8,7 +8,7 @@
 
 local C = rawget(_G, "Coop") or {}
 _G.Coop = C
-C.version = "0.2.8"
+C.version = "0.2.9"
 
 -- where the link files live: set by main.lua to "<this mod's folder>/link/"; the development console uses the probe's folder
 local LINK = rawget(_G, "COOP_LINK_DIR")
@@ -339,9 +339,16 @@ local function objs()
     -- world (an object, a task record) it stamps with S.loads, and never uses under another number.
     S.sameWorld = S.reattach == true; S.reattach = nil
     if not S.sameWorld then S.loads = (S.loads or 0) + 1; S.nkOrig = nil end
-    S.hp = nil; S.pawns = nil; S.pawnsT = 0; S.known = {}; S.sq = {}; S.chase = {}; S.later = {}; S.mir = {}; S.mirT = {}; S.host = {}; S.mine = {}; S.uidIndex = nil; S.h2l = {}; S.l2h = {}; S.madeHere = {}; S.campSq = nil; S.baseDone = false; S.setPaused = nil; S.setSpeed = nil; S.agree = false; S.worldT = os.clock(); S.milSeen = nil; S.mercNames = nil; S.mercGone = nil; S.freshT = nil; S.hireSent = nil; S.rmQ = nil; S.rmDone = nil; S.busyT = nil; S.rsSeen = nil; S.rmByMod = nil; S.raiseSeen = nil; S.raiseSent = nil; S.rallyQ = nil; S.rallyT = nil; S.homeT = nil; S.removing = nil; S.pauseCatch = nil; S.pcCut = nil      -- a fresh world: nothing set by the mod yet, so nothing the player could have changed
+    -- (lane 82, task 82w) item 1's notes of task 82u name squads and companies by this copy's numbers of ONE world: a
+    -- fresh world uses the same numbers again, so a note of the world before could make a squad's removal there read
+    -- as a company's dismissal. The same world attached again keeps them (its squads and a press of the last 30 s).
+    if not S.sameWorld then S.m82coOf = nil; S.m82disCo = nil; S.m82sel = nil end
+    S.hp = nil; S.pawns = nil; S.pawnsT = 0; S.known = {}; S.sq = {}; S.chase = {}; S.later = {}; S.mir = {}; S.mirT = {}; S.host = {}; S.mine = {}; S.uidIndex = nil; S.h2l = {}; S.l2h = {}; S.madeHere = {}; S.campSq = nil; S.baseDone = false; S.sqNew = nil; S.engAddr = nil; S.setPaused = nil; S.setSpeed = nil; S.agree = false; S.worldT = os.clock(); S.milSeen = nil; S.mercNames = nil; S.mercGone = nil; S.freshT = nil; S.hireSent = nil; S.rmQ = nil; S.rmDone = nil; S.busyT = nil; S.rsSeen = nil; S.rmByMod = nil; S.raiseSeen = nil; S.raiseSent = nil; S.rallyQ = nil; S.rallyT = nil; S.homeT = nil; S.homeDone = nil; S.removing = nil; S.pauseCatch = nil; S.pcCut = nil      -- a fresh world: nothing set by the mod yet, so nothing the player could have changed
+    S.hostLists = nil; S.lsReg = nil; S.lsHome = nil; S.lsCallT = nil; S.lsLook = nil; S.retShortT = nil; S.msHold = nil     -- (lane 82, tasks 82e, 82f) the host's lists of the world before (it sends them again within 10 s); its buildings
     S.worlds = S.worlds + 1
     C.bodyHostId = {}                                                  -- (lane 64, item 1) the host's ids of this copy's bodies: of that world only
+    local BH = rawget(C, "bodyHold")                                   -- (lane 64, task 64f) held death lines name the world before: dropped
+    if BH then if #BH.q > 0 then S.stats.bodyHoldDropped = (S.stats.bodyHoldDropped or 0) + #BH.q; log("bodies: %d held death line(s) of the host dropped (a new world)", #BH.q) end; BH.open = false; BH.q = {} end
     local cf = io.open(LINK .. "dev_crumbs.txt", "rb"); S.crumbN = cf and 3 or 0; if cf then cf:close() end
     log("world %d attached", S.worlds)
   end
@@ -467,8 +474,54 @@ local function hostKill(u, regTag, hostId)
   if C.men and C.men.gone then pcall(C.men.gone, u) end   -- (lane 43) out of the native table of held men before he dies
   pcall(function() local t = u.Tags; t[#t + 1] = FName("deathInCombat") end)
   if regTag then pcall(deathRegion, u, regTag) end
-  pcall(function() local a = u:GetAddress(); if a then C.bodyHostId = C.bodyHostId or {}; C.bodyHostId[a] = hostId end end)
+  -- (lane 88, round 18; an address is not a name) with this copy's own unit id of the man: the host's id belongs to
+  -- this body only, not to a later body in its memory (coop_x_events.lua hostIdOf)
+  pcall(function()
+    local a = u:GetAddress()
+    if a then
+      C.bodyHostId = C.bodyHostId or {}
+      local okI, own = pcall(function() return math.floor(tonumber(u.UniqueID) or -1) end)
+      C.bodyHostId[a] = hostId ~= nil and { id = hostId, own = okI and own or nil } or nil
+    end
+  end)
   u:just_die()
+end
+
+-- (lane 64, task 64f) THE DEATHS OF ONE HOST TICK DIE TOGETHER HERE (research/.../lane_s21_64/design_bodytick.txt).
+-- The host sends "UB" before the first death line of a tick in which its bodies changed (bodyLook) and "UE" after the
+-- last module's line of that tick. A friend reads the host's file wherever the host's writing of its tick is (forced
+-- l64dk1, case G: two D lines of ONE host tick, 0.0 ms apart there, came in two ticks here, 0.12 s apart). So between a
+-- UB and its UE the death lines (the core's D, the events module's E PD and E AD) are not carried out when read: each
+-- puts its step on one list (C.bodyHeld), and UE carries the list out back to back, in the order read, inside the
+-- reading of the UE line, before any module's tick: no module (the check's reads among them) sees one without the
+-- others. A lost UE: the list goes 1.0 s after the UB (friendInbox) or at the next UB. A load (Coop.hold) or a new world:
+-- the list is dropped (its steps name units of the world before). Nothing waits for a body no line names: the hold ends
+-- at the host's UE. Test switch (either copy): Coop.m64bodyTick = false: no UB/UE sent, nothing held.
+C.bodyHold = C.bodyHold or { open = false, t = 0, q = {} }
+function C.bodyHeld(fn, what)
+  local H = C.bodyHold
+  if C.m64bodyTick == false or not H.open or H.running then return false end
+  H.q[#H.q + 1] = { fn = fn, what = what }
+  local S = C.s; if S and S.stats then S.stats.bodyHeld = (S.stats.bodyHeld or 0) + 1 end
+  return true
+end
+local function bodyRelease(S, why)
+  local H = C.bodyHold
+  H.open = false
+  local q = H.q; H.q = {}
+  if #q == 0 then return 0 end
+  H.running = true
+  for _, x in ipairs(q) do local ok, e = pcall(x.fn); if not ok then countErr(S, "bodyHold " .. tostring(x.what), e) end end
+  H.running = false
+  if why ~= "UE" then S.stats.bodyHoldLate = (S.stats.bodyHoldLate or 0) + 1; log("bodies: %d death line(s) of the host held since its UB carried out %s", #q, why) end
+  return #q
+end
+local function bodyDrop(S, why)
+  local H = C.bodyHold
+  if H.open or #H.q > 0 then
+    if #H.q > 0 then S.stats.bodyHoldDropped = (S.stats.bodyHoldDropped or 0) + #H.q; log("bodies: %d held death line(s) of the host dropped (%s)", #H.q, why) end
+    H.open = false; H.q = {}
+  end
 end
 
 -- every squad handle in the world, and the set commanded by the local player
@@ -514,7 +567,8 @@ local function sqState(h)
            lx = s.lastSquadTargetPosition.X, ly = s.lastSquadTargetPosition.Y, lz = s.lastSquadTargetPosition.Z,
            push = s.pushStance, behav = s.behaviourStance, sk = sk, skKey = table.concat(sk, "+"),
            cx = s.WeightedCenter.X, cy = s.WeightedCenter.Y, eng = s.isEngaged and true or false,
-           rs = tonumber(s.rallyingStatus) or 0, mil = (tonumber(s.squadType) or 0) == 1, merc = (tonumber(s.squadType) or 0) == 2, ret = (tonumber(s.squadType) or 0) == 3 }, s   -- rally status (0 = at home), militia unit
+           rs = tonumber(s.rallyingStatus) or 0, mil = (tonumber(s.squadType) or 0) == 1, merc = (tonumber(s.squadType) or 0) == 2, ret = (tonumber(s.squadType) or 0) == 3,
+           rod = tonumber(s.ralliedOnDay) or -1 }, s   -- rally status (0 = at home), militia unit; (task 82j) the day it was called up
 end
 
 local function unitsOf(h)
@@ -1098,6 +1152,64 @@ local function scanOrders(report, btn)
   end
 end
 
+-- (lane 64, task 64g) the speed and pause part of watch(), a function of its own for the desk test
+-- tests/lane64/t_speeddrop.lua (C.speedWatchFn); watch() calls it last, as the code stood there before.
+local function speedWatch(S, clock)
+  -- Anyone may pause, un-pause and change speed. When this copy's pause or speed is not what the mod last set, the
+  -- player changed it: send it to the host and stop following the host for a second, until the change comes back.
+  --   status: proven on two copies (README sessions 16, 17)
+  -- For 10 s after a load the game itself puts the speed back to 1 (seen 4.5 s after a resync, session 17); that is
+  -- not the player, so nothing is sent then and the next state line from the host sets the speed again.
+  if clock - (S.tSpGame or 0) >= 0.25 then S.tSpGame = clock; gameChangedSpeed(S, clock) end      -- keeps its view of the notice list current
+  if S.setPaused ~= nil and clock >= (S.speedHold or 0) then
+    local pz = isPaused(); local sp = S.eng.gameSpeed
+    local differs = pz ~= S.setPaused or (not pz and math.abs(sp - (S.setSpeed or sp)) > 0.05)
+    if not differs then S.agree = true
+    -- The same within 3 s after the mod itself made a squad on this copy: the game answers a squad that appears
+    -- (bandits of a new camp, raiders, a rival's militia) by putting the speed back to 1. Measured 2026-11-12 with a
+    -- host and four friends: every "SPEED 1.00" a friend sent came within a second after "created squad for host"
+    -- or "stand-in squad" in its own log, on all four friends at once, and the host passed it on to everybody.
+    -- (S.modQuestT: the events module has just started one of the host's quests here; the game answers a new quest
+    -- message by going one speed step down: lane 16, measured on the plain game)
+    -- (lane 81) not when the player's own speed control ran (SPEED_MINE): his press in those seconds was lost before
+    elseif not (S.spMineT and clock - S.spMineT < 0.6) and (clock - (S.worldT or 0) < 10.0 or clock - (S.modSquadT or -100) < 3.0 or clock - (S.modQuestT or -100) < 3.0) then S.agree = false
+    -- Who changed it (lane 16)? The player's own speed control ran within 0.6 s (SPEED_MINE): his, sent below.
+    -- Otherwise, when the game itself did something that changes speed or pause (gameChangedSpeed above), it is the
+    -- game's: nothing is sent, and the host's next state line puts this copy back to the host's speed and pause
+    -- (for a full screen that means: time runs on behind it, as it does for the other players).
+    -- A change with neither mark is still sent as before, and logged, so that a cause nobody knows yet shows up; but
+    -- (lane 64, task 64g) a DROP with neither mark is never sent (below).
+    elseif not (S.spMineT and clock - S.spMineT < 0.6) and gameChangedSpeed(S, clock) then
+      if S.agree then
+        S.stats.speedByGame = (S.stats.speedByGame or 0) + 1
+        log("speed: this copy's game changed speed or pause by itself (%s; now %.2f, paused %s): not sent, the host's is followed", tostring(S.spGameWhy), sp, tostring(pz))
+      end
+      S.agree = false
+    elseif S.agree then                      -- it agreed before and differs now: the player changed it
+      -- only the HUD's buttons give speed 1, 4 or 8; any other speed is never the player's choice and is not sent
+      local b = nil; for _, v in ipairs({ 1.0, 4.0, 8.0 }) do if math.abs(sp - v) < 0.05 then b = v end end
+      local mine = S.spMineT and clock - S.spMineT < 0.6
+      -- (lane 64, task 64g; the lead's choice) A DROP with no mark of the player, i.e. a pause of a running copy or a
+      -- lower speed than the host's, is never sent: every speed control of the player is hooked (SPEED_MINE), so it
+      -- is this copy's game's own. Session l64f3: the friend's game dropped to 1 by itself 17 and 34 s after its
+      -- spotting (lane 81's "second drop" rule looks 10 s), both drops went to the host as the player's, and the
+      -- host went 8 -> 1. Now logged only; the host's next state line puts this copy back. A rise, an un-pause and
+      -- the player's own press go as before. Switch: Coop.m64speedDrop = false (a drop is sent as before).
+      local drop = (pz and not S.setPaused) or (not pz and not S.setPaused and b ~= nil and S.setSpeed ~= nil and b < S.setSpeed - 0.05)
+      if drop and not mine and C.m64speedDrop ~= false then
+        S.stats.speedDropKept = (S.stats.speedDropKept or 0) + 1
+        log("speed: this copy's game slowed or paused with no speed control of the player and no known cause of the game (now %.2f, paused %s): not sent (a drop is never sent), the host's is followed", sp, tostring(pz))
+        S.agree = false
+      elseif pz ~= S.setPaused or b then
+        if not mine then log("speed: changed here with no speed control of the player and no known cause of the game (now %.2f, paused %s): sent as the player's", sp, tostring(pz)) end
+        send(string.format("O SPEED %.2f %d", (pz or not b) and (S.hostSpeed or 1.0) or b, pz and 1 or 0))
+        S.speedHold = clock + 1.0; S.setPaused = pz; S.setSpeed = b or S.setSpeed; S.stats.speedSent = (S.stats.speedSent or 0) + 1
+      else S.agree = false end
+    end
+  end
+end
+C.speedWatchFn = speedWatch
+
 local function watch()
   local S = C.s; local p1 = S.p1; local clock = os.clock()
   local down = p1.RMB_pressed_b or p1.LMB_pressed_b
@@ -1114,6 +1226,7 @@ local function watch()
   -- Tell the host, which calls up the same unit (its state then comes back to every copy).
   if clock - (S.tRallyScan or 0) >= 0.3 then
     S.tRallyScan = clock; S.rsSeen = S.rsSeen or {}
+    if C.m82disCo ~= false then C.m82fn.selNote(S, clock) end      -- (task 82u) the selection at this look, for disPress
     -- a militia unit that the host knows has gone from this copy and the mod did not remove it: the player removed it
     -- (army panel, "remove unit"). Ask the host to remove the same unit.
     if S.milSeen then
@@ -1130,7 +1243,16 @@ local function watch()
             -- point, and a region that changes hands loses its units. Sent as "this player removed it", the host
             -- dismissed its own unit, which it may have been able to pay or still had standing.
             local pressed = (S.rmInT and clock - S.rmInT < 30.0) or (S.disbandT and clock - S.disbandT < 30.0)
-            if pressed then send(string.format("O REMOVE %d", hh)); log("this player removed unit %d: sent to the host", h)
+            -- (lane 82, task 82t) which press: the send-home button dismisses a mercenary COMPANY (every squad of
+            -- it), "remove unit" takes ONE squad. The line says which ("D" = the company's dismissal), so that the
+            -- host dismisses a company only when this player did; the later press of the two counts.
+            -- (task 82u) NOT by the order of the two presses: "remove unit" on one squad and then, before the game
+            -- had taken it away, the send-home button for a militia unit read as the company's dismissal, and the
+            -- host dismissed a company nobody had dismissed. The press is matched to the company (C.m82fn.byDis).
+            local byDis = C.m82dismiss ~= false and S.disbandT and clock - S.disbandT < 30.0 and (not S.rmInT or S.disbandT >= S.rmInT)
+            if C.m82dismiss ~= false and C.m82disCo ~= false then byDis = C.m82fn.byDis(S, h, clock) end
+            if S.m82coOf then S.m82coOf[h] = nil end
+            if pressed then send(string.format("O REMOVE %d%s", hh, byDis and " D" or "")); log("this player %s unit %d: sent to the host", byDis and "dismissed the company of" or "removed", h)
             else S.stats.goneByGame = (S.stats.goneByGame or 0) + 1; log("unit %d (%d on the host) went away here and this player did not remove it: not sent", h, hh) end
           end
         end
@@ -1189,6 +1311,7 @@ local function watch()
         -- friend's "remove unit" on it took it away here and sent nothing (measured). Every non-militia squad of this
         -- player that this mod made for a host squad counts as such a company.
         if ok and (st.merc or (not st.mil and S.l2h[h])) and S.seenT and S.seenT[h] then S.milSeen = S.milSeen or {}; S.milSeen[h] = toHost(h) end
+        if ok and not st.mil and C.m82disCo ~= false then C.m82fn.coNote(S, h) end      -- (task 82u) its company, while it lives
         if ok and st.mil then
           -- a militia unit of this player that the host has never listed: the player raised it here. Ask the host to raise one.
           -- "Not listed" is read from the host's full lists, never from the clock: the host's state must be flowing
@@ -1214,6 +1337,8 @@ local function watch()
             send(string.format("O RALLY %d %.0f %.0f %.0f", toHost(h), st.tx ~= 0 and st.tx or st.cx, st.ty ~= 0 and st.ty or st.cy, st.tz))
             S.localOrderT[h] = clock; S.stats.ralliesSent = (S.stats.ralliesSent or 0) + 1
             S.rsEcho = S.rsEcho or {}; S.rsEcho[h] = { out = true, t = clock }     -- (lane 74) see mirror(): waits for its echo
+            -- (task 82m) and his retinue called up by the same click (C.m82fn.retWith): the host calls them up in one request
+            pcall(C.m82fn.retWith, S, st.tx ~= 0 and st.tx or st.cx, st.ty ~= 0 and st.ty or st.cy, st.tz, clock)
           elseif was and was ~= 0 and st.rs == 0 and not (S.homeT and S.homeT[h] and clock - S.homeT[h] < 5.0) then
             -- (lane 16) Only when the player pressed the send-home button within the last 5 s (noted by the army
             -- module's hook on the command buttons; measured on two copies: the unit's status is 0 a third of a
@@ -1227,48 +1352,22 @@ local function watch()
             else S.stats.homeByGame = (S.stats.homeByGame or 0) + 1; log("unit %d went home here and this player did not send it: not sent", h) end
           end
         end
+        -- (lane 82, task 82m) THE PLAYER'S OWN RETINUE. The mirror acts on his unit only in a state this watcher has seen
+        -- (S.rsSeen), and that was kept for his militia alone, so his retinue was never mirrored. Its send-home made
+        -- here without OWNHOLD (the press within 5 s) goes to the host as his militia's does; its call-up goes with
+        -- his militia's (above: the game calls up a retinue under 5 men only in one request with a unit of 5).
+        if ok and st.ret and not st.mil and C.m82ownRet ~= false then
+          local was = S.rsSeen[h]; S.rsSeen[h] = st.rs
+          if was and was ~= 0 and st.rs == 0 and not (S.homeT and S.homeT[h] and clock - S.homeT[h] < 5.0) then
+            if S.disbandT and clock - S.disbandT < 5.0 then send(string.format("O HOME %d", toHost(h))); S.localOrderT[h] = clock
+              S.rsEcho = S.rsEcho or {}; S.rsEcho[h] = { out = false, t = clock }
+            else S.stats.homeByGame = (S.stats.homeByGame or 0) + 1; log("retinue %d went home here and this player did not send it: not sent", h) end
+          end
+        end
       end
     end
   end
-  -- Anyone may pause, un-pause and change speed. When this copy's pause or speed is not what the mod last set, the
-  -- player changed it: send it to the host and stop following the host for a second, until the change comes back.
-  --   status: proven on two copies (README sessions 16, 17)
-  -- For 10 s after a load the game itself puts the speed back to 1 (seen 4.5 s after a resync, session 17); that is
-  -- not the player, so nothing is sent then and the next state line from the host sets the speed again.
-  if clock - (S.tSpGame or 0) >= 0.25 then S.tSpGame = clock; gameChangedSpeed(S, clock) end      -- keeps its view of the notice list current
-  if S.setPaused ~= nil and clock >= (S.speedHold or 0) then
-    local pz = isPaused(); local sp = S.eng.gameSpeed
-    local differs = pz ~= S.setPaused or (not pz and math.abs(sp - (S.setSpeed or sp)) > 0.05)
-    if not differs then S.agree = true
-    -- The same within 3 s after the mod itself made a squad on this copy: the game answers a squad that appears
-    -- (bandits of a new camp, raiders, a rival's militia) by putting the speed back to 1. Measured 2026-11-12 with a
-    -- host and four friends: every "SPEED 1.00" a friend sent came within a second after "created squad for host"
-    -- or "stand-in squad" in its own log, on all four friends at once, and the host passed it on to everybody.
-    -- (S.modQuestT: the events module has just started one of the host's quests here; the game answers a new quest
-    -- message by going one speed step down: lane 16, measured on the plain game)
-    -- (lane 81) not when the player's own speed control ran (SPEED_MINE): his press in those seconds was lost before
-    elseif not (S.spMineT and clock - S.spMineT < 0.6) and (clock - (S.worldT or 0) < 10.0 or clock - (S.modSquadT or -100) < 3.0 or clock - (S.modQuestT or -100) < 3.0) then S.agree = false
-    -- Who changed it (lane 16)? The player's own speed control ran within 0.6 s (SPEED_MINE): his, sent below.
-    -- Otherwise, when the game itself did something that changes speed or pause (gameChangedSpeed above), it is the
-    -- game's: nothing is sent, and the host's next state line puts this copy back to the host's speed and pause
-    -- (for a full screen that means: time runs on behind it, as it does for the other players).
-    -- A change with neither mark is still sent as before, and logged, so that a cause nobody knows yet shows up.
-    elseif not (S.spMineT and clock - S.spMineT < 0.6) and gameChangedSpeed(S, clock) then
-      if S.agree then
-        S.stats.speedByGame = (S.stats.speedByGame or 0) + 1
-        log("speed: this copy's game changed speed or pause by itself (%s; now %.2f, paused %s): not sent, the host's is followed", tostring(S.spGameWhy), sp, tostring(pz))
-      end
-      S.agree = false
-    elseif S.agree then                      -- it agreed before and differs now: the player changed it
-      -- only the HUD's buttons give speed 1, 4 or 8; any other speed is never the player's choice and is not sent
-      local b = nil; for _, v in ipairs({ 1.0, 4.0, 8.0 }) do if math.abs(sp - v) < 0.05 then b = v end end
-      if pz ~= S.setPaused or b then
-        if not (S.spMineT and clock - S.spMineT < 0.6) then log("speed: changed here with no speed control of the player and no known cause of the game (now %.2f, paused %s): sent as the player's", sp, tostring(pz)) end
-        send(string.format("O SPEED %.2f %d", (pz or not b) and (S.hostSpeed or 1.0) or b, pz and 1 or 0))
-        S.speedHold = clock + 1.0; S.setPaused = pz; S.setSpeed = b or S.setSpeed; S.stats.speedSent = (S.stats.speedSent or 0) + 1
-      else S.agree = false end
-    end
-  end
+  speedWatch(S, clock)
 end
 
 -- ---------------------------------------------------------------- host: apply a friend's order
@@ -1310,7 +1409,21 @@ local function applyOrder(w)
     if h and sqValid(h) then
       local st = sqState(h)
       if st.mil and st.rs == 0 and sc:GetUnitCount({ Value = h }) == 0 then S.p1:removeSquad({ Value = h }); return "ok" end
-      if st.merc and not (C.sqBusy and C.sqBusy(h)) then S.p1:removeSquad({ Value = h }); return "ok" end
+      if st.merc and not (C.sqBusy and C.sqBusy(h)) then
+        -- (lane 82, task 82t) MEASURED: "remove squad" left the company's record and its pay contract on the host
+        -- (two companies with no squad, 29 and 30 days to the next pay). The friend's game dismissed the COMPANY, so
+        -- the host does the same with the game's own dismissal (the army panel's call: skill 0 on a squad of it),
+        -- which ends every squad of the company and its record. Refused by the game: the removal of before. ONLY
+        -- for a line that says "D" (the friend's send-home button): a plain line is the panel's "remove unit" for
+        -- ONE squad, and the company's other squads stay.
+        if C.m82dismiss ~= false and w[6] == "D" then
+          local okD, r = pcall(function() return sc:SetSkillActive({ Value = h }, 0, true, true) end)
+          if okD and r then S.m82dismT = os.clock(); S.stats.dismissed = (S.stats.dismissed or 0) + 1; log("a friend dismissed unit %d: its company dismissed here with the game's own dismissal", h); return "ok" end
+          log("a friend dismissed unit %d: the game's dismissal did not take it (%s): removed as a squad", h, tostring(r))
+        end
+        S.p1:removeSquad({ Value = h }); return "ok"
+      end
+    elseif h and w[6] == "D" and S.m82dismT and os.clock() - S.m82dismT < 5.0 then return "ok"      -- (task 82t) another squad of the company just dismissed
     end
     return "refused"
   end
@@ -1320,8 +1433,12 @@ local function applyOrder(w)
   end
   if kind == "RALLY" then           -- O RALLY <unit> <x> <y> <z>: a friend called up a militia unit; call up the same unit here
     local x, y, z = tonumber(w[6]), tonumber(w[7]), tonumber(w[8])
-    if h and x and y and sqValid(h) and sqState(h).rs == 0 and not C.rallyLocal(h, x, y, z or 0) then
-      S.rallyQ = S.rallyQ or {}; S.rallyQ[h] = { x = x, y = y, z = z or 0, t = os.clock() }     -- helper busy: retried in the driver
+    if h and x and y and sqValid(h) and sqState(h).rs == 0 then
+      -- (lane 82, task 82g item 3) kept for the end of this pass: the units of one pass go in one request (hostRallyFlush)
+      if C.m82hostBatch ~= false then S.rallyBatch = S.rallyBatch or {}; S.rallyBatch[#S.rallyBatch + 1] = { h = h, x = x, y = y, z = z or 0 }
+      elseif not C.rallyLocal(h, x, y, z or 0) then
+        S.rallyQ = S.rallyQ or {}; S.rallyQ[h] = { x = x, y = y, z = z or 0, t = os.clock() }     -- helper busy: retried in the driver
+      end
     end
     return "ok"
   end
@@ -1366,6 +1483,7 @@ local function hostInbox()
       elseif w[3] and tonumber(w[2]) and not stale(peer, w) then C.dispatch(peer, w, line) end
     end
   end
+  if S.rallyBatch then local okB, eB = pcall(C.m82fn.hostRallyFlush, S); S.rallyBatch = nil; if not okB then countErr(S, "hostRallyFlush", eB) end end   -- (task 82g item 3)
   -- keep chasing: re-send the attack approach until the squads are in contact
   local clock = os.clock()
   for h, c in pairs(S.chase) do
@@ -1402,16 +1520,24 @@ local function aliveList(h)
   return list
 end
 
-local function announce(h, st, again)
-  local S = C.s; local s = S.sc:GetSquad({ Value = h }); local op = s.ownerPawn; local kind = "P"
-  if valid(op) and op:GetAddress() ~= S.p1:GetAddress() then kind = op.isBandit and "B" or ("A" .. tostring(op:getPawnSetupIndex())) end
+-- the owner of a squad as the N line names it: P (this player), B (bandits), A<setup index> (another lord)
+local function ownerKind(s)
+  local S = C.s; local op = s.ownerPawn
+  if valid(op) and op:GetAddress() ~= S.p1:GetAddress() then return op.isBandit and "B" or ("A" .. tostring(op:getPawnSetupIndex())) end
+  return "P"
+end
+-- first, why: (lane 83, round 19) when the core first saw this new squad and what it waited for (see sqHeld)
+local function announce(h, st, again, first, why)
+  local S = C.s; local s = S.sc:GetSquad({ Value = h }); local kind = ownerKind(s)
   -- (lane 48, round 3) a bandit squad that holds a camp: the camp's place too ("camp=<x dm>,<y dm>,<z cm>", last word), so a friend
   -- makes the camp and takes the game's own squad of it as this one (coop_x_events.lua, E.campAt)
   local campTok = ""
   -- (k1: in whole cm the friend's camp list, keyed by decimetres, rounded 10182.5 to 10183 and took the camp for
   -- another one: it made a second camp and asked for a resync. So the place goes as the camp list's own key, dm.)
   -- (test switch, host console: Coop.m48noCampTok = true sends no camp place, so the friend takes the old path)
-  if kind == "B" and not again and not C.m48noCampTok then pcall(function() local cb = s.camp; if valid(cb) then local l = cb:K2_GetActorLocation(); campTok = string.format(" camp=%d,%d,%.0f", math.floor(l.X / 10 + 0.5), math.floor(l.Y / 10 + 0.5), l.Z) end end) end
+  -- (lane 83, round 18; TEST SWITCH Coop.m83testCampLate) while the camp counts as not set, no camp place is sent
+  local lateT = tonumber(C.m83testCampLate); local lateNow = lateT and first and os.clock() - first < lateT
+  if kind == "B" and not again and not C.m48noCampTok and not lateNow then pcall(function() local cb = s.camp; if valid(cb) then local l = cb:K2_GetActorLocation(); campTok = string.format(" camp=%d,%d,%.0f", math.floor(l.X / 10 + 0.5), math.floor(l.Y / 10 + 0.5), l.Z) end end) end
   -- (lane 52, round 3, second helper) a new camp's squad is announced at the mean of its men's own places, not at the
   -- game's centre for it: in a squad's first tick that centre is not where its men are (q6: 2.7 m beside them on the
   -- host, 43 to 1280 m on a friend), and the friend puts its men around the announced place
@@ -1419,8 +1545,11 @@ local function announce(h, st, again)
   if campTok ~= "" and C.m52camp ~= false then      -- (test switch, host console: Coop.m52camp = false)
     pcall(function() local mx, my, k = 0, 0, 0; for _, u in ipairs(unitsOf(h)) do if valid(u) then local q = u.realPos; mx = mx + q.X; my = my + q.Y; k = k + 1 end end; if k > 0 then ax, ay = mx / k, my / k end end)
   end
-  send(string.format("N %d %s %s %.0f %.0f %.0f %d %s%s%s", h, s.unitType:ToString(), kind, ax, ay, st.tz, st.n, (S.raised and S.raised[h]) or "-", again and " R" or "", campTok))
-  if not again then log("announced new squad %d %s %s", h, s.unitType:ToString(), kind) end
+  -- (lane 82, task 82t) the squad's company (Squad.companyID: -1 no company, 0 and up a hired mercenary company):
+  -- a friend made every squad for the host as company 0 (see C.m82fn.coHere)
+  local coTok = ""; pcall(function() local co = tonumber(s.companyID); if co and C.m82co ~= false then coTok = string.format(" co=%d", co) end end)
+  send(string.format("N %d %s %s %.0f %.0f %.0f %d %s%s%s%s", h, s.unitType:ToString(), kind, ax, ay, st.tz, st.n, (S.raised and S.raised[h]) or "-", again and " R" or "", campTok, coTok))
+  if not again then log("announced new squad %d %s %s%s", h, s.unitType:ToString(), kind, first and string.format(" (%.2f s after it was first seen; it waited %s)", os.clock() - first, why or "for nothing") or "") end
 end
 
 -- (join) Every squad of the host once more, marked "R" (again), for a friend that has just loaded a save alone.
@@ -1488,6 +1617,94 @@ end
 -- (lane 90) the timing proof's army note (coop_world.lua W.proofQ: a TEST TOOL, it does nothing unless the session
 -- check switched cfg.proof on): the soldiers per lord, dated in the tick this copy's squads changed
 local function armyNote(why) local Wm = rawget(C, "world"); if Wm and Wm.proofQ then pcall(Wm.proofQ, why) end end
+-- (lane 82, task 82f) whether the host sends a militia unit's names now (MT): when they differ from the last sent.
+-- An emptied list (the unit is home) FORGETS the last names, so every call-up sends them again: a friend's call-up
+-- waits up to 1 s for the host's fresh names (milFlush), and a repeat call-up of the same men sent none, so it went
+-- out about 1.1 s after the host's, after the friend's game had stopped being ready for it (rep82d: 0 of 5 repeats
+-- followed; with every lane 82 0.2.9 switch as before, call-up at +0.06 to +0.45 s: rep82e, 6 of 6).
+-- Test switch (host): Coop.m82mtAgain = false (as before).
+function C.mtWanted(K, str)
+  if str == "" then if C.m82mtAgain ~= false then K.tokS = nil end; return false end
+  if str ~= K.tokS then K.tokS = str; return true end
+  return false
+end
+
+-- (lane 83, round 19) A NEW SQUAD IS ANNOUNCED ONLY ONCE IT HAS STOOD (research/.../lane_s21_83/design_sqhold.txt).
+-- l88S23, day 416: rival A1's Brigands (18 men) were announced at the first full pass that saw them; their men were in
+-- this host's unit list for 0.21 s (UF +5x18, then -5x18) and the squad was gone 0.58 s later, while a friend made it
+-- 0.11 s after the line and showed its 18 men for about 1 s (the same event in l83r43a, at the same place: the test
+-- save's own). Now a squad first seen after the world's first full pass waits, in full passes only, until:
+--   1 it is still valid at a full pass at least Coop.m83sqStand s (0.4) after the pass that first saw it (the full
+--     pass is every 0.5 s: seen at two passes in a row);
+--   2 every man it counts is in the engine's unit list (l88S23's men had left it 0.37 s before the squad went), for at
+--     most Coop.m83sqListMax s (3.0) from first sight, then it goes anyway (as before, with a line);
+--   3 (round 17) a bandit squad's camp is set, for at most 1.5 s from first sight.
+-- One gone while it waits is never sent: no N, no G (the line "made and gone on the host"). Not held: a squad a friend
+-- raised or hired (S.raised: that friend's own action; the N line ties its own squad to this one), a squad with no men
+-- and a militia unit (see below). Off: Coop.m83sqHold = false (round 17's camp wait stays; Coop.m83bWait = false ends
+-- that too). S.sqNew: the squads that wait.
+local function engAddrs(S, clock)                 -- the engine's unit list as a set of addresses, read once per pass
+  if S.engAddrT == clock and S.engAddr then return S.engAddr end
+  local set = {}
+  pcall(function() local arr = S.eng.unitArr; local n = #arr; for i = 1, n do local okA, a = pcall(addrOf, un(arr[i])); if okA and a then set[a] = true end end end)
+  S.engAddr, S.engAddrT = set, clock
+  return set
+end
+local function menOut(S, h, n, clock)             -- how many of the squad's n men are not in the engine's unit list
+  if (tonumber(n) or 0) <= 0 then return 0 end
+  local set = engAddrs(S, clock); local inList = 0
+  for _, u in ipairs(unitsOf(h)) do local okA, a = pcall(addrOf, u); if okA and a and set[a] then inList = inList + 1 end end
+  return math.max(0, n - inList)
+end
+local function whyText(R) local t = {}; for _, k in ipairs({ "stood", "camp", "list" }) do if R.why[k] then t[#t + 1] = ({ stood = "to stand", camp = "for its camp", list = "for its men in the unit list" })[k] end end; return #t > 0 and table.concat(t, ", ") or "nothing" end
+local function sqHeld(S, h, clock)                -- true: this new squad waits (nothing more of it in this pass)
+  local hold = C.m83sqHold ~= false and not (S.raised and S.raised[h])
+  local campWait = C.m83bWait ~= false
+  if not hold and not campWait then return false end
+  S.sqNew = S.sqNew or {}
+  local R = S.sqNew[h]
+  if not R then
+    R = { t = clock, why = {} }; S.sqNew[h] = R; S.stats.sqNew = (S.stats.sqNew or 0) + 1
+    pcall(function() local s = S.sc:GetSquad({ Value = h }); R.typ = s.unitType:ToString(); R.kind = ownerKind(s) end)
+    pcall(function() R.n = S.sc:GetUnitCount({ Value = h }) end)
+  end
+  local age = clock - R.t
+  -- (lane 83, round 17) a new bandit squad whose camp is not set yet waits up to 1.5 s for it (l83r39a: announced
+  -- 0.14 s after the frame with no camp place, so a friend made the squad alone and later the camp with a second
+  -- squad of its own, taken away 0.06 s later: 18 brigands the host never had); with the camp place a friend makes
+  -- the camp and its squad together (E.campAt). Off: Coop.m83bWait = false.
+  if campWait then
+    local okB, isB, hasCamp = pcall(function()
+      local sq = S.sc:GetSquad({ Value = h }); local op = sq.ownerPawn
+      return valid(op) and op.isBandit == true, valid(un(sq.camp))
+    end)
+    -- (TEST SWITCH, round 18, host console: Coop.m83testCampLate = <s>) a new bandit squad's camp counts as not set for
+    -- its first <s> seconds (the l83r39a order: the squad before its camp), so the wait above is seen working
+    local late = tonumber(C.m83testCampLate)
+    if okB and isB and hasCamp and late and age < late then
+      hasCamp = false
+      if not S.bLateSaid then S.bLateSaid = true; log("new bandit squad %d: its camp taken as not set for %.1f s (test switch)", h, late) end
+    end
+    if okB and isB and not hasCamp and age < 1.5 then R.why.camp = true; return true end
+  end
+  if not hold then return false end
+  -- not held either: a squad with no men (nothing a friend could show before the host), and a militia unit (its men are
+  -- the town's villagers; made empty, it goes as before, so a friend makes it the militia way and not as a ready-made
+  -- squad: a call-up inside the hold would have named it with men)
+  local n, mil = 0, false
+  pcall(function() n = S.sc:GetUnitCount({ Value = h }) end)
+  pcall(function() mil = (tonumber(S.sc:GetSquad({ Value = h }).squadType) or 0) == 1 end)
+  if (tonumber(n) or 0) <= 0 or mil then return false end
+  if age < (tonumber(C.m83sqStand) or 0.4) then R.why.stood = true; return true end
+  local out = menOut(S, h, n, clock)
+  if out > 0 then
+    if age < (tonumber(C.m83sqListMax) or 3.0) then R.why.list = true; R.out = out; return true end
+    S.stats.sqListMax = (S.stats.sqListMax or 0) + 1
+    log("new squad %d (%s %s): %d of its %d men are not in this host's unit list after %.2f s: announced all the same", h, tostring(R.typ), tostring(R.kind), out, n, age)
+  end
+  return false
+end
+
 local function hostSnapshot(full)
   local S = C.s; local parts = {}; local seen = {}; local clock = os.clock()
   local noteWhy, noteAny = nil, false      -- (lane 90) a squad came, went, lost or gained men, or began or ended a rout
@@ -1497,18 +1714,43 @@ local function hostSnapshot(full)
     list = allSquads(); local inList = {}
     for _, h in ipairs(list) do inList[h] = true end
     for h in pairs(S.sq) do if not inList[h] then list[#list + 1] = h end end
+    -- (lane 83, round 19) and every new squad that waits (sqHeld), in a lord's list or not
+    if S.sqNew then for h in pairs(S.sqNew) do if not inList[h] and not S.sq[h] then list[#list + 1] = h; inList[h] = true end end end
   else
     list = {}
-    for h, K in pairs(S.sq) do if K.hot and clock - K.hot < 3.0 then list[#list + 1] = h end end
+    for h, K in pairs(S.sq) do
+      if K.hot and clock - K.hot < 3.0 then list[#list + 1] = h
+      elseif K.rcHot and clock - K.rcHot < 1.0 then list[#list + 1] = h      -- (task 82m) a retinue being called up under 5 men: its head count at once
+      -- (lane 82, task 82g) A CALL-UP OR SEND-HOME GOES OUT AT ONCE: a quiet militia unit or retinue whose rally status
+      -- changed is in this line (one read per such squad), not only in the next full line, up to 0.5 s later. A friend's
+      -- game takes the host's repeat call-up only while the unit's list of equipped recruits still holds 5 men, and that
+      -- list empties soon after the host's call-up (the host's stock line taking the kit out of the friend's houses is
+      -- one cause): in rep82h the kit fell at +0.43 s and the friend's first look at the call-up came at +0.49 s (the
+      -- squad line +0.11 to +0.54 s after the call-up, eqt82a). With this line the friend's call-up comes +0.05 to
+      -- +0.17 s after the host's (kit82a to kit82c). Test switch (host): Coop.m82rsFast = false (as before).
+      elseif C.m82rsFast ~= false and K.st and (K.st.mil or K.st.ret) then
+        local okR, rs = pcall(function() if not sqValid(h) then return nil end; return tonumber(S.sc:GetSquad({ Value = h }).rallyingStatus) end)
+        if okR and rs and rs ~= K.st.rs then list[#list + 1] = h; S.stats.rsFast = (S.stats.rsFast or 0) + 1 end
+      end
+    end
     if #list == 0 then return end
   end
   for _, h in ipairs(list) do
-    if sqValid(h) then
-      seen[h] = true
+    local live = sqValid(h)
+    if live then seen[h] = true end
+    -- (lane 83, round 19) a new squad that waits (sqHeld): nothing more of it in this pass. (Round 17's camp wait ran
+    -- on into the step below with no K: "attempt to index a nil value (local 'K')" ended the host's tick, l83r43a.)
+    if live and not S.sq[h] and S.baseDone and sqHeld(S, h, clock) then live = false end
+    if live then
       local st = sqState(h); local K = S.sq[h]
       if not K then
+        local R = S.sqNew and S.sqNew[h]; if R then S.sqNew[h] = nil end
         K = { n = st.n, list = aliveList(h), hot = clock }; S.sq[h] = K
-        if S.baseDone then announce(h, st); noteWhy = (noteWhy and (noteWhy .. ",") or "new ") .. h; noteAny = true end
+        if S.baseDone then
+          local waited = R and next(R.why) ~= nil
+          announce(h, st, nil, waited and R.t or nil, waited and whyText(R) or nil); noteWhy = (noteWhy and (noteWhy .. ",") or "new ") .. h; noteAny = true
+          if waited then local ms = (clock - R.t) * 1000; if ms > (S.stats.sqHeldMs or 0) then S.stats.sqHeldMs = math.floor(ms + 0.5) end end
+        end
       elseif st.n ~= K.n then
         noteAny = true
         local cur = aliveList(h); local has, places = {}, {}
@@ -1551,6 +1793,9 @@ local function hostSnapshot(full)
       --   17 face  the mean of its men's SMUnit.dir (degrees). Measured (lane 38 p2, host only): a line A->B given
       --            with formALineArmy leaves the men's dir pointing from A to B (0, 180, 90, 270 for the four ways)
       --   18 len   its men's spread along that direction (dm): the length of its line
+      --   19 rod   (lane 82, task 82j) Squad.ralliedOnDay, the day of its last call-up (or of its making): each copy's
+      --            rally routine stamps its own day, and a friend's day turns after the host's (or, after a catch-up,
+      --            before it), so a friend writes the host's (C.m82fn.rodTick)
       if full then
         local run, spd, face, len = 0, 0, -1, 0
         pcall(function()
@@ -1570,24 +1815,91 @@ local function hostSnapshot(full)
             end
           end
         end)
-        parts[#parts + 1] = string.format("%s,%d,%.0f,%d,%.0f", enc, run, spd * 10, face, len)
+        parts[#parts + 1] = string.format("%s,%d,%.0f,%d,%.0f,%d", enc, run, spd * 10, face, len, math.tointeger(st.rod) or -1)
       elseif enc ~= K.enc then parts[#parts + 1] = enc end
       K.enc = enc
       -- (round 2) another lord's militia: WHO its men are (their marks, family.name, as for deaths) whenever the list
       -- changes: "MT <squad> <mark,mark,...>". A friend calls up its own copy of the unit with the rally tool, whose men
       -- are other villagers from other houses: the muster gathered 45-58 m apart (s10). The friend takes these men.
-      if full and st.mil and K.list then
+      -- (lane 82, int19) and in the 20-a-second lines too, when the list changed (K.list is read again at each change of
+      -- the head count): at a call-up the names went only with the full lines, up to 0.5 s behind the head counts, so a
+      -- friend put a lord's militia to the older names and its retinue to the newer count (m82z1: 7 named, the host's
+      -- count 8; the friend showed 7 + 5, the host 7 + 4 then 8 + 5). Test switch: Coop.m82mtNow = false (as before).
+      if (full or C.m82mtNow ~= false) and st.mil and K.list then
         local okO, other = pcall(function() local op = S.sc:GetSquad({ Value = h }).ownerPawn; return valid(op) and op:GetAddress() ~= S.p1:GetAddress() end)
-        if okO and other then
+        -- (lane 82, int8) the player's own militia too (C.m82own): its men are the same villagers on every copy, but the
+        -- two games share them out between units in their own way (m82a: host 5+5 then 6+5, friend 5+6)
+        if okO and (other or C.m82own ~= false) then
           local t = {}; for _, e in ipairs(K.list) do if e.tok and e.tok ~= "-" then t[#t + 1] = e.tok end end
           table.sort(t); local str = table.concat(t, ",")
-          if str ~= K.tokS and str ~= "" then K.tokS = str; send(string.format("MT %d %s", h, str)) end
+          if C.mtWanted(K, str) then send(string.format("MT %d %s", h, str)); if not full then S.stats.mtNow = (S.stats.mtNow or 0) + 1 end end
+        end
+      end
+      -- (lane 82, task 82e) THE LISTS OF A MILITIA UNIT: its assigned and equipped recruits by mark, in the game's own
+      -- order: "ML <squad> <rally status> <a1,a2,...> <e1,e2,...>" ("-" for an empty list), read at most once a second a
+      -- unit and at once when its rally status changed, sent when they changed. The army card draws its count from them
+      -- ("<men>/<equipped>" up, "<equipped>/<size>" at home) and its word at home; the game calls up the equipped men. A
+      -- friend's own deal keeps other men after its send-homes (listTick), so the friend gives its men the host's units
+      -- and lets its region deal again. Every lord's militia. Test switch (host): Coop.m82lists = false.
+      -- (task 82f item 4c) a retinue's lists too: no deal is made for it, a friend checks its head of men (retShortTick)
+      if (st.mil or st.ret) and C.m82lists ~= false and (K.lsRs ~= st.rs or clock - (K.lsT or 0) >= 1.0) then
+        K.lsT = clock; K.lsRs = st.rs
+        local okL, a, e = pcall(function()
+          local s = S.sc:GetSquad({ Value = h })
+          local function marks(arr) local t = {}; for i = 1, #arr do local u = un(arr[i]); if valid(u) then t[#t + 1] = soldierTok(u) end end; return t end
+          return marks(s.assignedRecruits), marks(s.equippedRecruits)
+        end)
+        if okL then
+          local str = string.format("%d %s %s", st.rs, #a > 0 and table.concat(a, ",") or "-", #e > 0 and table.concat(e, ",") or "-")
+          -- and again every 10 s unchanged: a friend that joined or loaded a fresh world since has them then
+          if str ~= K.lsStr or clock - (K.lsSentT or 0) >= 10.0 then K.lsStr = str; K.lsSentT = clock; send("ML " .. h .. " " .. str); S.stats.mlSent = (S.stats.mlSent or 0) + 1 end
+        end
+      end
+      -- (lane 82, task 82f item 6) THE FATIGUE BAR: the card's bar is its men's mean stamina, and each copy's game drains
+      -- and restores its own men's stamina by their own walk (lst82d: the bars up to 0.030 apart while up; the session
+      -- check's uv section 0.01 apart at its day samples). While a militia unit or retinue is up, each man's stamina by
+      -- mark, up to twenty times a second: "MS <squad> <mark>:<thousandths>,..." when a man's value moved 0.002 since the
+      -- last line, at least every 2 s; a friend writes the host's values on the same men. Five a second were too few
+      -- (x82c: a friend's men that sprint to their places here drain about 0.06 a second faster: the bar 0.013 below the
+      -- host's between two lines). Test switch (host): Coop.m82stamina = false.
+      -- (task 82k) THE MEN'S CARRIED VALUES, ONE WRITER (MU, design_m82_k.txt): every man's stamina, morale, experience
+      -- and a militia man's gear, by mark, exactly, in place of MS (and of the stats module's ST Q / ST G, written by
+      -- place over MS's hold: uvm82a). Test switch (host and friend): Coop.m82mu = false (MS and ST Q / ST G as before).
+      if C.m82mu ~= false then
+        local okMu, eMu = pcall(C.m82fn.muSend, S, h, st, K, clock)
+        if not okMu then countErr(S, "muSend", eMu) end
+        local okMh, eMh = pcall(C.m82fn.mhSend, S, h, st, K, clock)   -- (task 82p) the headwear at home
+        if not okMh then countErr(S, "mhSend", eMh) end
+      elseif (st.mil or st.ret) and st.rs ~= 0 and C.m82stamina ~= false and clock - (K.msT or 0) >= 0.05 then
+        K.msT = clock
+        local okM, parts, moved = pcall(function()
+          local t, mv = {}, false; local last = K.msLast or {}
+          for _, e in ipairs(aliveList(h)) do
+            local v = math.floor((tonumber(e.u.stamina) or 0) * 1000 + 0.5)
+            t[#t + 1] = e.tok .. ":" .. v
+            local was = last[e.tok]; if not was or math.abs(was - v) >= 2 then mv = true end
+          end
+          return t, mv
+        end)
+        if okM and #parts > 0 and (moved or clock - (K.msSentT or 0) >= 2.0) then
+          K.msSentT = clock; K.msLast = {}
+          for _, p in ipairs(parts) do local tk, v = p:match("^(.*):(%-?%d+)$"); if tk then K.msLast[tk] = tonumber(v) end end
+          send("MS " .. h .. " " .. table.concat(parts, ",")); S.stats.msSent = (S.stats.msSent or 0) + 1
         end
       end
     end
   end
   if full then
     for h in pairs(S.sq) do if not seen[h] then S.sq[h] = nil; send("G " .. h); noteWhy = (noteWhy and (noteWhy .. "; ") or "") .. "gone " .. h; noteAny = true end end
+    -- (lane 83, round 19) a new squad gone while it waited (sqHeld) was never announced: no G line either
+    if S.sqNew then
+      for h, R in pairs(S.sqNew) do
+        if not seen[h] then
+          S.sqNew[h] = nil; S.stats.sqGoneHeld = (S.stats.sqGoneHeld or 0) + 1
+          log("new squad %d (%s %s, %s men) made and gone on the host in %.2f s, before it was announced (it waited %s): never sent", h, tostring(R.typ), tostring(R.kind), tostring(R.n), clock - R.t, whyText(R))
+        end
+      end
+    end
     S.baseDone = true
   end
   if full or #parts > 0 then
@@ -1597,6 +1909,56 @@ local function hostSnapshot(full)
   end
   if noteAny then armyNote(noteWhy) end
 end
+C.hostSnapshotFn = hostSnapshot  -- (lane 83, round 19) for the desk test (tests/lane83/t_sqhold.lua)
+
+-- (lane 64, task 64f) THE DEATHS OF ONE FRAME GO OUT IN ITS TICK. A death reaches a friend by one of three lines, each
+-- with its own look: a soldier's by the squad pass (D; a squad that moved or fought in the last 3 s is looked at every
+-- tick, every other one twice a second), a villager's by the events module's look (E PD, once a second), an animal's
+-- by its body look (E AD). Deaths of one host frame came to a friend one by one (forced l64dk1, case E: a villager and
+-- a farm animal of the town in one frame, the host's bodies there 1 -> 3, the friend's 1 -> 2 -> 3 with the 2 for
+-- 0.22 s; case G: two squads' men, 0.12 s apart). Now the host reads in every tick the length of each region's body
+-- list and its newest body (a death puts a body at the end of its region's list; a body taken away and a death in one
+-- frame keep the length): when that changed, every squad is looked at in this tick (full pass) and S.bodyT tells the
+-- events module to look at the villagers and the bodies in this tick too, so all lines of the frame go together.
+-- (the regions are taken again every 10 s and in a new world.) Test switch, host console: Coop.m64bodyTick = false.
+local function bodyLook(S, clock)
+  if not S.bodyRegs or S.bodyW ~= S.worlds or clock - (S.bodyRegsT or -1e9) >= 10.0 then
+    if S.bodyW ~= S.worlds then S.bodySig = nil end
+    S.bodyRegs = {}; S.bodyW = S.worlds; S.bodyRegsT = clock
+    local arr = S.eng.regions
+    for i = 1, #arr do local r = un(arr[i]); if valid(r) then S.bodyRegs[#S.bodyRegs + 1] = r end end
+  end
+  local n, tail = 0, 0
+  for _, r in ipairs(S.bodyRegs) do
+    if valid(r) then
+      local c = r.corpses; local m = #c
+      n = n + m
+      if m > 0 then local okA, a = pcall(function() return un(c[m]):GetAddress() end); if okA and type(a) == "number" then tail = (tail + a % 1000003) % 1000003 end end   -- (the length first: no read past the end)
+    end
+  end
+  local sig = n .. "/" .. tail
+  local was = S.bodySig; S.bodySig = sig
+  if was == nil or sig == was then return false end
+  S.bodyT = clock; S.stats.bodyTicks = (S.stats.bodyTicks or 0) + 1
+  return true
+end
+-- the host's squad look of one tick (the core's tick calls it; the desk test tests/lane64/t_bodylook.lua too)
+local function hostSnapStep(S, clock)
+  -- (lane 64, task 64f) the tick the host's bodies changed: every squad is looked at now (see bodyLook)
+  local bodyNow = false
+  if C.m64bodyTick ~= false then local okB, b = pcall(bodyLook, S, clock); if okB then bodyNow = b else countErr(S, "bodyLook", b) end end
+  -- the tick's death lines are held on a friend from this line to the UE the core sends after the modules (C.bodyHeld)
+  if bodyNow then send("UB"); S.bodyUB = clock end
+  if bodyNow or clock - (S.tFast or 0) >= 0.05 then
+    S.tFast = clock
+    -- (lane 47, round two) every squad's state twice a second (was four times); a squad that moved, fought or got an
+    -- order in the last 3 s stays at 20 a second. A change of a quiet squad reaches a friend at most 0.5 s after it
+    -- happened (was 0.25 s), then the squad is "hot"
+    local full = bodyNow or clock - S.tSnap >= 0.5; if full then S.tSnap = clock end
+    hostSnapshot(full)
+  end
+end
+C.bodyLookFn = bodyLook; C.hostSnapStepFn = hostSnapStep  -- (for the desk test tests/lane64/t_bodylook.lua)
 
 -- ---------------------------------------------------------------- friend: follow the host
 local function uidIndex()
@@ -1746,12 +2108,18 @@ local function removeSafe(h, why)
   if S.rmDone[h] and clock - S.rmDone[h] < 30.0 then return end
   S.rmByMod = S.rmByMod or {}; S.rmByMod[h] = clock          -- the watcher must not report this as the player's own removal
   if sc:GetUnitCount({ Value = h }) == 0 then
+    -- (task 82u) a squad with no man left whose torch is still in the air: removeTick takes it when the torch has landed
+    local tn0 = nil
+    if C.m82airAll ~= false then local _, _, t3 = C.m82fn.airAny(S, h); tn0 = t3 end
+    if tn0 and tn0 > 0 then S.rmQ[h] = { t = clock, why = why, haltT = clock }; log("squad %d is to be removed (%s): no man left, %d of its torches in the air: when they have landed", h, why, tn0); return end
     sc:RequestRemoveSquad({ Value = h }); S.rmDone[h] = clock; S.stats.removed = (S.stats.removed or 0) + 1
     log("squad %d removed (%s)", h, why)
     return
   end
   local fleeing = false; pcall(function() fleeing = sc:GetSquad({ Value = h }).Control == FLEEING end)
   local fast = sqQuiet(h, fleeing)                -- (lane 76) quiet for over 4 s already: nothing of its own is in the air
+  -- (task 82u) "quiet" is a guess from the squad's flags; the list is the fact: a torch of it in the air = not the short way
+  if fast and C.m82airAll ~= false then local _, _, tnF = C.m82fn.airAny(S, h); if tnF and tnF > 0 then fast = false; S.stats.fastHeldAir = (S.stats.fastHeldAir or 0) + 1 end end
   S.rmQ[h] = { t = clock, why = why, haltT = clock, fast = fast or nil, fled = fleeing or nil }
   if fast then S.stats.removedFast = (S.stats.removedFast or 0) + 1 end
   -- (lane 90) a young squad: every condition of the young way at the host's word, in the log
@@ -1764,6 +2132,20 @@ local function removeSafe(h, why)
       h, clock - y.t, tostring(y.hh), fast and "open" or "closed", tostring(y.stirred or "no"), tostring(K ~= nil and K.busy[h] ~= nil),
       tostring(fleeing), tostring(youngStir(h) or "quiet"), y.looks or 0)
   end
+  -- (lane 82, int21: A SQUAD'S TAKE-OUT IN ONE STEP) the short way waited for the next look (0.4 s on, looked at every
+  -- 0.5 s): l83r36a, a fled squad of A1 taken away on the host in one frame (11 men) stood here 0.9 s more, and this
+  -- copy's own game ended its flight first, 1 man then 10 (no removal of the mod's ran). A squad of the short way has
+  -- nothing of its own in the air (fled for over 4 s, or quiet for over 4 s), so it is taken away at the host's word,
+  -- in this tick; a young squad whose young way is open too (its quiet life was looked at just now: rm82a, the host's
+  -- AI took a company of 36 away 4.2 s after making it, in one frame; here 1.0 s later, also in one frame). The game's
+  -- own "remove squad" takes all the men in one frame (rm82a: 436 -> 400 on both copies). The 4 s rule is as before.
+  -- Test switch: Coop.rmNow = false (as before).
+  if fast and C.rmNow ~= false then
+    sc:RequestRemoveSquad({ Value = h }); S.rmQ[h] = nil; S.rmDone[h] = clock; S.stats.removed = (S.stats.removed or 0) + 1
+    S.stats.removedNow = (S.stats.removedNow or 0) + 1
+    log("squad %d removed at once (%s): %s for over 4 s, at the host's word", h, why, fleeing and "fled" or "quiet")
+    return
+  end
   -- A squad that flees here (the game's own rout, started with the host's) is not halted and its men are never
   -- "let die" (below): they became bodies in the player's region that the host does not have (lane 4, session 21:
   -- 8 fled bandits killed here, approval 46 against the host's 57 three days later through "unburied", then families
@@ -1771,7 +2153,42 @@ local function removeSafe(h, why)
   -- fleeing squad keeps "engaged" set here; it throws nothing). Tried on a fleeing squad of 4: gone at once, no
   -- bodies, no crash.
   if fleeing then
+    -- (task 82s: THE LATE SIDE) the 4 s are there for what the squad threw BEFORE it fled (a fleeing squad throws
+    -- nothing), so they count from the START of the flight, in seconds of running game, not from the host's word: a
+    -- squad that fled 2.5 s before the word waited 4 s after it (6.5 s of flight), over the owner's 3 s. Now the
+    -- entry keeps what is left of the flight's first 4 s (C.m82fn.rmFledTick counts it down every tick and removes
+    -- the squad at 0); a flight not noted yet (the look is every 0.5 s) counts from now. The 4 s after the word stay
+    -- as the upper bound (removeTick, unchanged). Switch: Coop.m82rmFled = false (the rule of before).
+    local K = S.calm; local q = S.rmQ[h]
+    if q and not fast and C.m82rmFled ~= false and K and K.world == S.worlds then
+      local part = 0
+      pcall(function() if not isPaused() and (tonumber(S.eng.gameSpeed) or 0) > 0.001 then part = math.max(0, math.min(clock - K.last, 1.0)) end end)
+      if not K.flee[h] then K.flee[h] = K.run + part end
+      q.fledLeft = math.max(0, 4.0 - (K.run + part - K.flee[h])); q.fledT = clock
+      log("squad %d is to be removed (%s): it flees here (for %.2f s), removed without a halt when it has fled for 4 s: in %.2f s of running game", h, why, 4.0 - q.fledLeft, q.fledLeft); return
+    end
     log("squad %d is to be removed (%s): it flees here, removed %s without a halt", h, why, fast and "at the next look (it has fled for over 4 s)" or "in 4 s"); return
+  end
+  -- (task 82u: A SQUAD THAT DOES NOT FLEE) the halt and the 4 s made every such squad over 3 s late. What the wait
+  -- guards is read (out/t82_projectile_static.txt, out/u82_melee_static.txt): a thrown torch that lands after its
+  -- thrower is destroyed; a man in a melee is safe to remove (the game clears every other man's pointers to him and
+  -- its pending hits test both sides; an arrow of a destroyed archer is skipped by the game, and MEASURED (run
+  -- rn82c1): the halt does not end an archer's volley task, so a test that waited for arrows and shooting tasks ran
+  -- into the 4 s again). So the squad goes at the host's word when no TORCH of it is in the air and no man of it
+  -- holds the torch task (C.m82fn.airAny); else it is halted as before and C.m82fn.rmAirTick looks every tick. The
+  -- 4 s rule (removeTick) stays the upper bound. Switch: Coop.m82airAll = false.
+  if C.m82airAll ~= false and not fast then
+    local airN, thr, tn = C.m82fn.airAny(S, h)
+    if tn == 0 and thr == 0 then
+      sc:RequestRemoveSquad({ Value = h }); S.rmQ[h] = nil; S.rmDone[h] = clock; S.stats.removed = (S.stats.removed or 0) + 1
+      S.stats.removedAirNow = (S.stats.removedAirNow or 0) + 1
+      log("squad %d removed at once (%s): no torch of it is in the air and no man of it holds the torch task (%d of its arrows in the air), at the host's word", h, why, airN or 0)
+      return
+    end
+    if tn then
+      local q = S.rmQ[h]; q.airAll = true; q.airMax = tn; q.thrMax = thr
+      log("squad %d waits: %d of its torches in the air, %d men on the torch task (it does not flee)", h, tn, thr)
+    end
   end
   pcall(function() sc:SetSkillActive({ Value = h }, HALT, true, true) end)
   log("squad %d is to be removed (%s): halted, removed %s", h, why, fast and "at the next look (quiet for over 4 s)" or "in 4 s")
@@ -1794,7 +2211,20 @@ local function removeTick(clock)
         q.fast = nil; log("squad %d did not stay quiet: removed by the 4 s rule", h)
       end
       local wait = q.fast and 0.4 or 4.0
-      if n > 0 and fleeing and clock - q.t < wait then
+      -- (task 82u) the waits here are wall-clock: under a pause a torch of the squad stays frozen in the air and the
+      -- removal after 4 s destroyed its thrower (the crash when the game ran on). Never while a torch of it is in the
+      -- air (a torch always lands: its flight is game time). Switch: Coop.m82airAll = false.
+      local torchN = nil
+      if C.m82airAll ~= false and (n == 0 or clock - q.t >= wait) then
+        local _, _, tn = C.m82fn.airAny(S, h); torchN = tn
+        if tn and tn > 0 and not q.heldAir then
+          q.heldAir = clock; S.stats.rmHeldAir = (S.stats.rmHeldAir or 0) + 1
+          log("squad %d: its wait is over but %d of its torches are still in the air: it waits for them", h, tn)
+        end
+      end
+      if torchN and torchN > 0 then
+        -- held
+      elseif n > 0 and fleeing and clock - q.t < wait then
         -- a fleeing squad: wait the 4 s, then remove it (next branch); never halted, never killed
       elseif n == 0 or (clock - q.t >= wait and (fleeing or clock - (S.busyT[h] or -100) > 4.0)) then
         sc:RequestRemoveSquad({ Value = h }); S.rmQ[h] = nil; S.rmDone = S.rmDone or {}; S.rmDone[h] = clock; S.stats.removed = (S.stats.removed or 0) + 1
@@ -1802,13 +2232,263 @@ local function removeTick(clock)
       elseif clock - q.t > 8.0 and not q.killed then
         q.killed = true
         if C.men and C.men.squadGone then pcall(C.men.squadGone, h) end   -- (lane 43) out of the native table first
-        local list = unitsOf(h); for _, u in ipairs(list) do pcall(function() u:just_die() end) end
-        log("squad %d would not calm down: its %d men were let die, removed when empty", h, #list)
+        local list = unitsOf(h); local toks = {}   -- (task 82g) each man in the log (the deaths of this copy the host did not tell)
+        for _, u in ipairs(list) do if #toks < 40 then toks[#toks + 1] = soldierTok(u) end; pcall(function() u:just_die() end) end
+        S.stats.calmKilled = (S.stats.calmKilled or 0) + #list
+        log("squad %d would not calm down: its %d men were let die, removed when empty (%s)", h, #list, table.concat(toks, ","))
       elseif clock - q.haltT > 3.0 then q.haltT = clock; pcall(function() sc:SetSkillActive({ Value = h }, HALT, true, true) end) end
     end
   end
 end
 C.removeTickFn = removeTick      -- (lane 76) for the desk test
+-- (task 82s) every tick on a friend: the fleeing squads that wait for the end of their flight's first 4 s (see
+-- removeSafe). Only seconds of running game count (a paused game keeps its arrows in the air). A squad that no
+-- longer flees goes back to the 4 s rule of removeTick.
+C.m82fn = C.m82fn or {}
+-- (task 82t: THE SHORT FLIGHT) What the 4 s really guard (out/t82_projectile_static.txt): the game keeps every arrow
+-- and thrown torch in one list (the actor PMaster, projArr), each with its thrower, a plain pointer to the man. "Remove
+-- squad" destroys the men; a torch that lands after that reads its destroyed thrower and the game crashes (session
+-- 20). Nothing else of a removed squad is read later. So the exact test replaces the blind wait for a FLEEING squad:
+-- it can go at the host's word when (1) no record still in the air (hasHit false) has one of its men as the thrower
+-- (compared by address, never read through; arrows counted too) and (2) every living man holds the flee task alone
+-- (task type 39: the game's first flee step gives it and it has no target, so he can no longer shoot or throw; before
+-- that step he still holds his old task). Returns the records in the air and the men not on the flee task; nil when
+-- anything cannot be read (the rule of before then). Measured (pj82 runs): a volley of 36 archers is in the air for
+-- 1.5 to 1.8 s. Switch: Coop.m82air = false.
+C.m82fn.air = function(S, h)
+  local ok, n, stray = pcall(function()
+    local pm = S.m82pm
+    if S.m82pmW ~= S.worlds or not valid(pm) then pm = FindFirstOf("PMaster"); S.m82pm = pm; S.m82pmW = S.worlds end
+    if not valid(pm) then return nil end
+    local arr = S.sc:GetSquad({ Value = h }).unitArr
+    local men, stray = {}, 0
+    for i = 1, #arr do
+      local u = un(arr[i])
+      if valid(u) then
+        men[u:GetAddress()] = true
+        if not u.dead then
+          local T = u.Tasks
+          if #T ~= 1 or tonumber(T[1].Type) ~= 39 then stray = stray + 1 end
+        end
+      end
+    end
+    local P = pm.projArr; local n = 0
+    for i = 1, #P do
+      local r = P[i]
+      if not r.hasHit then
+        local sh = r.shooter; local a = sh and sh:GetAddress()
+        if a and men[a] then n = n + 1 end
+      end
+    end
+    return n, stray
+  end)
+  if not ok or type(n) ~= "number" or type(stray) ~= "number" then return nil end
+  return n, stray
+end
+-- (task 82t: THE COMPANY OF A SQUAD MADE FOR THE HOST) spawnCompleteUnit's fifth argument is the squad's company. This
+-- copy passed 0 for every squad it made for the host: a rival's militia, raiders, and the squads of a company the
+-- host hired all stood here as "mercenary company 0", and so did this player's own first hire (this copy's game
+-- numbers its companies from 0). MEASURED (the 82t report, item 2): the player dismissed his own small company on a
+-- friend and the game ended every squad of company 0 there, also the 108 men of another company the host had hired;
+-- the mod passed each on and the host removed them all. Now the host names each new squad's company (N line, co=):
+-- no company (under 0) is made here with the host's value, as the host's game has it (the game's own flee ends read
+-- it); a hired company k of the host is made as company 1000 + k, a number this copy's game never gives its own
+-- hires, with no company record here (as before: the record is made only by the game's own hire). The host's company
+-- of each such squad is kept (S.m82co) for the dismissal below. Switch: Coop.m82co = false (0 for every squad).
+C.m82fn.coHere = function(S, hh, w)
+  if C.m82co == false then return 0 end
+  local co = nil
+  for i = 12, #w do local v = (w[i] or ""):match("^co=(%-?%d+)$"); if v then co = tonumber(v) end end
+  if not co then return 0 end                       -- a host that names none: as before
+  if co < 0 then return co end
+  S.m82co = S.m82co or {}; S.m82co[hh] = co
+  return 1000 + co
+end
+-- (task 82u: WHICH PRESS TOOK A SQUAD AWAY, MATCHED TO THE COMPANY AND NOT TO A TIME) 82t's watcher called a vanished
+-- squad "dismissed with its company" when the send-home button was the later of the two presses within 30 s. So
+-- "remove unit" on ONE squad of a company and then the send-home button for a militia unit dismissed the whole
+-- company on the host. Now a vanished squad is a company's dismissal only when all three hold:
+--   (1) it was a squad of a company this copy's GAME hired (its company number here is under 1000: the squads made
+--       for a company of the host carry 1000 + k and their dismissal is dismissTick's alone, never the watcher's);
+--   (2) the send-home button was pressed with a squad of THAT company in the lord's selection (disPress, called by
+--       the army module's hook on the button; the selection is read at the press, or, when the game has already
+--       emptied it, taken from this copy's last look, at most 0.3 s old); the press counts for 30 s, an upper bound;
+--   (3) this copy's game no longer holds the company's record (the game's own dismissal ends the record; "remove
+--       unit" leaves it). A record that cannot be read: not a dismissal.
+-- Everything else is one squad's removal. The order of the presses no longer matters: a dismissal followed by
+-- "remove unit" on a militia unit stays a dismissal. Switch: Coop.m82disCo = false (82t's rule).
+C.m82fn.coNote = function(S, h)
+  local okC, co = pcall(function() return tonumber(S.sc:GetSquad({ Value = h }).companyID) end)
+  if okC and co and co >= 0 then S.m82coOf = S.m82coOf or {}; S.m82coOf[h] = co end
+end
+C.m82fn.selNote = function(S, clock)                -- the lord's selection at this look (the watcher, every 0.3 s)
+  local t = {}
+  pcall(function() local sel = S.p1.selectedSquads; for i = 1, #sel do local h = sel[i].Value; if h ~= 0 then t[#t + 1] = h end end end)
+  S.m82sel = t
+end
+C.m82fn.disPress = function(S)
+  local clock = os.clock()
+  S.disbandT = clock
+  if C.m82disCo == false then return end
+  local t = {}
+  pcall(function() local sel = S.p1.selectedSquads; for i = 1, #sel do local h = sel[i].Value; if h ~= 0 then t[#t + 1] = h end end end)
+  if #t == 0 then t = S.m82sel or t end
+  local n = 0
+  for i = 1, #t do
+    local h = t[i]
+    local co = S.m82coOf and S.m82coOf[h]
+    if not co and sqValid(h) then local okC, v = pcall(function() return tonumber(S.sc:GetSquad({ Value = h }).companyID) end); if okC then co = v end end
+    if co and co >= 0 and co < 1000 then S.m82disCo = S.m82disCo or {}; S.m82disCo[co] = clock; n = n + 1 end
+  end
+  S.stats.disPress = (S.stats.disPress or 0) + 1
+  if n > 0 then S.stats.disPressCo = (S.stats.disPressCo or 0) + 1 end
+end
+C.m82fn.byDis = function(S, h, clock)
+  local co = S.m82coOf and S.m82coOf[h]
+  if not co or co < 0 or co >= 1000 then return false end
+  local t = S.m82disCo and S.m82disCo[co]
+  if not t or clock - t >= 30.0 then return false end
+  local okR, rec = pcall(function() local o = {}; return S.p1:GetMercenaryCompany(co, o) end)
+  if not okR then return false end
+  return not rec
+end
+-- (task 82t: THE DISMISSAL OF A COMPANY THE HOST HIRED, ON A FRIEND) MEASURED: the game's dismissal (the army panel's
+-- send-home button on a mercenary squad) does nothing here for such a squad: this copy's game has no record of the
+-- company and only says so. The army module notes the button's press (S.disbandT). 0.15 s after a press, every
+-- selected squad of this player that the mod made for a hired company of the host and that still stands is passed
+-- on to the host, once for each company ("O REMOVE", which the host now answers with the game's own dismissal of
+-- the company); the squads go here at the host's word. Switch: Coop.m82dismiss = false.
+C.m82fn.dismissTick = function(S, clock)
+  if C.m82dismiss == false or not S.disbandT or S.disbandT == S.m82disT then return end
+  if clock - S.disbandT < 0.15 then return end
+  S.m82disT = S.disbandT
+  if not S.m82co then return end
+  local sel = S.p1.selectedSquads; local done = {}
+  for i = 1, #sel do
+    local h = sel[i].Value; local hh = h ~= 0 and S.l2h[h] or nil
+    local co = hh and S.m82co[hh]
+    if co and not done[co] and sqValid(h) then
+      local okC, mine = pcall(function() return tonumber(S.sc:GetSquad({ Value = h }).companyID) end)
+      if okC and mine == 1000 + co then
+        done[co] = true; S.stats.dismissSent = (S.stats.dismissSent or 0) + 1
+        send(string.format("O REMOVE %d D", hh))
+        log("this player dismissed unit %d of the host's company %d (the game has no such company here): sent to the host", h, co)
+      end
+    end
+  end
+end
+-- (task 82u) the exact test for ANY squad: the records still in the air whose thrower is one of its men (all, and the
+-- torches alone), and its living men who hold the torch task in any place of their task list (51, torch a building:
+-- out/u82_melee_static.txt; the shooting tasks 36 and 37 are not counted: an arrow is safe). nil when anything
+-- cannot be read.
+C.m82fn.airAny = function(S, h)
+  local ok, n, thr, tn = pcall(function()
+    local pm = S.m82pm
+    if S.m82pmW ~= S.worlds or not valid(pm) then pm = FindFirstOf("PMaster"); S.m82pm = pm; S.m82pmW = S.worlds end
+    if not valid(pm) then return nil end
+    local arr = S.sc:GetSquad({ Value = h }).unitArr
+    local men, thr = {}, 0
+    for i = 1, #arr do
+      local u = un(arr[i])
+      if valid(u) then
+        men[u:GetAddress()] = true
+        if not u.dead then
+          local T = u.Tasks; local hit = false
+          for k = 1, #T do if tonumber(T[k].Type) == 51 then hit = true end end
+          if hit then thr = thr + 1 end
+        end
+      end
+    end
+    local P = pm.projArr; local n, tn = 0, 0
+    for i = 1, #P do
+      local r = P[i]
+      if not r.hasHit then
+        local sh = r.shooter; local a = sh and sh:GetAddress()
+        if a and men[a] then n = n + 1; local ty = tonumber(r.Type); if ty == nil then error("the record's type is not a number") end; if ty == 1 then tn = tn + 1 end end      -- r.Type: "type" is a method of the wrapper (it read as no number and a torch counted as an arrow: run rn82t1, the friend crashed); an unreadable type = no exact test
+      end
+    end
+    return n, thr, tn
+  end)
+  if not ok or type(n) ~= "number" or type(thr) ~= "number" then return nil end
+  return n, thr, tn
+end
+-- (task 82u) every tick on a friend: the squads that do not flee and wait for what they have in the air
+C.m82fn.rmAirTick = function(S, clock)
+  if C.m82airAll == false or not S.rmQ then return end
+  for h, q in pairs(S.rmQ) do
+    if q.airAll and not q.fledLeft then
+      if not sqValid(h) then S.rmQ[h] = nil
+      else
+        local airN, thr, tn = C.m82fn.airAny(S, h)
+        if tn == 0 and thr == 0 then
+          S.sc:RequestRemoveSquad({ Value = h }); S.rmQ[h] = nil; S.rmDone = S.rmDone or {}; S.rmDone[h] = clock
+          S.stats.removed = (S.stats.removed or 0) + 1; S.stats.removedAirWait = (S.stats.removedAirWait or 0) + 1
+          log("squad %d removed (%s, after %.2f s: no torch of it is in the air any more; it waited for %d torches in the air, %d men on the torch task)", h, q.why, clock - q.t, q.airMax or 0, q.thrMax or 0)
+        elseif tn then
+          q.airMax = math.max(q.airMax or 0, tn); q.thrMax = math.max(q.thrMax or 0, thr)
+        end
+      end
+    end
+  end
+end
+C.m82fn.rmFledTick = function(S, clock)
+  if C.m82rmFled == false then return end
+  -- the start of each flight, noted every 0.1 s (calmNote looks every 0.5 s: the removal came up to 0.5 s later
+  -- than the flight's 4 s); calmNote forgets it when the squad no longer flees
+  local K = S.calm
+  if K and K.world == S.worlds and clock - (S.fleeNoteT or -1e9) >= 0.1 then
+    S.fleeNoteT = clock
+    local part = nil
+    for _, h in ipairs(allSquads()) do
+      if not K.flee[h] and sqValid(h) then
+        local okF, fleeing = pcall(function() return S.sc:GetSquad({ Value = h }).Control == FLEEING end)
+        if okF and fleeing then
+          if part == nil then part = 0; pcall(function() if not isPaused() and (tonumber(S.eng.gameSpeed) or 0) > 0.001 then part = math.max(0, math.min(clock - K.last, 1.0)) end end) end
+          K.flee[h] = K.run + part
+        end
+      end
+    end
+  end
+  local Q = S.rmQ
+  if not Q then return end
+  local runs = nil
+  for h, q in pairs(Q) do
+    if q.fledLeft then
+      if not sqValid(h) then Q[h] = nil
+      else
+        local okF, fleeing = pcall(function() return S.sc:GetSquad({ Value = h }).Control == FLEEING end)
+        if not okF or not fleeing then
+          q.fledLeft = nil; log("squad %d no longer flees: removed by the 4 s rule", h)
+        else
+          if runs == nil then runs = false; pcall(function() runs = not isPaused() and (tonumber(S.eng.gameSpeed) or 0) > 0.001 end) end
+          local dt = clock - q.fledT; q.fledT = clock
+          if runs and dt > 0 then q.fledLeft = q.fledLeft - math.min(dt, 1.0) end
+          -- (task 82t) the exact test, every tick: nothing of it in the air and every man on the flee task = it goes
+          -- now. Something of it in the air: it waits for that also past the flight's 4 s (the 4 s after the word in
+          -- removeTick stay the upper bound). Not readable: the 4 s of the flight, as before.
+          local airN, stray = nil, nil
+          if C.m82air ~= false then airN, stray = C.m82fn.air(S, h) end
+          if airN == 0 and stray == 0 then
+            S.sc:RequestRemoveSquad({ Value = h }); Q[h] = nil; S.rmDone = S.rmDone or {}; S.rmDone[h] = clock
+            S.stats.removed = (S.stats.removed or 0) + 1; S.stats.removedAir = (S.stats.removedAir or 0) + 1
+            log("squad %d removed (%s, after %.2f s: it flees, nothing of it is in the air%s)", h, q.why, clock - q.t,
+              q.airMax and string.format("; it waited for %d in the air, %d men not yet on the flee task", q.airMax, q.strayMax or 0) or "")
+          else
+            if airN and (airN > (q.airMax or -1) or stray > (q.strayMax or -1)) then
+              if not q.airMax then log("squad %d waits: %d of its arrows or torches in the air, %d men not yet on the flee task", h, airN, stray) end
+              q.airMax = math.max(q.airMax or 0, airN); q.strayMax = math.max(q.strayMax or 0, stray)
+            end
+            if q.fledLeft <= 0 and not (airN and airN > 0) then
+              S.sc:RequestRemoveSquad({ Value = h }); Q[h] = nil; S.rmDone = S.rmDone or {}; S.rmDone[h] = clock
+              S.stats.removed = (S.stats.removed or 0) + 1; S.stats.removedFled = (S.stats.removedFled or 0) + 1
+              log("squad %d removed (%s, after %.2f s: it has fled for 4 s)", h, q.why, clock - q.t)
+            end
+          end
+        end
+      end
+    end
+  end
+end
 
 -- this copy just changed squad h on the host's behalf: do not report that change back as a player order
 local function touch(h) local S = C.s; S.known[h] = nil; S.mirT[h] = os.clock() end
@@ -1832,10 +2512,149 @@ local function rallyLocal(h, x, y, z)
   end)
   S.rallyT = S.rallyT or {}; S.rallyT[h] = os.clock(); S.helperRallyT = os.clock()
   S.stats.rallies = (S.stats.rallies or 0) + 1
-  log("rally: unit %d called up at %.0f,%.0f%s", h, x, y, ok and "" or (" FAILED " .. tostring(e)))
+  local okD, dd = pcall(function() return S.eng:getDaysTotal() end)          -- (task 82j) the day this copy stamps
+  log("rally: unit %d called up at %.0f,%.0f%s (day %s here)", h, x, y, ok and "" or (" FAILED " .. tostring(e)), okD and tostring(dd) or "?")
   return ok
 end
 C.rallyLocal = rallyLocal
+-- (lane 82, int8: THE MILITIA CALL-UP IN ONE STEP) several units of one lord called up in ONE helper request, so the
+-- game fills them in one frame. Baseline (lanes/lane_s21_82 mb82): the host's AI raises a lord's units together (A2's
+-- militia and retinue 0 -> 23 men in one frame), the friend raised them one per request, half a second apart (the
+-- helper is one slot until the game's build step takes its request): the friend showed 18 (one unit), a count the
+-- host never had. The game spreads one request's units around its spot (l82int7: the host's spots 82450, 83550, 84650
+-- around 83550), so the spot is the centre of the host's spots.
+local function rallyMany(list, x, y, z)
+  local S = C.s
+  if #list == 0 then return false end
+  if not rallyLocal(list[1], x, y, z) then return false end
+  local sel = {}; for _, h in ipairs(list) do sel[#sel + 1] = { Value = h } end
+  local ok = pcall(function() S.hp.selectedSquads = sel end)
+  for i = 2, #list do S.rallyT[list[i]] = os.clock() end
+  if #list > 1 then log("rally: units %s called up together (one request) at %.0f,%.0f%s", table.concat(list, ","), x, y, ok and "" or " (the selection could not be widened)") end
+  return ok
+end
+-- (lane 82, task 82g item 3) THE HOST CALLS UP A FRIEND'S UNITS OF ONE ORDER TOGETHER. A friend's player who calls up
+-- several of his units at once (one selection, one rally spot) has them called up by his game in one request, in one
+-- frame; his copy sends one O RALLY a unit, and the host called them up one by one (the helper is one slot: the second
+-- waited for the next look), so its region dealt its recruits again between the two and the second unit took other
+-- lists (cln82a part 7, the player's re-call made on the friend 5.5 s after his send-home: the second unit 11 men on the
+-- host against his 6, for 15.4 s, until the next send-home). The orders of one pass of the host's inbox are kept and
+-- called up here in one request a spot (rallyMany, the mirror's own; the spot the centre of their spots, units more
+-- than 30 m apart in requests of their own); with the helper busy each waits in the old queue. Test switch (host):
+-- Coop.m82hostBatch = false (one by one, as before).
+C.m82fn = C.m82fn or {}             -- (task 82f) lane 82's new steps as fields: the main chunk is at Lua's 200 locals
+-- (lane 82, task 82m) A RETINUE UNDER 5 MEN IS CALLED UP ONLY TOGETHER WITH A UNIT OF 5. The game's rally routine
+-- (RallySquads 4d79b40, read in test copy 4's game file) marks "rallying" only a selected unit at home with 5 equipped
+-- men (its first loop, 4d79ba7 to 4d79bbb), but when one unit of the selection passed that test its second loop
+-- (4d79f84 on) rallies the equipped men of EVERY selected unit, with no test of the unit (4d7a0cc to 4d7a0fb, each man
+-- "being rallied" at 4d7a7ed). So the player's retinue of 3 goes up in one click with his militia (its status stays 0
+-- until its last man joined, then 2: the kit path's ready test) and is refused when selected alone (ret82a, ret82b:
+-- the plain game and a modded host alone, the same). A friend's copy must give its game the same request:
+--   the host tells which retinue at home has men being rallied (retHint: "RC <squad> 1", repeated while it lasts, "RC
+--   <squad> 0" after), in the pass that sends its lord's call-up; a friend adds that retinue to the lord's units it
+--   calls up in that tick (milFlush), one request, as the host's game had it.
+-- retHas: this copy's retinue h is at home with a man in it or a man of it being rallied (the game's own flag).
+C.m82fn.retHas = function(S, h)
+  local ok, r = pcall(function()
+    local s = S.sc:GetSquad({ Value = h })
+    if (tonumber(s.rallyingStatus) or 0) ~= 0 then return false end
+    if (tonumber(S.sc:GetUnitCount({ Value = h })) or 0) > 0 then return true end
+    local arr = s.equippedRecruits; local n = #arr
+    for i = 1, n do local u = un(arr[i]); if valid(u) and u.isBeingRallied then return true end end
+    return false
+  end)
+  return ok and r == true
+end
+-- the host, every pass before its squad lines. Every lord's retinue. Test switch (host): Coop.m82retHint = false.
+C.m82fn.retHint = function(S, clock)
+  -- (task 82n) every tick, no pace of its own: its 0.05 s ran out of step with the squad look's (hostSnapStep), so a
+  -- look could send the militia's call-up one tick BEFORE the hint (jn82n0 s1Hx1: the hint at .250, a friend called
+  -- the militia up without the retinue at .340 and the retinue stayed home there for the whole call-up)
+  if C.m82retHint == false then return end
+  for h, K in pairs(S.sq) do
+    if K.st and K.st.ret and not K.st.mil and sqValid(h) then
+      if C.m82fn.retHas(S, h) then
+        K.rcHot = clock
+        if not K.rc or clock - (K.rcT or 0) >= 0.25 then
+          if not K.rc then S.stats.retHint = (S.stats.retHint or 0) + 1; log("rally: retinue %d is at home with men being called up (a call-up of under 5 men, with its lord's other units): told (RC)", h) end
+          K.rc = true; K.rcT = clock; send("RC " .. h .. " 1")
+        end
+      elseif K.rc then K.rc = nil; send("RC " .. h .. " 0") end
+    end
+  end
+end
+-- a friend, at its own call-up of his militia made here without OWNHOLD (the watcher's O RALLY): his retinue at home
+-- with men being rallied by the same click goes to the host with it, the same spot (the host calls them up together)
+C.m82fn.retWith = function(S, x, y, z, clock)
+  if C.m82ownRet == false then return end
+  S.retWithT = S.retWithT or {}
+  for h in pairs(S.mine) do
+    if sqValid(h) and not (S.retWithT[h] and clock - S.retWithT[h] < 5.0) then
+      local okS, st = pcall(sqState, h)
+      if okS and st and st.ret and not st.mil and st.rs == 0 and C.m82fn.retHas(S, h) then
+        S.retWithT[h] = clock
+        send(string.format("O RALLY %d %.0f %.0f %.0f", toHost(h), x, y, z or 0))
+        S.stats.retWith = (S.stats.retWith or 0) + 1
+        log("this player's call-up made here took his retinue %d with it: sent to the host with his militia's (O RALLY)", h)
+      end
+    end
+  end
+end
+-- a friend, in milFlush before its groups: every retinue the host hints (fresh: the host repeats it 4 times a second)
+-- that is at home here waits in the call-up queue as a hinted entry; it is called up only in a request with another
+-- unit of its lord (a retinue under 5 alone is refused by the game). Left alone for 2 s it is logged and counted once
+-- a hint (stats.retAlone): a fault to report, never a silent retry.
+C.m82fn.retQueue = function(S, clock)
+  local RC = S.retCall
+  if not RC or C.m82retHint == false then return end
+  for h, R in pairs(RC) do
+    if clock - R.t > 1.0 or not sqValid(h) then RC[h] = nil
+    else
+      local okS, st = pcall(sqState, h)
+      local H = S.host[h]
+      local called = S.rallyT and S.rallyT[h] and clock - S.rallyT[h] < 3.0
+      -- not while its men are already being called up here (the request went, or the player's own click acted here)
+      local has = C.m82fn.retHas(S, h)
+      -- (task 82n) why a hinted retinue is not queued, once a hint (jn82n1 s1Hx1: it stayed home with the hint told)
+      if not R.said then
+        R.said = true
+        log("rally: the host's hint for retinue %d: here status %s, men here or being called %s, host line %s, called here %.1f s ago: %s", h, okS and st and tostring(st.rs) or "?", tostring(has),
+          H and (tostring(H.rs) .. "/" .. tostring(H.n)) or "none", (S.rallyT and S.rallyT[h]) and (clock - S.rallyT[h]) or -1,
+          (okS and st and st.ret and st.rs == 0 and H and not has and not called) and "queued" or "NOT queued")
+      end
+      if okS and st and st.ret and st.rs == 0 and H and not has then
+        if not called then
+          S.callQ = S.callQ or {}
+          local q = S.callQ[h]; if not q then q = { t = clock, hint = true }; S.callQ[h] = q end
+          if q.hint then q.H = H end
+        end
+        if not R.alone and clock - R.t0 > 2.0 then
+          R.alone = true; S.stats.retAlone = (S.stats.retAlone or 0) + 1
+          log("rally: FAULT: retinue %d is being called up on the host (under 5 men, with its lord's units) and stayed at home here for %.1f s: no unit of its lord was called up here in the same tick", h, clock - R.t0)
+        end
+      end
+    end
+  end
+end
+C.m82fn.rallyMany = rallyMany
+C.m82fn.hostRallyFlush = function(S)
+  local B = S.rallyBatch
+  if not B or #B == 0 then return end
+  local groups = {}
+  for _, q in ipairs(B) do
+    local g
+    for _, G in ipairs(groups) do if math.abs(G.x0 - q.x) <= 3000 and math.abs(G.y0 - q.y) <= 3000 then g = G; break end end
+    if not g then g = { x0 = q.x, y0 = q.y, list = {}, sx = 0, sy = 0, z = q.z }; groups[#groups + 1] = g end
+    g.list[#g.list + 1] = q.h; g.sx = g.sx + q.x; g.sy = g.sy + q.y
+  end
+  for _, g in ipairs(groups) do
+    local x, y = g.sx / #g.list, g.sy / #g.list
+    if not rallyMany(g.list, x, y, g.z) then
+      S.rallyQ = S.rallyQ or {}
+      for _, h in ipairs(g.list) do S.rallyQ[h] = { x = x, y = y, z = g.z, t = os.clock() } end
+    elseif #g.list > 1 then S.stats.hostRallyMany = (S.stats.hostRallyMany or 0) + 1 end
+  end
+end
 -- A called-up militia unit of another lord here gets the host's head count (see the mirror): the last men (by id) leave
 -- the unit alive, or free recruits of the lord's nearest region join it. Returns the head count afterwards.
 function C.milFollow(h, st, H)
@@ -2064,15 +2883,927 @@ local function faceOf(h)
 end
 local function angDiff(a, b) local d = math.abs(a - b) % 360; return math.min(d, 360 - d) end
 
+-- (lane 82, task 82e) A FRIEND'S MILITIA LISTS ARE THE HOST'S. A militia unit's assigned and equipped recruits
+-- (Squad.assignedRecruits, equippedRecruits) give the army card its count ("<men>/<equipped>" up, "<equipped>/<size>"
+-- at home) and its word at home, and the game calls up the equipped men. They come from the region's own deal
+-- (Region::redistributeMilitiaRecruits; read in the game file, design_m82_lists.txt): it keeps every eligible man in
+-- the unit his assignedSquadID names, in the order of the region's residents, and deals the kit by that order. A
+-- friend's names step takes men out with removeFromSquad, which clears that man's unit and kit, and its own send-home
+-- deals before the host's kit is back in its houses: after one call-up its lists held other men (rst82b: the card
+-- 6/0 against 6/6 while up, 0/36 against 7/36 at home, up to 47 s; rst82e: unit 618's six equipped men other than the
+-- host's at every call-up, so its rally called them, the names step swapped all six for the host's, who walked in from
+-- their homes up to 78 m behind). The host sends each militia unit's lists by mark (ML lines); when this copy's lists
+-- of a unit at home differ, every man of the region is given the host's unit (assignedSquadID; men here that the
+-- host's units at home do not hold get none) and the region deals again with the game's own call; tried again a
+-- second later while they still differ (the host's kit may not be back in this copy's houses yet), at most 8 times for
+-- one set of the host's lists. lst82a: two men given, one deal: both units' lists the host's, in the host's order.
+-- Every lord's militia (a rival's man missing here cannot be given: counted). Test switch (friend): Coop.m82lists = false.
+local function marksOf(arr) local t = {}; for i = 1, #arr do local u = un(arr[i]); if valid(u) then t[#t + 1] = soldierTok(u) end end; return t end
+local function sameSeq(a, b) if #a ~= #b then return false end; for i = 1, #a do if a[i] ~= b[i] then return false end end; return true end
+-- this copy's militia units for which the host's lists came, grouped by their origin region
+local function regionLists(S)
+  local regions = {}
+  for h, L in pairs(S.hostLists or {}) do
+    if sqValid(h) then
+      local okS, st, s = pcall(sqState, h)
+      if okS and st and st.mil and s then
+        local okR, r, ra = pcall(function() local r = s.originRegion; return r, r:GetAddress() end)
+        if okR and valid(r) and ra then
+          local G = regions[ra]; if not G then G = { r = r, ra = ra, units = {} }; regions[ra] = G end
+          G.units[#G.units + 1] = { h = h, st = st, s = s, L = L }
+        end
+      end
+    end
+  end
+  return regions
+end
+-- a unit at home here against the host's last lists of it at home: equal, this copy's assigned and equipped marks
+local function homeEqual(U)
+  local H = U.L.home; if not H then return true end
+  local okL, a, e = pcall(function() return marksOf(U.s.assignedRecruits), marksOf(U.s.equippedRecruits) end)
+  if not okL then return true end
+  return sameSeq(a, H.a) and sameSeq(e, H.e), a, e
+end
+-- every man of region G given the host's unit, then the region's own deal; the units at home read again
+local function dealAsHost(S, G, why)
+  local want, homeSet = {}, {}
+  for _, U in ipairs(G.units) do
+    if U.st.rs == 0 and U.L.home then homeSet[U.h] = true; for _, m in ipairs(U.L.home.a) do want[m] = U.h end
+    elseif U.L.rs ~= 0 then for _, m in ipairs(U.L.a) do want[m] = U.h end end
+  end
+  local given, missing, seen = 0, 0, {}
+  pcall(function()
+    local arr = G.r.residents
+    for i = 1, #arr do
+      local u = un(arr[i])
+      if valid(u) then
+        local tk = soldierTok(u)
+        if tk ~= "-" then
+          seen[tk] = true
+          local okC, cur = pcall(function() return u.assignedSquadID.Value end)
+          if okC and cur then
+            local target = want[tk]
+            if target == nil and homeSet[cur] then target = 0 end         -- here in a unit at home, in none of the host's
+            if target ~= nil and target ~= cur and (target == 0 or homeSet[target]) and (cur == 0 or homeSet[cur] or not sqValid(cur)) then
+              if pcall(function() u.assignedSquadID.Value = target end) then given = given + 1 end
+            end
+          end
+        end
+      end
+    end
+  end)
+  local miss = {}
+  for m in pairs(want) do if not seen[m] then missing = missing + 1; if #miss < 6 then miss[#miss + 1] = m end end end
+  table.sort(miss)
+  local okD = pcall(function() G.r:redistributeMilitiaRecruits() end)
+  S.stats.lsDeal = (S.stats.lsDeal or 0) + 1
+  local allEq, sameCounts, res, mine = true, true, {}, {}
+  for _, U in ipairs(G.units) do
+    if homeSet[U.h] then
+      local okS, st, s = pcall(sqState, U.h)
+      if okS and s then U.s = s end
+      local eq, a, e = homeEqual(U)
+      if not eq then allEq = false end
+      if not (a and e and #a == #U.L.home.a and #e == #U.L.home.e) then sameCounts = false end
+      res[#res + 1] = string.format("%d as %d/%d eq %d/%d%s", U.h, a and #a or -1, #U.L.home.a, e and #e or -1, #U.L.home.e, eq and "" or " differs")
+      if U.L.rs == 0 then mine[#mine + 1] = U.h .. "=" .. (a and table.concat(a, ",") or "?") .. "|" .. (e and table.concat(e, ",") or "?") end   -- as listTick keys them
+    end
+  end
+  table.sort(mine); G.mineKey = table.concat(mine, ";")          -- this copy's lists after the deal (listTick: a later change of them re-arms)
+  if allEq then S.stats.lsEqual = (S.stats.lsEqual or 0) + 1 else S.stats.lsDiffer = (S.stats.lsDiffer or 0) + 1 end
+  local tag = "?"; pcall(function() tag = G.r.regionUniqueTag:ToString() end)
+  log("lists: region %s dealt again (%s) with the host's units: %d men given their unit, %d named not here%s, the deal %s: %s (%s)", tag, why, given, missing,
+    missing > 0 and (" (" .. table.concat(miss, ",") .. ")") or "", okD and "called" or "FAILED", allEq and "the host's lists" or "still other", table.concat(res, ", "))
+  -- the host's lists name men this copy has not got (a new family's members can bear other names here: the people
+  -- module makes them by their family's place): with the counts the host's, no further deal can do better
+  return allEq, (not allEq) and missing > 0 and sameCounts
+end
+-- every 0.25 s: a region whose units at home (here and on the host, the host's lists settled 0.3 s, this copy's unit
+-- home 0.3 s) hold other men than the host's lists is dealt again: the first four tries 0.5 s apart (the host's kit may
+-- not be back in this copy's houses yet at the first), then once a second, 8 for one set of the host's lists. A region
+-- left after 8 (or because the men it misses are not here) is tried again when the host's lists change or this copy's
+-- own lists change since. Hands off for 3 s after the lord's number of units changed here (the player's own new or
+-- removed unit: the host's lists of it come after the host took it).
+local function listTick(S, clock)
+  if C.m82lists == false or not S.hostLists then return end
+  if clock - (S.lsLook or 0) < 0.25 then return end
+  S.lsLook = clock
+  S.lsReg = S.lsReg or {}; S.lsHome = S.lsHome or {}
+  for ra, G in pairs(regionLists(S)) do
+    local R = S.lsReg[ra]; if not R then R = { tries = 0, t = -1e9, chT = -1e9 }; S.lsReg[ra] = R end
+    local okN, nSq = pcall(function() return #G.r.ownerPawn.commandedSquads end)
+    if okN and nSq then if R.nSq and R.nSq ~= nSq then R.chT = clock end; R.nSq = nSq end
+    local keys, mine, settled, differ = {}, {}, clock - R.chT >= 3.0, 0
+    for _, U in ipairs(G.units) do
+      if U.st.rs == 0 then S.lsHome[U.h] = S.lsHome[U.h] or clock else S.lsHome[U.h] = nil end
+      if U.st.rs == 0 and U.L.rs == 0 and U.L.home then
+        keys[#keys + 1] = U.h .. "=" .. U.L.home.key
+        if clock - U.L.t < 0.3 or clock - S.lsHome[U.h] < 0.3 then settled = false end
+        local eq, a, e = homeEqual(U)
+        if not eq then differ = differ + 1 end
+        mine[#mine + 1] = U.h .. "=" .. (a and table.concat(a, ",") or "?") .. "|" .. (e and table.concat(e, ",") or "?")
+      end
+    end
+    table.sort(keys); local hk = table.concat(keys, "|")
+    table.sort(mine); local mk = table.concat(mine, ";")
+    if hk ~= R.key then R.key = hk; R.tries = 0; R.said = nil
+    elseif R.said and R.mineKey and mk ~= R.mineKey then R.tries = 0; R.said = nil; S.stats.lsRearm = (S.stats.lsRearm or 0) + 1 end   -- this copy's own lists moved since
+    local gap = R.tries < 4 and 0.5 or 1.0
+    if differ > 0 and settled and clock - R.t >= gap then
+      if R.tries < 8 then
+        R.t = clock; R.tries = R.tries + 1
+        local _, unmatched = dealAsHost(S, G, "lists at home differ, try " .. R.tries)
+        R.mineKey = G.mineKey
+        if unmatched then R.tries = 8; R.said = true; S.stats.lsUnmatched = (S.stats.lsUnmatched or 0) + 1
+          log("lists: the counts are the host's; the men left differ only by men named on the host and not here: left until the host's lists or this copy's change") end
+      elseif not R.said then R.said = true; S.stats.lsGaveUp = (S.stats.lsGaveUp or 0) + 1; log("lists: a region's units at home still hold other men than the host's after 8 deals: left until the host's lists or this copy's change") end
+    end
+  end
+end
+-- (the host's call-up) this copy's unit is made the host's last lists at home first, so its rally calls the host's men
+local function listsBeforeCall(S, h, clock)
+  if C.m82lists == false or C.m82listsCall == false or not (S.hostLists and S.hostLists[h] and S.hostLists[h].home) then return end
+  S.lsCallT = S.lsCallT or {}
+  if clock - (S.lsCallT[h] or -1e9) < 0.25 then return end          -- the mirror looks 20 times a second while it waits
+  S.lsCallT[h] = clock
+  for ra, G in pairs(regionLists(S)) do
+    for _, U in ipairs(G.units) do
+      if U.h == h and U.st.rs == 0 and not homeEqual(U) then
+        S.lsReg = S.lsReg or {}
+        local R = S.lsReg[ra]; if not R then R = { tries = 0, t = -1e9, chT = -1e9 }; S.lsReg[ra] = R end
+        if clock - R.t >= 0.25 then R.t = clock; S.stats.lsAtCall = (S.stats.lsAtCall or 0) + 1; dealAsHost(S, G, "the host's call-up of " .. h) end
+        return
+      end
+    end
+  end
+end
+
+-- (lane 82, task 82f item 4c) A RETINUE SHORT OF A MAN HERE. No step gives a retinue a man it lacks (its men are no
+-- recruits: the region's deal gives it none, and the retinue's gather joins only men assigned to it). lst82e: one of
+-- A2's retinue men left it on this copy only and his body lay here only; from then its unit here held 4 men against
+-- the host's 5 and the game refused its call-up (minimum 5 recruits): status 0 against the host's 1 and 2 for 6.7 s, the
+-- card's word "missing recruits" for 50 s. When a retinue's assigned list here is shorter than the host's (its ML
+-- lines) for 5 s, this copy asks the host for a repair (the join module's own ask), at most once in 10 minutes. Twice a
+-- second. Test switch (friend): Coop.m82retShort = false.
+C.m82fn = C.m82fn or {}             -- (task 82f) lane 82's new steps as fields: the main chunk is at Lua's 200 locals
+C.m82fn.retShortTick = function(S, clock)
+  if C.m82retShort == false or not S.hostLists then return end
+  if clock - (S.retShortLook or 0) < 0.5 then return end
+  S.retShortLook = clock
+  S.retShortT = S.retShortT or {}
+  for h, L in pairs(S.hostLists) do
+    local short = false
+    if sqValid(h) then
+      local okS, st, s = pcall(sqState, h)
+      if okS and st and st.ret and not st.mil and s then
+        local okA, na = pcall(function() return #s.assignedRecruits end)
+        local hostN = #(L.a or {})
+        if okA and na and na < hostN then
+          short = true
+          S.retShortT[h] = S.retShortT[h] or clock
+          if clock - S.retShortT[h] >= 5.0 and clock - (S.retRepairT or -1e9) >= 600.0 and C.join and C.join.requestRepair then
+            S.retRepairT = clock; S.stats.retShort = (S.stats.retShort or 0) + 1
+            log("rally: retinue %d holds %d men here, %d on the host, for 5 s (a man lost here only): the host is asked for a repair", h, na, hostN)
+            C.join.requestRepair("retinue " .. h .. " short here")
+          end
+        end
+      end
+    end
+    if not short then S.retShortT[h] = nil end
+  end
+end
+
+-- (lane 82, task 82h) SQJOIN: A MAN JOINS HIS UNIT HERE BY THE GAME'S OWN KIT PATH ONLY UP TO THE HOST'S COUNT. A called-up
+-- man joins at his kit at each copy's own pace (SMUnit::equipMilitaryEquipment's call of turnToSoldierJoinSquad), so a
+-- friend's unit was a man ahead of the host's for up to 2.4 s (82g: wsee82a, cln82b; the player's own call-up made here
+-- 3.66 s), a count the host never had, on the card and over the unit. The native piece (coop_patch 0.9.35, SQJOIN)
+-- holds that join while this copy's men count of the unit is at the host's head count, read in the very call (several
+-- men a frame are counted one by one): the man takes his kit and stays out; the names step takes him in by name when
+-- the host has him (he is in the region's late list only), the retinue's gather by its count. The table: every militia
+-- unit and retinue the host's state names, of any lord and the player's own too, with the host's head count while its
+-- unit is up, else 0 (a call-up made here waits for the host's men). Sent when it changes and every 0.5 s (the native
+-- lease is 2 s); ON in each world while this copy plays in it, OFF while a save loads. Test switch (friend):
+-- Coop.m82sqjoin = false (every kit-path join runs, as before).
+C.m82fn.sqTick = function(S, clock)
+  local P = C.patch
+  if not (P and P.fn and P.send) then return end
+  local Q = S.sqj; if not Q or Q.world ~= S.worlds then Q = { world = S.worlds, on = false, key = nil, t = -1e9, chkT = clock }; S.sqj = Q end
+  local want = C.m82sqjoin ~= false and not C.hold and S.worldT ~= nil and clock - S.worldT > 2.0
+  if want and Q.no then return end
+  if not want then
+    if Q.on then Q.on = false; P.send("SQJOIN OFF"); P.tick(); log("SQJOIN off (%s)", C.hold and "a load" or "the switch") end
+    return
+  end
+  if not Q.on or clock - Q.chkT >= 10.0 then        -- (again every 10 s: an ALLOFF from elsewhere takes it out)
+    Q.chkT = clock
+    local it = P.status().items.SQJOIN
+    -- only "unavailable" is final for this world; no SQJOIN line (a native piece older than 0.9.35, or a status file
+    -- read while the native piece rewrote it) is asked again at the next look
+    if not it then if not Q.missSaid then Q.missSaid = true; log("SQJOIN: no SQJOIN line in the native status (older than 0.9.35?): asked again") end; return end
+    if it.state == "unavailable" then Q.no = true; log("SQJOIN not available here (%s): a man joins at his kit as the game does", tostring(it.why)); return end
+    if it.state ~= "on" or not Q.on then
+      if Q.on then S.stats.sqAgain = (S.stats.sqAgain or 0) + 1 end
+      P.send("SQJOIN ON"); Q.on = true; Q.key = nil; log("SQJOIN on (a man joins by the kit path here only up to the host's count)")
+    end
+  end
+  Q.ty = Q.ty or {}                                 -- each squad's kind, kept for this world
+  local ent = {}
+  for h, H in pairs(S.host or {}) do
+    local ty = Q.ty[h]
+    if ty == nil then
+      local okS, st = pcall(sqState, h)
+      ty = (okS and st) and ((st.mil and "m") or (st.ret and "r") or "-") or nil
+      if ty then Q.ty[h] = ty end
+    end
+    -- (task 82m) a retinue's count whatever its status: called up under 5 men (with its lord's militia) its status
+    -- stays 0 on the host until its last man joined, and its men joined here were all held (pr82b cycle 4)
+    -- (task 82n) a militia unit the join step rules: 0, every kit-path join held (its men join by the step alone)
+    -- (task 82o) and the player's own retinue the join step rules (jsRet): 0 too
+    if (ty == "m" and C.m82fn.jsRuled(S, h)) or (ty == "r" and C.m82fn.jsRet(S, h)) then ent[#ent + 1] = h .. "=0"
+    elseif ty == "m" or ty == "r" then ent[#ent + 1] = h .. "=" .. ((((H.rs or 0) ~= 0 or (ty == "r" and C.m82retHint ~= false)) and math.tointeger(tonumber(H.n) or 0)) or 0) end
+  end
+  table.sort(ent)
+  local key = #ent > 0 and table.concat(ent, ",") or "-"
+  if key ~= Q.key or clock - Q.t >= 0.5 then
+    if key ~= Q.key then S.stats.sqSet = (S.stats.sqSet or 0) + 1 end
+    Q.key = key; Q.t = clock
+    P.send("SQJOIN SET " .. key); P.tick()
+  end
+end
+
+-- (lane 82, task 82r) FLEEEND: THIS COPY'S GAME ENDS A FLEEING SQUAD BY ITSELF ONLY WHEN THE HOST'S LIST NO LONGER HOLDS
+-- IT. Each copy's game ends a routed squad at its own moment (off the map, or at its flee target: the game's
+-- updateFleeingSquad): l89ac, a brigand squad's 8 men gone here 1.3 s before the host's (un 415, en 416). The native
+-- piece (coop_patch 0.9.44, FLEEEND) holds the game's three ends of a fleeing squad while the squad is in the table
+-- sent here: the squads of this copy that the host's last full list held (S.seenT at or after S.lastFullT), and only
+-- while that list is under 1 s old (the link is alive) and the world has had its third full list (the orphan rule's
+-- own start). Anything else (no table, an old table, a squad the host no longer lists, an older native piece): the
+-- game ends the squad as it always did, and the orphan rule removes it as before, whichever comes first. Sent when the
+-- table changes and every 0.5 s (the native lease is 2 s). Each squad the native piece holds is said once in the log.
+-- Switches (friend console): Coop.m82fleeEnd = false (off: as 0.9.42); Coop.m82fleeEnd = "watch" (the native piece
+-- counts what it would hold and holds nothing: the control of the proof).
+C.m82fn.feTable = function(S, clock)
+  local ent = {}
+  local fullT = S.lastFullT
+  if fullT and clock - fullT < 1.0 and S.fullWorld == S.worlds and (S.fullSeen or 0) >= 3 and S.seenT then
+    for h, t in pairs(S.seenT) do if t >= fullT and S.host[h] then ent[#ent + 1] = h end end
+  end
+  table.sort(ent)
+  local over = #ent > 256
+  if over then for i = #ent, 257, -1 do ent[i] = nil end end
+  return ent, over
+end
+C.m82fn.feTick = function(S, clock)
+  local P = C.patch
+  if not (P and P.fn and P.send) then return end
+  local Q = S.fle; if not Q or Q.world ~= S.worlds then Q = { world = S.worlds, on = false, key = nil, t = -1e9, chkT = clock, said = {}, saidT = -1e9 }; S.fle = Q end
+  local sw = C.m82fleeEnd
+  local mode = sw == "watch" and "watch" or "on"
+  local want = sw ~= false and not C.hold and S.worldT ~= nil and clock - S.worldT > 2.0
+  if want and Q.no then return end
+  if not want then
+    if Q.on then Q.on = false; P.send("FLEEEND OFF"); P.tick(); log("FLEEEND off (%s)", C.hold and "a load" or "the switch") end
+    return
+  end
+  if not Q.on or Q.mode ~= mode or clock - Q.chkT >= 10.0 then        -- (again every 10 s: an ALLOFF from elsewhere takes it out)
+    Q.chkT = clock
+    local it = P.status().items.FLEEEND
+    -- no FLEEEND line: a native piece older than 0.9.44 (the game ends its fleeing squads as before), or a status
+    -- file read while it was rewritten: asked again at the next look
+    if not it then if not Q.missSaid then Q.missSaid = true; log("FLEEEND: no FLEEEND line in the native status (older than 0.9.44?): asked again") end; return end
+    if it.state == "unavailable" then Q.no = true; log("FLEEEND not available here (%s): this copy's game ends a fleeing squad as before", tostring(it.why)); return end
+    if it.state ~= mode or not Q.on or Q.mode ~= mode then
+      if Q.on and Q.mode == mode then S.stats.feAgain = (S.stats.feAgain or 0) + 1 end
+      P.send(mode == "watch" and "FLEEEND WATCH" or "FLEEEND ON"); Q.on = true; Q.mode = mode; Q.key = nil
+      log(mode == "watch" and "FLEEEND watch (the native piece counts the ends it would hold; this copy's game ends a fleeing squad as before)"
+          or "FLEEEND on (this copy's game ends a fleeing squad only when the host's list no longer holds it)")
+    end
+  end
+  local ent, over = C.m82fn.feTable(S, clock)
+  if over and not Q.overSaid then Q.overSaid = true; log("FLEEEND: FAULT: over 256 squads in the host's list: the rest are not in the table (their ends run as before)") end
+  local key = #ent > 0 and table.concat(ent, ",") or "-"
+  if key ~= Q.key or clock - Q.t >= 0.5 then
+    if key ~= Q.key then S.stats.feSet = (S.stats.feSet or 0) + 1 end
+    Q.key = key; Q.t = clock
+    P.send("FLEEEND SET " .. key); P.tick()
+  end
+  -- each squad the native piece holds (or, watching, would hold), once in this log with the host's number
+  if clock - Q.saidT >= 1.0 then
+    Q.saidT = clock
+    local hl = P.status().items.FEHELD
+    local text = hl and ((hl.state or "") .. " " .. (hl.why or "")) or ""
+    if text ~= Q.heldText then
+      Q.heldText = text
+      for sq, site, first, last, tries in text:gmatch("(-?%d+)/(%a+)/(%d+)/(%d+)/(%d+)") do
+        local k = sq .. "/" .. site .. "/" .. first
+        if not Q.said[k] then
+          Q.said[k] = true
+          local watching = site:sub(2, 2) == "s"
+          S.stats[watching and "feSeen" or "feHeld"] = (S.stats[watching and "feSeen" or "feHeld"] or 0) + 1
+          local hh = "?"; pcall(function() hh = tostring(toHost(tonumber(sq))) end)
+          log("FLEEEND: squad %s (host %s): this copy's game asked to end it (end %s) while the host's list holds it: %s (first at ms %s, %s times so far)",
+              sq, hh, site:sub(1, 1), watching and "NOT held (watching): it ends here now" or "held", first, tries)
+        end
+      end
+    end
+  end
+end
+
+-- (lane 82, task 82h) A HELD MAN JOINS IN THE TICK THE HOST HAS HIM. A held man keeps isBeingRallied (only the join
+-- clears it): he is in the region's late list only, and the game tries his kit path again only now and then (held82a:
+-- once 0.13 s later; held82b: 2 to 6 times in 15 s). The names step takes him by name, but only at its own pace and
+-- gates (every 0.5 s, the player's own order 2 s hands-off, its echo, three in four of the host's men found here). So
+-- each tick, for a unit SQJOIN rules that has fewer men here than the host's head count: a militia man being rallied for
+-- it, out of any unit, whom the host's names of the unit name, joins it now (the game's own reflected call, as the names
+-- step's); a retinue man being rallied for it (assigned to it) joins up to the host's count by unit id (the gather's
+-- rule). Only a man who passed the kit routine (it sets animMode 1, combat, also when the join is held; a man still
+-- walking to his kit is in "work", 0, and is the names step's, which arms him): a held man has his kit. The men module
+-- is told as by the names step. Never more than the host's count; never in a fight. Test switch (friend):
+-- Coop.m82sqRelease = false.
+-- (task 82h item 2) AND THE PLAYER'S OWN CALL-UP MADE HERE: the host's men in their homes join in the frame of its
+-- call-up (rule82b: the host 0 -> 6 at once), this copy's own men in their homes were held and joined at once by the
+-- step above (5), and its sixth man, still walking to his kit, joined by the kit path 1.44 s later: 5 here, a count the
+-- host never had (the names step, which takes a walking man the host names, waits 2 s after the player's own order).
+-- So for his own unit, once the host's names of it came after his order, a man the host names who is still walking to
+-- his kit joins too (held men first), and is armed at once as the names step arms a man it takes so (the men module's
+-- armLate, a soldier of the unit as the pattern). Test switch (friend): Coop.m82sqOwnWalk = false.
+C.m82fn.sqRelease = function(S, clock)
+  local Q = S.sqj
+  if C.m82sqRelease == false or not (Q and Q.on and Q.key and Q.key ~= "-") then return end
+  if clock - (Q.relT or 0) < 0.05 then return end
+  Q.relT = clock
+  for e in Q.key:gmatch("[^,]+") do
+    local h, n = e:match("^(%-?%d+)=(%d+)$"); h = tonumber(h); n = tonumber(n)
+    local H = h and S.host[h]
+    if H and n and n > 0 and (H.rs or 0) ~= 0 and not H.eng and sqValid(h) then
+      local okS, st, s = pcall(sqState, h)
+      if okS and st and st.rs ~= 0 and not st.eng and st.n < n then
+        local names = st.mil and S.hostToks and S.hostToks[h]
+        local walk = names and S.mine[h] and C.m82sqOwnWalk ~= false and S.localOrderT and S.localOrderT[h] and S.hostTokT and S.hostTokT[h] and S.hostTokT[h] > S.localOrderT[h]
+        if st.ret or names then
+          local okR, cand = pcall(function()
+            local t = {}
+            local arr = st.ret and S.eng.unitArr or s.ownerPawn:getClosestOwnedRegion():getAllAvailableRecruits(true)
+            for i = 1, #arr do
+              local u = un(arr[i])
+              if valid(u) and u.isBeingRallied and u.assignedSquadID.Value == h and not u.dead and tonumber(u.currentUnitRole) ~= 5 and (walk or tonumber(u.animMode) == 1) then
+                if st.ret or names[soldierTok(u)] then t[#t + 1] = u end
+              end
+            end
+            -- held men (their kit on: combat, 1) first, then by unit id
+            table.sort(t, function(a, b) local ka, kb = tonumber(a.animMode) == 1, tonumber(b.animMode) == 1; if ka ~= kb then return ka end; return (tonumber(a.UniqueID) or 0) < (tonumber(b.UniqueID) or 0) end)
+            return t
+          end)
+          local k, who = 0, {}
+          if okR then
+            local ref, rt, rset, rids
+            for _, u in ipairs(cand) do
+              if st.n + k >= n then break end
+              local walking = tonumber(u.animMode) ~= 1
+              if pcall(function() u:turnToSoldierJoinSquad({ Value = h }) end) then
+                k = k + 1; local tk = soldierTok(u); who[#who + 1] = (walking and "walk:" or "") .. tk
+                if C.men and C.men.joined then pcall(C.men.joined, S, h, tk, u) end
+                if walking then                       -- armed now, as the names step arms a man it takes so
+                  S.stats.sqWalk = (S.stats.sqWalk or 0) + 1
+                  if not ref then
+                    pcall(function() for _, e in ipairs(aliveList(h)) do if valid(e.u) and tonumber(e.u.animMode) == 1 and (tonumber(e.u.def) or 0) > 0 then ref = e.u; break end end end)
+                    if ref then local okF; okF, rt, rset, rids = pcall(function() local ids = {}; for q = 1, 11 do ids[q] = ref:GetEquippedID(q) end; return ref.meleeTraining, ref.currentAnimset:ToString(), ids end); if not okF then ref = nil end end
+                  end
+                  local arm = C.men and C.men.armLate
+                  local okW, did, _, how = pcall(function() if not (arm and ref) then return false, 0, "no soldier of the unit to copy" end; return arm(S, u, ref, rt, rset, rids) end)
+                  if not (okW and did) then log("SQJOIN: unit %d: %s joined walking, NOT armed now (%s): the names step arms him", h, tk, tostring(okW and how or did)) end
+                  local M = S.mir[h]; if M then M.lateT = clock end      -- the names step's 30 s of arming, as for its own late men
+                end
+              end
+            end
+          end
+          if k > 0 then
+            S.stats.sqRel = (S.stats.sqRel or 0) + k
+            local M = S.mir[h]; if M then M.relSaid = (M.relSaid or 0) + 1 end
+            if not M or M.relSaid <= 40 then log("SQJOIN: unit %d: %s held here joined (here %d, the host %d)", h, table.concat(who, ","), st.n + k, n) end
+          end
+        end
+      end
+    end
+  end
+end
+
+-- (lane 82, task 82n) THE JOIN STEP: A FRIEND'S MILITIA MEN JOIN ONLY FROM ONE HOST SNAPSHOT TO THE NEXT, ALL UNITS IN ONE
+-- TICK (design_m82_m.txt section 2, design_m82_n.txt). The host's men in their homes join in the frame of its call-up;
+-- here they came in one by one (the kit path up to the host's count, sqRelease, the names step, each at its own pace
+-- and gate), and sometimes another man first, so a unit's men count, the sum over the player's units and the world's
+-- role counts took values the host never had (l82k2: 45 44 42 41 40 against the host's 45 42 40; ret82m2: role 0 34
+-- against 35 for 1 s; jn82n0, the control). Now, for the player's own militia units (the same villagers on every copy):
+--   - SQJOIN's table carries 0 for such a unit: every join by the game's kit path is held (the man takes his kit and
+--     stays out, as before for a man over the host's count);
+--   - the host's names of a unit (MT) are kept aside until the squad line of their pass is read (jsCommit; one squad
+--     line carries every unit that changed in the pass), or 0.25 s;
+--   - each tick, after the inbox: for every such unit up on both copies and not in a fight, the host's named men who
+--     are not in it here are looked for (the region's recruits, also "not disbanded"; a man in another such unit
+--     that the host does not name there), the men here the host does not name are to leave. Only when the names fit
+--     the host's count and EVERY named man of EVERY such unit is found do all join and leave in this one tick (the
+--     game's own reflected calls, as the names step's; a man still walking to his kit is armed as the names step
+--     arms a late man). Otherwise nobody moves: the counts stay at the last host snapshot.
+--   - a hold longer than 2.5 s is given up: the men found join (a late value instead of a lasting difference), logged
+--     as a FAULT and counted (jsGiveUp); names that do not fit the host's count for 2.5 s (two men of one mark, a man
+--     without a name) hand that unit back to the old steps until it is home (jsOff).
+-- sqRelease and the names step's joins and leaves are off for such a unit. A retinue is NOT such a unit: its ready
+-- state comes only from the game's kit path (design_m82_n.txt 1). Test switch (friend): Coop.m82joinStep = false.
+C.m82fn.js = function(S)
+  local J = S.js
+  if not J or J.world ~= S.worlds then J = { world = S.worlds, ty = {}, names = {}, pend = {}, off = {}, rs = {} }; S.js = J end
+  return J
+end
+C.m82fn.jsRuled = function(S, h)
+  if C.m82joinStep == false or C.m82own == false or C.m38off or not (S.mine and S.mine[h]) then return false end
+  if not (S.sqj and S.sqj.on and S.sqj.world == S.worlds) then return false end
+  local J = C.m82fn.js(S)
+  if J.off[h] then return false end
+  local ty = J.ty[h]
+  if ty == nil then local okS, st = pcall(sqState, h); if okS and st then ty = st.mil and "m" or "-"; J.ty[h] = ty end end
+  return ty == "m"
+end
+-- the names of the passes read so far are the host's snapshot now (called after each squad line)
+C.m82fn.jsCommit = function(S)
+  local J = S.js; if not J or J.world ~= S.worlds then return end
+  for h, P in pairs(J.pend) do J.names[h] = P; J.pend[h] = nil end
+end
+C.m82fn.jsArm = function(S, h, u, R)
+  if not R.ref and not R.tried then
+    R.tried = true
+    pcall(function() for _, e in ipairs(aliveList(h)) do if valid(e.u) and tonumber(e.u.animMode) == 1 and (tonumber(e.u.def) or 0) > 0 then R.ref = e.u; break end end end)
+    if R.ref then local okF; okF, R.rt, R.rset, R.rids = pcall(function() local ids = {}; for q = 1, 11 do ids[q] = R.ref:GetEquippedID(q) end; return R.ref.meleeTraining, R.ref.currentAnimset:ToString(), ids end); if not okF then R.ref = nil end end
+  end
+  local arm = C.men and C.men.armLate
+  local okW, did, _, how = pcall(function() if not (arm and R.ref) then return false, 0, "no soldier of the unit to copy" end; return arm(S, u, R.ref, R.rt, R.rset, R.rids) end)
+  return okW and did, okW and how or did
+end
+-- (lane 82, task 82o) THE PLAYER'S OWN RETINUE IN THE JOIN STEP (design_m82_o.txt). In a mixed call-up its men joined by
+-- the game's kit path at each copy's own pace (SQJOIN let them through up to the host's count) while the militia's
+-- joined by the step: the retinue's count and the sums that hold it (the player's men, roles 4 and 5) took values the
+-- host never had (jn82n2: 1 or 2 men here where the host's went 0 -> 3, 0.08 to 2.2 s). Now SQJOIN's table carries 0
+-- for it too (every kit-path join held: the man takes his kit and stays out, "being rallied"), and the step takes its
+-- men BY COUNT in the tick the militia's join: the men of its equipped list being rallied WITH THEIR KIT (anim mode 1),
+-- by unit id, up to the host's count of the squad line that committed the militia's names. Fewer such men than the
+-- host's count asks: a miss, nobody of any unit moves (the 2.5 s give-up as for a militia man). A retinue under 5 is
+-- at status 0 while it fills (RallySquads sets 1 only for a unit of 5), on the host too; the reflected join runs no
+-- ready test, so when the host's is ready (2) and this copy's count is the host's the native piece writes 0 -> 2
+-- (RALLYST 0 2, DLL 0.9.41: the game's own test, men = equipped, under 5). The call-up here stays 82m's (the host's
+-- hint, the retinue riding in its lord's request): only the game's rally gives the men their kit (rj82o1: a man at
+-- home joined by the reflected join stands in the unit without it).
+-- Ruled only with the capability line RALLYST0 and RALLYST working; not while the host's line says it fights (the
+-- table then carries the host's count, as 82m). Test switch (friend): Coop.m82joinRet = false (as on 13f4eae1).
+C.m82fn.jsRet = function(S, h)
+  if C.m82joinRet == false or C.m82joinStep == false or C.m82own == false or C.m38off or C.m82retHint == false or not (S.mine and S.mine[h]) then return false end
+  if not (S.sqj and S.sqj.on and S.sqj.world == S.worlds) then return false end
+  local P = C.patch
+  if not (P and P.rallySet and P.status) or P.rsOff then return false end
+  local J = C.m82fn.js(S)
+  if J.cap == nil or (J.cap == false and os.clock() - (J.capT or 0) > 10.0) then
+    J.capT = os.clock()
+    local okI, it = pcall(function() return P.status().items.RALLYST0 end)
+    J.cap = okI and it ~= nil and it.state == "available"
+    if not J.capSaid then J.capSaid = true; log("join step: the retinue: RALLYST 0 2 %s in this DLL", J.cap and "is there" or "is NOT there (older than 0.9.41, or not available): the retinue as before") end
+  end
+  if not J.cap then return false end
+  J.rty = J.rty or {}
+  local ty = J.rty[h]
+  if ty == nil then local okS, st = pcall(sqState, h); if okS and st then ty = (st.ret and not st.mil) and "r" or "-"; J.rty[h] = ty end end
+  if ty ~= "r" then return false end
+  local H = S.host and S.host[h]
+  return not (H and H.eng)
+end
+-- the host's hint for a retinue is live: an "RC 1" under 1 s old with no "RC 0" read after it
+C.m82fn.retLive = function(S, h, clock)
+  local R = S.retCall and S.retCall[h]
+  return R ~= nil and R.t ~= nil and not (R.off and R.off >= R.t) and clock - R.t <= 1.0
+end
+-- a ruled retinue the host is filling (its line reads status 0 with men, or its hint is live): not sent home here on
+-- the line's "status 0" (the mirror's send-home and the home hold's cut read this)
+C.m82fn.retKeep = function(S, h, H, clock)
+  if not C.m82fn.jsRet(S, h) then return false end
+  return (tonumber(H and H.n) or 0) > 0 or C.m82fn.retLive(S, h, clock)
+end
+-- the retinue's part of a tick's look: each ruled retinue with the men to take in (R.ins), and the misses
+C.m82fn.jsRetLook = function(S, clock)
+  local rets, miss, why = {}, 0, nil
+  for h in pairs(S.mine or {}) do
+    local H = S.host and S.host[h]
+    if H and sqValid(h) and C.m82fn.jsRet(S, h) then
+      local okS, st, s = pcall(sqState, h)
+      if okS and st and s and not st.eng then
+        local hn = tonumber(H.n) or 0
+        local R = { h = h, st = st, hn = hn, ins = {}, walk = {}, ral = 0 }
+        local kit = 0
+        local okC, cand = pcall(function()
+          local t = {}
+          local arr = s.equippedRecruits; local n = #arr
+          for i = 1, n do
+            local u = un(arr[i])
+            if valid(u) and u.isBeingRallied and not u.dead and tonumber(u.currentUnitRole) ~= 5 then
+              R.ral = R.ral + 1
+              local k = tonumber(u.animMode) == 1
+              if k then kit = kit + 1 end
+              t[#t + 1] = { u = u, kit = k, id = tonumber(u.UniqueID) or 0 }
+            end
+          end
+          -- the men with their kit first, then by unit id
+          table.sort(t, function(a, b) if a.kit ~= b.kit then return a.kit end; return a.id < b.id end)
+          return t
+        end)
+        if okC and hn > st.n then
+          local need = hn - st.n
+          -- (jn82o1: this copy's third retainer was not in his home as the host's was and reached his kit 3.5 s after
+          -- the host's line: the militia held 2.6 s for him, given up.) A man still walking to his kit is taken too, as
+          -- the militia's walking man is: armed at once with HIS OWN rally set (jsArmRet). He needs a retainer with
+          -- his kit as the pattern for the animation table: with none in the unit and none among this tick's men, a miss.
+          -- (the advisor) the pattern man and armLate's own test of his animation table BEFORE any join: a walking man
+          -- who could not be armed would stand in the unit in his work animation and home dress for the whole call-up
+          local pattern = false
+          do
+            local ref
+            pcall(function() for _, e in ipairs(aliveList(h)) do if valid(e.u) and tonumber(e.u.animMode) == 1 and (tonumber(e.u.def) or 0) > 0 then ref = e.u; break end end end)
+            if not ref then for _, c in ipairs(cand) do if c.kit then ref = c.u; break end end end
+            if ref and C.men and C.men.armLate and C.m82fn.gearMembers() then
+              local okF, rt, rset, okT = pcall(function()
+                local dt = ref.currentAnimsetDT; local set = ref.currentAnimset:ToString()
+                local edt = S.eng:getAnimsetDataTable(FName(set))
+                return ref.meleeTraining, set, valid(dt) and valid(edt) and edt:GetAddress() == dt:GetAddress()
+              end)
+              if okF and okT then R.ref, R.rt, R.rset = ref, rt, rset; pattern = true end
+            end
+          end
+          for i = 1, math.min(need, #cand) do
+            local c = cand[i]
+            if c.kit or (pattern and C.m82joinRetWalk ~= false) then R.ins[#R.ins + 1] = c.u; if not c.kit then R.walk[c.u] = true end end
+          end
+          -- (the reviewer's R5) a miss only while its men are on their way here: being rallied, or called up here under
+          -- 3 s ago. A retinue left at home here (nobody rallied) holds nobody: that is the mirror's FAULT (retLeft)
+          if #R.ins < need and #cand >= need and not pattern then
+            local J = C.m82fn.js(S)
+            if clock - (J.npT or 0) >= 1.0 then J.npT = clock; S.stats.jsRetNoPattern = (S.stats.jsRetNoPattern or 0) + 1 end
+          end
+          if #R.ins < need and (R.ral > 0 or (S.rallyT and S.rallyT[h] and clock - S.rallyT[h] < 3.0)) then
+            miss = miss + 1; why = why or string.format("retinue %d: %d of %d men here (%d with their kit, %d being called up)", h, #R.ins, need, kit, R.ral)
+          end
+        end
+        rets[#rets + 1] = R
+      end
+    end
+  end
+  return rets, miss, why
+end
+-- a retainer taken while still walking to his kit: armed now, as armLate arms a militia man (the animation table, set
+-- and mode of a retainer of the unit who has his kit), but with HIS OWN rally set (equipmentOnRally: what the game's
+-- kit routine puts on him, and what the retinue editor's RGEAR carries from the host), not the pattern's
+C.m82fn.jsArmRet = function(S, h, u, R)
+  local arm = C.men and C.men.armLate
+  local G = C.m82fn.gearMembers()
+  local okW, did, n, how = pcall(function()
+    if not (arm and R.ref) then return false, 0, "no retainer with his kit in the unit to copy" end
+    if not G then return false, 0, "the equipment's members are not known" end
+    local ids = {}
+    local eq = u.equipmentOnRally
+    -- (jn82o2: all 5 walking men read 247 in a worn slot, the rally set's bonusType, where the game's own kit leaves that
+    -- slot empty on both copies: the kit routine does not put that member on the man. Left out.)
+    for _, m in ipairs(G) do local g = math.floor(tonumber(eq[m]) or 0); if g ~= 0 and m ~= "bonusType" and #ids < 11 then ids[#ids + 1] = g end end
+    -- armLate equips an id where the man's slot of the same number holds another: slot numbers and members are not the
+    -- same order, so each id is asked for unless he wears it in any slot
+    local worn = {}; for q = 1, 11 do worn[tonumber(u:GetEquippedID(q)) or 0] = true end
+    local rids = {}; for _, g in ipairs(ids) do if not worn[g] then rids[#rids + 1] = g end end
+    for q = #rids + 1, 11 do rids[q] = 0 end
+    return arm(S, u, R.ref, R.rt, R.rset, rids)
+  end)
+  return okW and did, okW and how or did
+end
+-- the retinue's ready state (0 -> 2) and its send-home at status 0; called at every end of the step
+C.m82fn.jsRetEnd = function(S, clock, rets)
+  local J = S.js
+  for _, R in ipairs(rets) do
+    local h = R.h; local H = S.host[h]
+    local hn = tonumber(H and H.n) or 0
+    if H and H.rs == 2 and R.st.rs == 0 then
+      J.rsT = J.rsT or {}; J.rsWhy = J.rsWhy or {}
+      local okN, n = pcall(function() return tonumber(S.sc:GetUnitCount({ Value = h })) or 0 end)
+      if okN and n > 0 and n == hn and clock - (J.rsT[h] or 0) >= 0.25 then
+        J.rsT[h] = clock
+        local okW, r = C.patch.rallySet(h, 0, 2)
+        if okW then
+          S.stats.jsRetRs = (S.stats.jsRetRs or 0) + 1; J.rsWhy[h] = nil
+          log("join step: retinue %d ready state 0 -> 2 here (the host's; %d men): %s", h, n, tostring(r))
+        else
+          S.stats.jsRetRsFail = (S.stats.jsRetRsFail or 0) + 1
+          if J.rsWhy[h] ~= tostring(r) then J.rsWhy[h] = tostring(r); log("join step: FAULT: retinue %d is ready on the host (%d men) and its status here is NOT set (%s)", h, hn, tostring(r)) end
+        end
+      end
+    elseif H and (H.rs or 0) == 0 and hn == 0 and R.st.rs == 0 and (R.st.n > 0 or R.ral > 0) then
+      -- at home on the host, and here at status 0 with men in it or held "being rallied" (the host sent its units home
+      -- while the retinue filled; a give-up left it part filled): the mirror's send-home needs a status that is not 0.
+      -- By evidence, not by age (the reviewer's R2, R3): an "RC 0" read after the last "RC 1" and 0.3 s old (the squad
+      -- line of its pass is read by then), or no hint at all and no action of this copy for the unit in the last 3 s.
+      -- Into the send-home queue of its lord's militia (one flush, milFlush); RequestDisbandSquad works at status 0
+      -- (rj82o1 B: three men without their kit in it; every man out, flags as before. With men who have their kit: not run).
+      local RC = S.retCall and S.retCall[h]
+      local own = (S.rallyT and S.rallyT[h] and clock - S.rallyT[h] < 3.0) or (S.localOrderT and S.localOrderT[h] and clock - S.localOrderT[h] < 3.0)
+        or (S.retWithT and S.retWithT[h] and clock - S.retWithT[h] < 3.0)
+      local over
+      if RC then over = RC.off ~= nil and RC.t ~= nil and RC.off >= RC.t and clock - RC.off >= 0.3 else over = not own end
+      J.homeT = J.homeT or {}
+      if over and clock - (J.homeT[h] or 0) >= 1.0 then
+        J.homeT[h] = clock
+        S.homeQ = S.homeQ or {}; S.homeQ[h] = S.homeQ[h] or clock
+        S.stats.jsRetHome = (S.stats.jsRetHome or 0) + 1
+        log("join step: retinue %d is at home on the host and holds %d men here at status 0 (%d being called up): sent home with its lord's units", h, R.st.n, R.ral)
+      end
+    end
+  end
+end
+C.m82fn.joinStep = function(S, clock)
+  if C.m82joinStep == false or C.hold then return end
+  local J = C.m82fn.js(S)
+  for h, P in pairs(J.pend) do if clock - P.t > 0.25 then J.names[h] = P; J.pend[h] = nil end end
+  local miss, why = 0, nil
+  local wantAll, units = {}, {}
+  for h, H in pairs(S.host or {}) do
+    local rs = H.rs or 0
+    if J.rs[h] and J.rs[h] ~= 0 and rs == 0 then J.names[h] = nil; J.off[h] = nil end     -- home on the host: its names are over
+    J.rs[h] = rs
+    if rs ~= 0 and not H.eng and C.m82fn.jsRuled(S, h) and sqValid(h) then
+      local okS, st, s = pcall(sqState, h)
+      if okS and st and not st.eng then
+        local P = J.names[h]
+        local hn = tonumber(H.n) or 0
+        if st.rs == 0 then                               -- not called up here yet: the others wait for it
+          if hn > 0 then miss = miss + 1; why = why or (h .. " at home here") end
+        elseif (not P and hn ~= st.n) or (P and P.n ~= hn) then
+          -- no names of this call-up (a copy that loaded while the unit was up: the host sends names on a change
+          -- only), or names that do not fit the host's count
+          miss = miss + 1; why = why or (h .. (P and (" names " .. P.n .. " against the host's count " .. hn) or " no names yet"))
+          J.badT = J.badT or {}; J.badT[h] = J.badT[h] or clock
+          if clock - J.badT[h] > 2.5 then
+            J.off[h] = true; J.badT[h] = nil; S.stats.jsOff = (S.stats.jsOff or 0) + 1
+            log("join step: FAULT: unit %d: the host's names (%s) do not fit its count (%d) for 2.5 s: the old steps take it until it is home", h, P and tostring(P.n) or "none", hn)
+          end
+        elseif not P then
+          if J.badT then J.badT[h] = nil end
+        else
+          if J.badT then J.badT[h] = nil end
+          units[#units + 1] = { h = h, st = st, s = s, P = P, list = aliveList(h) }
+          for tk in pairs(P.set) do wantAll[tk] = h end
+        end
+      end
+    end
+  end
+  local rets, rmiss, rwhy = C.m82fn.jsRetLook(S, clock)            -- (task 82o) the player's own retinue, by count
+  miss = miss + rmiss; why = why or rwhy
+  local rtodo = 0; for _, R in ipairs(rets) do rtodo = rtodo + #R.ins end
+  if #units == 0 and miss == 0 and rtodo == 0 then J.holdT = nil; J.gave = nil; C.m82fn.jsRetEnd(S, clock, rets); return end
+  -- where each man is: in a ruled unit here, or free (the region's recruits, also "not disbanded")
+  local inUnit, free, regDone = {}, {}, {}
+  for _, U in ipairs(units) do for _, e in ipairs(U.list) do inUnit[e.tok] = { u = e.u, h = U.h } end end
+  for _, U in ipairs(units) do
+    local okA, ra = pcall(function() return U.s.ownerPawn:getClosestOwnedRegion() end)
+    local key = okA and ra and tostring(select(2, pcall(function() return ra:GetAddress() end))) or nil
+    if key and not regDone[key] then
+      regDone[key] = true
+      for _, all in ipairs({ false, true }) do
+        pcall(function()
+          local arr = ra:getAllAvailableRecruits(all); local n = #arr
+          for i = 1, n do local u = un(arr[i]); if valid(u) and not u.dead then local tk = soldierTok(u); if tk ~= "-" and not inUnit[tk] and not free[tk] then free[tk] = u end end end
+        end)
+      end
+    end
+  end
+  local todo = 0
+  for _, U in ipairs(units) do
+    local here = {}; for _, e in ipairs(U.list) do here[e.tok] = true end
+    U.ins, U.moves, U.outs, U.who = {}, {}, {}, {}
+    for tk in pairs(U.P.set) do
+      if not here[tk] then
+        if free[tk] then U.ins[#U.ins + 1] = { tk = tk, u = free[tk] }
+        elseif inUnit[tk] and wantAll[tk] == U.h then U.moves[#U.moves + 1] = { tk = tk, u = inUnit[tk].u, from = inUnit[tk].h }
+        else miss = miss + 1; why = why or (U.h .. " " .. tk .. " not found here") end
+      end
+    end
+    for _, e in ipairs(U.list) do if not U.P.set[e.tok] then U.outs[#U.outs + 1] = e end end
+    table.sort(U.ins, function(a, b) return a.tk < b.tk end)
+    todo = todo + #U.ins + #U.moves + #U.outs
+  end
+  if miss > 0 then
+    if not J.holdT then J.holdT = clock; J.gave = nil; S.stats.jsHold = (S.stats.jsHold or 0) + 1 end
+    if clock - J.holdT < 2.5 then C.m82fn.jsRetEnd(S, clock, rets); return end
+    if not J.gave then
+      J.gave = true; S.stats.jsGiveUp = (S.stats.jsGiveUp or 0) + 1
+      log("join step: FAULT: held %.1f s for the host's snapshot (%s; %d missing): given up, the men found join now", clock - J.holdT, tostring(why), miss)
+    end
+  else
+    -- (task 82o) the longest hold that ended with every man found, in hundredths of a second (reported with the proof)
+    if J.holdT and not J.gave then local d = math.floor((clock - J.holdT) * 100 + 0.5); if d > (S.stats.jsHoldMaxCs or 0) then S.stats.jsHoldMaxCs = d end end
+    J.holdT = nil; J.gave = nil
+  end
+  if todo + rtodo == 0 then C.m82fn.jsRetEnd(S, clock, rets); return end
+  local nIn, nOut, nMove = 0, 0, 0
+  for _, U in ipairs(units) do
+    local h = U.h; local R = {}
+    local M = S.mir[h]
+    for _, x in ipairs(U.ins) do
+      local walking = tonumber(x.u.animMode) ~= 1
+      if valid(x.u) and pcall(function() x.u:turnToSoldierJoinSquad({ Value = h }) end) then
+        nIn = nIn + 1; U.who[#U.who + 1] = (walking and "walk:" or "") .. x.tk
+        if C.men and C.men.joined then pcall(C.men.joined, S, h, x.tk, x.u) end
+        if walking then
+          S.stats.jsWalk = (S.stats.jsWalk or 0) + 1
+          local did, how = C.m82fn.jsArm(S, h, x.u, R)
+          if not did then log("join step: unit %d: %s joined walking, NOT armed now (%s): the names step arms him", h, x.tk, tostring(how)) end
+          if M then M.lateT = clock end
+        end
+      end
+    end
+  end
+  for _, R in ipairs(rets) do                                       -- (task 82o) the retinue's men, in the same tick
+    local who = {}
+    for _, u in ipairs(R.ins) do
+      local walking = R.walk[u] == true
+      if valid(u) and pcall(function() u:turnToSoldierJoinSquad({ Value = R.h }) end) then
+        nIn = nIn + 1; local tk = soldierTok(u); who[#who + 1] = (walking and "walk:" or "") .. tk
+        if C.men and C.men.joined then pcall(C.men.joined, S, R.h, tk, u) end
+        if walking then
+          S.stats.jsRetWalk = (S.stats.jsRetWalk or 0) + 1
+          local did, how = C.m82fn.jsArmRet(S, R.h, u, R)
+          local worn = {}; pcall(function() for q = 1, 11 do worn[q] = tostring(u:GetEquippedID(q)) end end)
+          who[#who] = who[#who] .. "#" .. tostring(u.UniqueID) .. "[" .. table.concat(worn, ".") .. "]"
+          if not did then S.stats.jsRetNoArm = (S.stats.jsRetNoArm or 0) + 1; log("join step: FAULT: retinue %d: %s joined walking, NOT armed (%s)", R.h, tk, tostring(how)) end
+        end
+      end
+    end
+    if #who > 0 then
+      touch(R.h); S.stats.jsRetJoin = (S.stats.jsRetJoin or 0) + #who
+      J.retSaid = (J.retSaid or 0) + 1
+      if J.retSaid <= 80 then log("join step: retinue %d: %s (here %d, the host %d)", R.h, table.concat(who, ","), S.sc:GetUnitCount({ Value = R.h }), R.hn) end
+    end
+  end
+  for _, U in ipairs(units) do
+    local left = #U.list + #U.ins
+    for _, e in ipairs(U.outs) do
+      -- never the unit's last man (the game sends a unit home when its last man leaves it)
+      if left > 1 and valid(e.u) and pcall(function() e.u:removeFromSquad() end) then nOut = nOut + 1; left = left - 1; U.who[#U.who + 1] = "out:" .. e.tok end
+    end
+  end
+  for _, U in ipairs(units) do
+    for _, x in ipairs(U.moves) do
+      if valid(x.u) and pcall(function() x.u:turnToSoldierJoinSquad({ Value = U.h }) end) then
+        nMove = nMove + 1; U.who[#U.who + 1] = "from " .. x.from .. ":" .. x.tk
+        if C.men and C.men.joined then pcall(C.men.joined, S, U.h, x.tk, x.u) end
+      end
+    end
+    if #U.who > 0 then
+      local M = S.mir[U.h]; if M then M.tokT = clock; M.jsSaid = (M.jsSaid or 0) + 1 end
+      touch(U.h)
+      if not M or M.jsSaid <= 60 then log("join step: unit %d: %s (here %d, the host %d)", U.h, table.concat(U.who, ","), S.sc:GetUnitCount({ Value = U.h }), tonumber(S.host[U.h].n) or -1) end
+    end
+  end
+  S.stats.jsStep = (S.stats.jsStep or 0) + 1
+  -- the army cards drawn again in this tick (the game's own army update, as cardTick asks it): a unit is up here with no
+  -- man from the frame of its call-up to this step, and its card read "0/7" until the game's next update of its own
+  -- (jn82n1: 0.06 to 0.20 s at each call-up, a text the host's card never had). Switch: Coop.m82joinCard = false.
+  if C.m82joinCard ~= false then
+    pcall(function() for _, g in ipairs(FindAllOf("W_HUD_ArmyUnitGrid_C") or {}) do if valid(g) then g:OnArmyUpdateRequested_Event() end end end)
+  end
+  S.stats.jsJoin = (S.stats.jsJoin or 0) + nIn; S.stats.jsOut = (S.stats.jsOut or 0) + nOut; S.stats.jsMove = (S.stats.jsMove or 0) + nMove
+  C.m82fn.jsRetEnd(S, clock, rets)
+end
+
+-- (lane 82, task 82g item 4b) THE HEAD-COUNT RULE KILLS NOBODY THE HOST STILL HAS. The rule (the host is the referee
+-- for head counts: more soldiers here than on the host for 2 s, the extra die) covers every unit but a militia unit,
+-- so a retinue too, and it killed A2's retinue men the host still had (Endres, Hanns, Michel; his body here only, the
+-- retinue one short, then a repair; in the published 0.2.8 too): (1) its 2 s ran from the first look that saw more
+-- men here, and a look that never came to the rule (the unit empty here: the mirror's "empty" return) did not end
+-- them, so a time left from a send-home (the host's unit home first, this copy's still up) still ran at the next
+-- call-up and the first look at which this copy was one man ahead killed at once (x82c: 0.1 s after the call-up);
+-- (2) a call-up's men come in at each copy's own pace, and this copy one man ahead for 2 s (lst82i) took him for an
+-- extra one. Now the 2 s are 2 s of looks in a row (each call of the mirror for the unit is a look, counted at its
+-- entry: a look that does not come to the rule, the unit empty here, the player's hands-off, starts them again), and a man
+-- the host's lists of the unit name (ML: a retinue's and a militia unit's assigned and equipped men) is the host's man
+-- walking in, never extra: the men who die are men the host's lists do not name, the last by unit id as before. A
+-- unit with no host lists (bandits, mercenaries) keeps the rule with the 2 s in a row: there it is the net for a death
+-- line that found nobody here. Each death of the rule is in the log (it was silent).
+-- Test switches (friend): Coop.m82trimLook = false (the old timer), Coop.m82trimNamed = false (the old choice).
+C.m82fn.trim = function(S, h, M, st, H, clock)
+  local look = M.look or 0
+  if M.nT and C.m82trimLook ~= false and M.nLookN ~= look - 1 then M.nT = nil; S.stats.trimRestart = (S.stats.trimRestart or 0) + 1 end
+  M.nLookN = look
+  M.nT = M.nT or clock
+  if clock - M.nT < 2.0 then return end
+  local held = clock - M.nT
+  M.nT = nil
+  local L = S.hostLists and S.hostLists[h]
+  local named
+  if L and C.m82trimNamed ~= false then
+    named = {}
+    for _, t in ipairs(L.a or {}) do named[t] = true end
+    for _, t in ipairs(L.e or {}) do named[t] = true end
+  end
+  local list = aliveList(h)
+  local over, out = st.n - H.n, {}
+  for i = #list, 1, -1 do
+    if #out >= over then break end
+    local e = list[i]
+    if valid(e.u) and not (named and named[e.tok]) then out[#out + 1] = e end
+  end
+  if #out == 0 then
+    S.stats.trimNamed = (S.stats.trimNamed or 0) + 1
+    if S.stats.trimNamed <= 20 then log("mirror: squad %d has %d men here, %d on the host, for %.1f s: each is in the host's lists of it (the host's men, walking in there): nobody dies", h, st.n, H.n, held) end
+    return
+  end
+  local toks = {}
+  for _, e in ipairs(out) do
+    local okA, a = pcall(function() return e.u:GetAddress() end)
+    toks[#toks + 1] = e.tok .. "@" .. ((okA and type(a) == "number") and string.format("%X", a) or "?")
+    hostKill(e.u)
+  end
+  S.stats.trimmed = (S.stats.trimmed or 0) + #out
+  log("mirror: squad %d had %d men here against the host's %d for %.1f s: %s die (the host's head count%s)", h, st.n, H.n, held,
+      table.concat(toks, ","), named and "; not in the host's lists of it" or "")
+end
+
+-- (lane 82, task 82j) THE DAY STAMP OF A CALL-UP (design_m82_j.txt). Squad.ralliedOnDay is stamped by each copy's own
+-- rally routine (and its army maker) with its own day. A friend's day turns about a second after the host's (after a
+-- catch-up, even before it), so a unit the mirror called up as the day turned kept a day the host never had for as long
+-- as it was up (82i: one day behind, up to 548 s). No rule of the game's own code reads the stamp (only the Squad copy
+-- routines and the save writer); a panel could through a blueprint. The host's full list carries its stamp (field 19);
+-- when it differs from this copy's, the host's is written here through RALLYST's day form (refused if the stamp moved
+-- since it was read). At most every 0.25 s a unit. Test switch (friend): Coop.m82rodSet = false (as before).
+C.m82fn.rodTick = function(S, h, H, st, clock)
+  if C.m82rodSet == false or not H.rod or H.rod < 0 or not st or not st.rod or st.rod < 0 or st.rod == H.rod then return end
+  local P = C.patch
+  if not (P and P.rallyDay) or P.rodOff then return end
+  S.rodT = S.rodT or {}
+  if clock - (S.rodT[h] or -1e9) < 0.25 then return end
+  S.rodT[h] = clock
+  local ok, r = P.rallyDay(h, st.rod, H.rod)
+  if ok then
+    S.stats.rodSet = (S.stats.rodSet or 0) + 1
+    if S.stats.rodSet <= 20 then log("rally: unit %d rallied-on day %d -> %d here (the host's; rally status %d here, %s on the host)", h, st.rod, H.rod, st.rs, tostring(H.rs)) end
+    st.rod = H.rod
+  else
+    S.stats.rodRefused = (S.stats.rodRefused or 0) + 1
+    if S.stats.rodRefused <= 10 then log("rally: unit %d rallied-on day %d here, %d on the host: not written (%s)", h, st.rod, H.rod, tostring(r)) end
+  end
+end
+
+-- (lane 82, task 82j) THE MIRROR'S CALL-UP WAITS FOR THIS COPY'S DAY. The rally routine stamps each unit with this
+-- copy's own day, so a call-up mirrored while this copy's day has not turned yet stamps the day before the host's: a
+-- value the host never had until rodTick writes the host's (day82ja, the write alone: 0.16 to 0.26 s each, 5 times).
+-- So the call-up waits while this copy's day is behind: against the host's stamp when its full list gave it (both
+-- Engine::getDaysTotal), else against the day of the host's clock in its latest state line (both the temporal
+-- component's days and hours). At most 2 s, then it goes and rodTick writes the host's stamp. A copy whose day is
+-- ahead (after a catch-up) does not wait (rodTick writes the host's). Test switch (friend): Coop.m82dayWait = false.
+C.m82fn.dayWait = function(S, h, H, clock)
+  if C.m82dayWait == false then return false end
+  S.dayW = S.dayW or {}
+  local W = S.dayW[h]
+  if not W or clock - W.t > 10.0 then W = { t = clock }; S.dayW[h] = W end
+  local behind, mine, want
+  if H.rod and H.rod >= 0 then
+    local okD, d = pcall(function() return tonumber(S.eng:getDaysTotal()) end)
+    if not (okD and d) then S.dayW[h] = nil; return false end
+    mine, want = d, H.rod; behind = d < H.rod
+  elseif S.hclk then
+    local c = gameClock()
+    if not c or c <= 0 then S.dayW[h] = nil; return false end
+    mine, want = math.floor(c), math.floor(S.hclk); behind = mine < want
+  else S.dayW[h] = nil; return false end
+  if not behind then
+    if W.waited then
+      S.stats.dayWaitOk = (S.stats.dayWaitOk or 0) + 1
+      if S.stats.dayWaitOk <= 20 then log("rally: unit %d called up after %.2f s waiting for this copy's day (%d, the host's %d)", h, clock - W.t, mine, want) end
+    end
+    S.dayW[h] = nil; return false
+  end
+  if clock - W.t > 2.0 then
+    S.stats.dayWaitOut = (S.stats.dayWaitOut or 0) + 1
+    log("rally: unit %d: this copy's day %d still behind the host's %d after 2 s: called up (the host's stamp is written after)", h, mine, want)
+    S.dayW[h] = nil; return false
+  end
+  if not W.waited then W.waited = true; S.stats.dayWait = (S.stats.dayWait or 0) + 1 end
+  return true
+end
+
 local function mirror(H)
   local S = C.s; local sc = S.sc; local h = H.h; local clock = os.clock()
   if not sqValid(h) then S.stats.unknown = (S.stats.unknown or 0) + 1; return end
   local M0 = S.mir[h]
+  if M0 then M0.look = (M0.look or 0) + 1 end       -- (task 82g item 4b) every look counted (the head-count rule's 2 s in a row)
   -- (lane 70) and while the host's answer to his order is on its way (C.orderPending, at most 3 s)
-  if S.mine[h] and ((S.localOrderT[h] and clock - S.localOrderT[h] < 2.0) or (C.orderPending and C.orderPending(h))) then if M0 then M0.br = "own"; paceOff(S, h, M0) end; return end   -- the player just ordered it: let the host catch up
-  if S.mine[h] and (S.inT or (S.btnT and clock - S.btnT < 0.6)) then if M0 then M0.br = "click"; paceOff(S, h, M0) end; return end          -- the player is clicking right now: hands off
+  -- (task 82i) not for a held order of his the host has done (C.m82fn.ownGo): his click changed nothing here
+  local ownGo = S.mine[h] and S.ownHoldT and S.ownHoldT[h] and C.m82fn.ownGo(S, h, H, clock)
+  if S.mine[h] and not ownGo and ((S.localOrderT[h] and clock - S.localOrderT[h] < 2.0) or (C.orderPending and C.orderPending(h))) then if M0 then M0.br = "own"; paceOff(S, h, M0) end; return end   -- the player just ordered it: let the host catch up
+  if S.mine[h] and not ownGo and (S.inT or (S.btnT and clock - S.btnT < 0.6)) then if M0 then M0.br = "click"; paceOff(S, h, M0) end; return end          -- the player is clicking right now: hands off
   local st = sqState(h); local M = S.mir[h]; if not M then M = { t = 0, pt = 0 }; S.mir[h] = M end
   M.st = st; M.stT = clock      -- (lane 48) kept for the men module's check (coop_x_men.lua): no reads of its own
+  if H.rod then local okR, eR = pcall(C.m82fn.rodTick, S, h, H, st, clock); if not okR then countErr(S, "rodTick", eR) end end   -- (task 82j)
+  -- (lane 82, task 82e) this unit's last send-home here has taken effect (it is at home): see the send-home below
+  if st.rs == 0 and S.homeT and S.homeT[h] then S.homeDone = S.homeDone or {}; S.homeDone[h] = clock end
   local MH = C.men and C.men.holds and C.men.holds(h)    -- (lane 43) its men are held: no corrective orders below
   -- The host's unit is called up and ours is still at home: call ours up at the same spot (a militia unit raised by any
   -- player fills with men only when it is rallied). Ours is called up but the host's is at home again: nothing here yet.
@@ -2083,7 +3814,10 @@ local function mirror(H)
   -- (lane 24) A rival lord's retinue is called up and sent home like his militia units (seen: the host's rival A2
   -- called up its militia unit and its retinue against raiders; here the militia unit followed, the retinue stayed at
   -- home with 0 men against the host's 5). The player's own retinue: not in the test saves, left as it was.
-  local callable = st.mil or (st.ret and not S.mine[h])
+  -- (lane 82, task 82m) his own retinue too (Coop.m82ownRet = false: as before): the host's call-up of it with his
+  -- militia and its send-home were never mirrored (a friend's player saw his retinue at home while the host's stood
+  -- in the field).
+  local callable = st.mil or (st.ret and (not S.mine[h] or C.m82ownRet ~= false))
   -- (lane 74) THIS PLAYER'S OWN CALL-UP OR SEND-HOME WAITS FOR ITS ECHO, not for 2 s. The hands-off above ends 2 s after
   -- the order; the host's state that answers it is back after the watcher's scan (0.3 s), the link there, the host's
   -- next state line (0.25 s) and the link back. With a link of 1 s each way that is 2.5 s and more: for the time
@@ -2100,6 +3834,70 @@ local function mirror(H)
   end
   if H.rs and H.rs ~= 0 and st.rs == 0 and callable then
     if S.mine[h] and seenRs ~= 0 then return end
+    -- (task 82m) a retinue with under 5 equipped men: the game calls it up only in one request with a unit of 5 (see
+    -- retHint), so it never goes through the lone call-up below (its "not ready" would deal the militia's recruits
+    -- again every 2 s). Up on the host and at home here for 2 s: a fault, logged and counted once a call-up.
+    if st.ret and not st.mil and C.m82retHint ~= false then
+      local okE, eq = pcall(function() return #sc:GetSquad({ Value = h }).equippedRecruits end)
+      if okE and eq < 5 then
+        M.br = "retgroup"
+        -- it waits in the call-up queue as a hinted entry (milFlush: called up with its lord's units of this tick, or
+        -- of a later one while the host's retinue stays up)
+        if not C.m82fn.retHas(S, h) and not (S.rallyT and S.rallyT[h] and clock - S.rallyT[h] < 3.0) then
+          S.callQ = S.callQ or {}
+          local q = S.callQ[h]; if not q then q = { t = clock, hint = true }; S.callQ[h] = q end
+          if q.hint then q.H = H end
+        end
+        if C.m82fn.retHas(S, h) then M.retUpT = nil else M.retUpT = M.retUpT or clock end      -- (its men on their way here: no fault)
+        if M.retUpT and clock - M.retUpT > 2.0 and not M.retUpSaid then
+          M.retUpSaid = true; S.stats.retLeft = (S.stats.retLeft or 0) + 1
+          log("rally: FAULT: retinue %d (%d equipped men) is up on the host (status %d, %d men) and at home here for %.1f s: it was not called up here with its lord's units", h, eq, H.rs, H.n or -1, clock - M.retUpT)
+        end
+        return
+      end
+    end
+    -- (lane 82, task 82e) the unit's lists first made the host's last lists of it at home (listsBeforeCall), so this
+    -- copy's rally calls the host's men, who then walk in as the host's do (a quick call-up after a send-home can come
+    -- before listTick dealt again). Test switch (friend): Coop.m82listsCall = false.
+    if st.mil then local okB, eB = pcall(listsBeforeCall, S, h, clock); if not okB then countErr(S, "listsBeforeCall", eB) end end
+    -- (lane 82, int21: A CALL-UP THIS COPY'S GAME IS NOT READY FOR) the game calls up a militia unit only with 5 men in
+    -- the unit's own list of equipped recruits (Squad.equippedRecruits; CanRallySquad, lane U). The lists are equal on
+    -- both copies at rest (sq82a: the same 7 and 6 men on both), and a new unit is ready at once on both copies
+    -- (ready82a, ready82off). Yet m82f2's friend (5 frames a second) refused a host call-up for 20 s and then left it for
+    -- a minute; that refusal's cause was not found (only a friend-only cut of the lists makes the game refuse: ref82a).
+    -- Writing the list is not open to Lua (sq82b: equip and unequip leave it as it is). So no try is
+    -- spent while the game says it is not ready; it is asked every look, and the unit is called up the look it is
+    -- ready. Test switch: Coop.m82canPoll = false (as before: 5 tries, then a minute).
+    if C.m82canPoll ~= false then
+      local okC, can = pcall(function() return sc:CanRallySquad({ Value = h }) end)
+      -- (sq82c) the game's own Region:redistributeMilitiaRecruits() deals the region's recruits out to its militia
+      -- units again: after a friend-only cut (assigned 1 and 2, equipped 1 and 2) both units had the host's very lists
+      -- back at once (the same 18 and the same 7 and 6 equipped men, by unit id). Asked when this copy's game is not
+      -- ready, at most every 2 s, then asked again in the same look. Test switch: Coop.m82redist = false.
+      if okC and can == false and C.m82redist ~= false and clock - (M.redistT or 0) >= 2.0 then
+        M.redistT = clock
+        local okR = pcall(function() sc:GetSquad({ Value = h }).ownerPawn:getClosestOwnedRegion():redistributeMilitiaRecruits() end)
+        S.stats.milRedist = (S.stats.milRedist or 0) + 1
+        local okC2, can2 = pcall(function() return sc:CanRallySquad({ Value = h }) end)
+        log("rally: unit %d not ready here for the host's call-up: its region's recruits dealt out again (%s): %s", h, okR and "the game's own call" or "the call failed", (okC2 and can2) and "ready now" or "still not ready")
+        if okC2 then can = can2 end
+        if can == true then S.stats.milRedistOk = (S.stats.milRedistOk or 0) + 1 end
+      end
+      if okC and can == false then
+        if not M.notReadyT then
+          M.notReadyT = clock; S.stats.rallyNotReady = (S.stats.rallyNotReady or 0) + 1
+          local why = {}; pcall(function() local r = {}; sc:isSkillAvailableForSquad({ Value = h }, 11, r); for i = 1, #r do why[#why + 1] = un(r[i]):ToString() end end)
+          log("rally: unit %d is called up on the host; this copy's game is not ready for it (%s): called up the look it is", h, #why > 0 and table.concat(why, ",") or "no reason given")
+        end
+        return
+      end
+      if okC and can == true and M.notReadyT then
+        log("rally: unit %d is ready here %.1f s after the host's call-up was held: called up now", h, clock - M.notReadyT)
+        S.stats.rallyReadyLate = (S.stats.rallyReadyLate or 0) + 1
+        M.notReadyT = nil; M.rallyN = 0; M.rallyWait = nil
+        if S.rallyT then S.rallyT[h] = nil end          -- no spacing after a wait
+      end
+    end
     -- (lane 24) A call-up this copy's game refuses (lane 20 F4: tried every 5 s for minutes, the unit stayed at home)
     -- is tried at most 6 times in a row; then the game's own reason is logged once and the unit is left alone for a
     -- minute (the daily comparison still sees a difference that lasts).
@@ -2107,6 +3905,8 @@ local function mirror(H)
       if clock - (M.rallyWait or 0) < 60.0 then return end
       M.rallyN = 0
     end
+    -- (lane 82, task 82j) not while this copy's day is behind the host's (the unit's stamp: C.m82fn.dayWait)
+    do local okW, wait = pcall(C.m82fn.dayWait, S, h, H, clock); if not okW then countErr(S, "dayWait", wait) elseif wait then M.br = "day"; return end end
     -- (lane 52, round 3) the first three tries 2 s apart (a call-up that did not take heals in 2 to 4 s; it was 5 s a
     -- try. y1: 20 call-ups of 20 took at the first try, the unit called up 0.3 to 0.5 s after the host's), then 5 s
     if not (S.rallyT and S.rallyT[h] and clock - S.rallyT[h] < (((M.rallyN or 0) < 3) and 2.0 or 5.0)) then
@@ -2116,17 +3916,67 @@ local function mirror(H)
         log("rally: unit %d is called up on the host but this copy's game does not take the call-up (%d tries; the game says: %s): left for a minute", h, M.rallyN - 1, #why > 0 and table.concat(why, ",") or "no reason given")
         S.stats.rallyRefused = (S.stats.rallyRefused or 0) + 1
       -- a try counts only when the call-up was really given (rallyLocal returns false while the helper is busy)
+      elseif C.m82batch ~= false then                -- (lane 82, int8) queued: called up with the lord's others (milFlush)
+        S.callQ = S.callQ or {}
+        local q = S.callQ[h]; if not q then q = { t = clock }; S.callQ[h] = q end
+        q.H = H
       elseif rallyLocal(h, (H.tx ~= 0 and H.tx) or H.cx, (H.ty ~= 0 and H.ty) or H.cy, H.tz) then M.rallyN = (M.rallyN or 0) + 1 end
     end
     return
   end
-  if st.rs ~= 0 or H.rs == 0 then M.rallyN = nil end
+  if st.rs ~= 0 or H.rs == 0 then M.rallyN = nil; M.notReadyT = nil; M.retUpT = nil; M.retUpSaid = nil end
   if H.rs == 0 and st.rs ~= 0 and st.mil and S.mine[h] and (seenRs == nil or seenRs == 0) then return end
-  if H.rs == 0 and st.rs ~= 0 and callable and st.n > 0 and not (S.homeT and S.homeT[h] and clock - S.homeT[h] < 5.0) then
+  -- The 5 s spacing keeps the mirror from asking again while the game takes a send-home (the unit's status is 0 a
+  -- third of a second after the call; the watcher reads a fall within 5 s of it as the mod's own). (lane 82, task 82e:
+  -- A SECOND SEND-HOME WITHIN 5 S) once this copy saw the unit at home after that send-home, the unit is up again by a
+  -- new call-up, and the host's next send-home goes at once instead of waiting out the 5 s. dbl82b, switch off: A2's
+  -- retinue sent home on the host, called up 0.8 s later and sent home again 1.0 s after that stayed up here 3.4 s
+  -- after the host's was home; switch on: A2's militia, sent home by the host's AI and 2.8 s later by the host again
+  -- with a call-up between, went home here 0.14 s after the host's (homeAgain 1). Every lord's units.
+  -- Test switch: Coop.m82homeAgain = false (as before).
+  local spaced = S.homeT and S.homeT[h] and clock - S.homeT[h] < 5.0
+  local again = spaced and C.m82homeAgain ~= false and S.homeDone and S.homeDone[h] and S.homeDone[h] > S.homeT[h]
+  -- (lane 82, task 82h) with SQJOIN a unit can be up here with no man in it (its men held: the host had none yet, or
+  -- sent it home before they came): held82b, A2's militia up here with 0 men for 7 s while the host's was home, its held
+  -- men still "being rallied" with their kit. The game's own send-home of it clears them (held82b: their flag and kit
+  -- as before the call-up). Test switch (friend): Coop.m82homeEmpty = false (only a unit with men, as before).
+  local emptyOk = st.n == 0 and C.m82homeEmpty ~= false and S.sqj and S.sqj.on
+  -- (task 82o) not a ruled retinue the host is filling (its line reads status 0 with men, or its hint is live): a
+  -- send-home and a mixed re-call inside this copy's home hold left it home here (design_m82_o.txt 3.6)
+  if H.rs == 0 and st.rs ~= 0 and callable and (st.n > 0 or emptyOk) and (not spaced or again) and not C.m82fn.retKeep(S, h, H, clock) then
+    if again then S.stats.homeAgain = (S.stats.homeAgain or 0) + 1 end
     S.homeT = S.homeT or {}; S.homeT[h] = clock
+    -- (lane 82, int8) queued: sent home after the host's line, with every unit the same line sends home (milFlush). The
+    -- host's AI and its player send a lord's units home together (m82d: the host's 13 men to 0 in one frame); sent
+    -- home here one entry at a time they went 0.4 s apart (7 for that time, a count the host never had)
+    if C.m82batch ~= false then S.homeQ = S.homeQ or {}; S.homeQ[h] = S.homeQ[h] or clock; return end
     pcall(function() sc:RequestDisbandSquad({ Value = h }) end); S.stats.sentHome = (S.stats.sentHome or 0) + 1
     log("rally: unit %d went home on the host: sent home here", h)
     return
+  end
+  -- (lane 82, task 82d) THE READY STATE (Squad.rallyingStatus: 1 rallying, 2 ready). The game takes a unit from 1 to 2
+  -- only in its own kit path (SMUnit::equipMilitaryEquipment: a man who took his kit joins, and the unit's men count
+  -- equals its equipped list's) and when a man leaves it (the same test). Here the host's men come in by the names step
+  -- below (turnToSoldierJoinSquad, which runs no test), and this copy's equipped list drifts from the host's, so this
+  -- copy's unit stayed rallying while the host's was ready (rc29c: 114 s; rep82s: 15 of 18 call-ups, the other 3 at 2
+  -- up to 1.0 s BEFORE the host; 0.2.8's r028b: A2's retinue 11 of 12). A player sees it on the army card: the
+  -- rallying badge and no morale and fatigue bars, where the host's card shows them; and the game runs the unit's
+  -- rallying update (its line re-formed at the rally spot), gives no health back. Both up and the status differs:
+  -- this copy's is set to the host's (native RALLYST, coop_rallyst.h: one byte, through the game's own squad lookup;
+  -- design_m82_ready.txt). Every lord's militia unit and retinue, the player's own too (no player action sets 1 or 2:
+  -- the host's game decides it). At most every 0.25 s a unit. Test switch (friend): Coop.m82rsSet = false (as before).
+  if H.rs and H.rs ~= st.rs and (H.rs == 1 or H.rs == 2) and (st.rs == 1 or st.rs == 2) and (st.mil or st.ret)
+     and C.m82rsSet ~= false and C.patch and C.patch.rallySet and clock - (M.rsSetT or 0) >= 0.25 then
+    M.rsSetT = clock
+    local was = st.rs
+    local okW, r = C.patch.rallySet(h, was, H.rs)
+    if okW then
+      S.stats.rsSet = (S.stats.rsSet or 0) + 1; st.rs = H.rs; M.rsSetWhy = nil
+      log("rally: unit %d ready state %d -> %d here (the host's): %s", h, was, H.rs, tostring(r))
+    else
+      S.stats.rsSetFail = (S.stats.rsSetFail or 0) + 1
+      if M.rsSetWhy ~= r then M.rsSetWhy = r; log("rally: unit %d ready state %d here, %d on the host: not set (%s)", h, was, H.rs, tostring(r)) end
+    end
   end
   -- A called-up militia unit takes its men from its lord's own villagers, and those are each copy's own: a rival
   -- lord's town differs between copies (lane 24, from the five-copy run: residents 155 against 144, the rival's two
@@ -2141,7 +3991,17 @@ local function mirror(H)
   -- (round 2) the host named the men (MT): the men here that the host's unit does not have leave it alive
   -- (removeFromSquad), and the host's men that are free here join it (turnToSoldierJoinSquad); then the count rule
   -- below finds nothing left to do. At most 40 changes every 0.5 s (lane 48, round 4; was 8 every 2 s); never in a fight.
-  local named = not C.m38off and st.mil and not S.mine[h] and S.hostToks and S.hostToks[h]
+  -- (lane 82, int8) the player's own unit too, but only when this copy's mirror called it up (its rally newer than the
+  -- player's last order on it): a call-up the player made here is his, and is not stripped while the host's muster is behind
+  local ownByMirror = S.mine[h] and C.m82own ~= false and S.rallyT and S.rallyT[h] and not (S.localOrderT[h] and S.localOrderT[h] >= S.rallyT[h])
+  -- (lane 82, task 82g item 3) AND THE PLAYER'S OWN CALL-UP MADE HERE, ONCE THE HOST HAS IT: its echo came (the host's unit
+  -- up as he ordered) and the host's names of the unit came after his last order. A man of his call-up who did not come
+  -- in here was left out for good before (cln82b: one of six for 13.6 s and 11 s, cln82c: one of seven for 4.2 s, the
+  -- host's unit full): the names step takes him in as for the host's call-ups. Before the echo nothing is stripped
+  -- (the host's muster not yet there). Test switch (friend): Coop.m82ownCall = false (as before).
+  local ownCall = S.mine[h] and not ownByMirror and C.m82ownCall ~= false and S.localOrderT[h] and not (S.rsEcho and S.rsEcho[h])
+                  and S.hostTokT and S.hostTokT[h] and S.hostTokT[h] > S.localOrderT[h]
+  local named = not C.m38off and st.mil and (not S.mine[h] or ownByMirror or ownCall) and S.hostToks and S.hostToks[h]
   if named and H.rs ~= 0 and st.rs ~= 0 and not st.eng and not H.eng and clock - (M.tokLookT or 0) >= 0.5 then   -- (lane 48, round 4: was 2 s and 8 changes: a muster of 36 took 10-25 s to match)
     M.tokLookT = clock
     local want = S.hostToks[h]; local nWant = 0; for _ in pairs(want) do nWant = nWant + 1 end
@@ -2205,16 +4065,73 @@ local function mirror(H)
     local matched = 0; for tk in pairs(want) do if here[tk] then matched = matched + 1 end end
     -- only when this copy has at least three in four of the host's men (in the unit or free): marks that do not
     -- match (other villagers on this copy) would strip the unit and never fill it
-    if nWant > 0 and matched * 4 >= nWant * 3 then
+    if C.m82fn.jsRuled(S, h) then                     -- (task 82n) the join step's unit: only the arming above is done here
+    elseif nWant > 0 and matched * 4 >= nWant * 3 then
       local moved = 0
       local outs, ins = {}, {}      -- (lane 52, round 3) who left and who joined by name, logged (a few lines a call-up)
-      for _, e in ipairs(inSquad) do if not want[e.tok] and moved < 40 and valid(e.u) and pcall(function() e.u:removeFromSquad() end) then moved = moved + 1; outs[#outs + 1] = e.tok end end
-      for tk in pairs(want) do if moved >= 40 then break end; local u = free[tk]
+      -- (lane 82, int8, m82r) the names come with the host's full list (4 a second), its head count with every state line
+      -- (20 a second): a man not named takes leave only while this unit has more men than the host's count now, or
+      -- after he stayed unnamed for 1 s (the host's names behind its own unit: out and back in 0.2 s later, m82r)
+      M.unnamedT = M.unnamedT or {}
+      -- (int19, m82z5) the named men about to join count too: 8 here, the host's 8 named and one of them free here, so
+      -- the unnamed one leaves in the same step (it stayed, and the unit showed 9 while the host had 8)
+      local nIn = 0; if C.m82inCount ~= false then for tk in pairs(want) do if free[tk] then nIn = nIn + 1 end end end
+      local over = (C.m82batch ~= false) and math.max(0, #inSquad + nIn - (tonumber(H.n) or #inSquad)) or #inSquad
+      if nIn > 0 and C.m82batch ~= false and #inSquad - (tonumber(H.n) or #inSquad) < over then S.stats.milInCount = (S.stats.milInCount or 0) + 1 end
+      -- (lane 82, task 82f) NEVER THE UNIT'S LAST MAN BEFORE THE HOST'S MEN HAVE JOINED: the game sends a unit home when
+      -- its last man leaves it. rep82g: at a repeat call-up this copy's game filled unit 1618 with 6 of its own men, all
+      -- 6 were taken out by name first, the unit went home, the host's 6 joined it there, and it stayed home with them
+      -- 20.6 s while the host's was up and then home. That man leaves after the joins below, in this same look.
+      -- Test switch: Coop.m82keepLast = false (as before).
+      local left, deferred, joined = #inSquad, {}, 0
+      -- (lane 82, task 82e) A MAN OF THE HOST'S CALL-UP WHO JOINED HERE FIRST STAYS. With this copy's lists the host's
+      -- (listTick) its rally calls the host's men, and one of them can join here before the host's unit has him (lst82b:
+      -- in 3 of 4 call-ups of unit 617, named by the host 0.4 to 0.5 s later). Taken out, he lost his place in both lists
+      -- and his kit (RemoveUnitFromSquad), and the card read 7/5 against the host's 7/7 for the rest of the call-up (22 s).
+      -- So a man here whom the host called for this unit (its list while up, ML) stays up to 3 s unnamed, and while one
+      -- stays the host's named men join here only as far as the host's head count goes (one more for each the host adds).
+      -- Test switch (friend): Coop.m82early = false (as before).
+      -- (task 82f) the 3 s are game time at speed 4: at speed 1 the host's man came 4.3 s after this copy's (lst82i: 3.Ulrich
+      -- taken out at 3.2 s, his lists cleared, the card 7/6 against the host's 7/7 for the rest of the call-up, 16.3 s); the
+      -- time kept is 3 s times 4 over the game speed (at least 3 s, at most 12)
+      local spd = 4.0; pcall(function() spd = tonumber(S.eng.gameSpeed) or 4.0 end)
+      local keepFor = math.min(12.0, math.max(3.0, 3.0 * 4.0 / math.max(spd, 0.25)))
+      local called, keptEarly = {}, {}
+      local HL = S.hostLists and S.hostLists[h]
+      if C.m82early ~= false and HL and HL.rs ~= 0 then for _, m in ipairs(HL.a) do called[m] = true end end
+      for _, e in ipairs(inSquad) do
+        if not want[e.tok] then
+          M.unnamedT[e.tok] = M.unnamedT[e.tok] or clock
+          local early = called[e.tok] and clock - M.unnamedT[e.tok] < keepFor
+          if early then keptEarly[#keptEarly + 1] = e.tok end
+          local due = not early and (over > 0 or clock - M.unnamedT[e.tok] >= 1.0)
+          if due and moved < 40 and valid(e.u) then
+            if left <= 1 and nIn > 0 and C.m82keepLast ~= false then deferred[#deferred + 1] = e
+            elseif pcall(function() e.u:removeFromSquad() end) then moved = moved + 1; outs[#outs + 1] = e.tok; over = over - 1; M.unnamedT[e.tok] = nil; left = left - 1 end
+          end
+        else M.unnamedT[e.tok] = nil end
+      end
+      local room = #keptEarly > 0 and math.max(0, (tonumber(H.n) or left) - left) or nil
+      if #keptEarly > 0 then
+        S.stats.milEarly = (S.stats.milEarly or 0) + 1
+        M.earlySaid = M.earlySaid or {}
+        local key = table.concat(keptEarly, ",")
+        if not M.earlySaid[key] and (M.earlyN or 0) < 40 then M.earlySaid[key] = true; M.earlyN = (M.earlyN or 0) + 1
+          log("mirror: militia squad %d: %s joined here before the host named %s (called up on the host): kept; the host's named men join up to its count (room %d)", h, key, #keptEarly > 1 and "them" or "him", room) end
+      end
+      for tk in pairs(want) do if moved >= 40 or (room and joined >= room) then break end; local u = free[tk]
         if u and valid(u) and pcall(function() u:turnToSoldierJoinSquad({ Value = h }) end) then
+          joined = joined + 1
           moved = moved + 1; ins[#ins + 1] = (late[tk] and "late:" or "") .. tk
           if late[tk] then M.lateT = clock end
           -- (lane 52, round 3) the men module puts him where the host's man of that mark is, when nobody sees it
           if C.men and C.men.joined then pcall(C.men.joined, S, h, tk, u) end
+        end
+      end
+      -- (task 82f) the last man held back above leaves now that the host's men are in (if none joined, he stays)
+      for _, e in ipairs(deferred) do
+        if joined > 0 and valid(e.u) and pcall(function() e.u:removeFromSquad() end) then
+          moved = moved + 1; outs[#outs + 1] = e.tok; M.unnamedT[e.tok] = nil; S.stats.milKeepLast = (S.stats.milKeepLast or 0) + 1
         end
       end
       if moved > 0 then M.tokT = clock; touch(h); S.stats.milNamed = (S.stats.milNamed or 0) + moved; mtr(h, "named" .. moved)
@@ -2273,13 +4190,7 @@ local function mirror(H)
     -- the host stays the referee for head counts while the squad routs (session 17: the host's last fleeing bandits
     -- died, this copy kept four of them running for ever because the count rule below was skipped for routing squads)
     if st.n == H.n then M.matched = true; M.nT = nil
-    elseif st.n > H.n and M.matched and not st.mil then
-      M.nT = M.nT or clock
-      if clock - M.nT >= 2.0 then
-        local list = aliveList(h)
-        for i = #list, H.n + 1, -1 do if valid(list[i].u) then hostKill(list[i].u) end end
-        M.nT = nil; S.stats.trimmed = (S.stats.trimmed or 0) + (st.n - H.n)
-      end
+    elseif st.n > H.n and M.matched and not st.mil then C.m82fn.trim(S, h, M, st, H, clock)   -- (task 82g item 4b)
     end
     return
   end
@@ -2320,7 +4231,8 @@ local function mirror(H)
       M.growT = nil
       local s = sc:GetSquad({ Value = h }); local owner = s.ownerPawn; local typ = s.unitType:ToString()
       if valid(owner) and typ ~= "" and typ ~= "None" then
-        local lh = S.eng:spawnCompleteUnit(FName(typ), { X = H.cx, Y = H.cy, Z = H.tz }, { Pitch = 0.0, Yaw = 0.0, Roll = 0.0 }, owner, 0, 0).Value
+        local co82 = 0; if C.m82co ~= false then co82 = tonumber(s.companyID) or 0 end      -- (task 82t) the company of the squad it replaces
+        local lh = S.eng:spawnCompleteUnit(FName(typ), { X = H.cx, Y = H.cy, Z = H.tz }, { Pitch = 0.0, Yaw = 0.0, Roll = 0.0 }, owner, co82, 0).Value
         S.modSquadT = os.clock()                             -- (see the speed watcher)
         if lh and lh ~= 0 then
           if S.l2h[h] then S.l2h[h] = nil; removeSafe(h, "replaced by a full squad") end      -- the old one was a stand-in too
@@ -2333,13 +4245,7 @@ local function mirror(H)
     end
   else M.growT = nil end
   if st.n > H.n and not M.matched then S.stats.mismatch = (S.stats.mismatch or 0) + 1
-  elseif st.n > H.n and not st.mil then
-    M.nT = M.nT or clock
-    if clock - M.nT >= 2.0 then
-      local list = aliveList(h)
-      for i = #list, H.n + 1, -1 do if valid(list[i].u) then hostKill(list[i].u) end end
-      M.nT = nil; S.stats.trimmed = (S.stats.trimmed or 0) + (st.n - H.n)
-    end
+  elseif st.n > H.n and not st.mil then C.m82fn.trim(S, h, M, st, H, clock)                   -- (task 82g item 4b)
   else M.nT = nil; if st.n < H.n then S.stats.short = (S.stats.short or 0) + 1 end end
   -- (lane 38) pace and path while both squads march (see "the squad's place on a friend's copy" above)
   local L38 = not C.m38off
@@ -2644,16 +4550,16 @@ local function makeSquad(S, sc, w)
     end
     -- (lane 48, round 3) a new camp's brigands: the camp and the game's own squad of it (E.campAt), not a squad
     -- of its own beside the one the camp's making brings (m2, t7: that one stood 0.6-1.4 km away for 4.4 s)
-    if not lh and w[6] == "B" and C.events and C.events.campAt then
+    if not lh and w[6] == "B" and C.events and C.events.campAt and not (S.campNoMore and S.campNoMore[hh]) then   -- (lane 89, round 5) a re-make after a late camp that never came: no second camp
       local cx, cy, cz; for i = 12, #w do local a, b, c = (w[i] or ""):match("^camp=(%-?%d+),(%-?%d+),(%-?%d+)$"); if a then cx, cy, cz = tonumber(a), tonumber(b), tonumber(c) end end
       if cx then
-        local okC, hc, why = pcall(C.events.campAt, S, cx * 10.0, cy * 10.0, cz, tonumber(w[7]), tonumber(w[8]), tonumber(w[9]), owner)   -- the camp at the dm the host's camp list names
+        local okC, hc, why = pcall(C.events.campAt, S, cx * 10.0, cy * 10.0, cz, tonumber(w[7]), tonumber(w[8]), tonumber(w[9]), owner, w)   -- the camp at the dm the host's camp list names (lane 89, round 5: and its line, for a re-make)
         if okC and hc then lh = hc; how = "camp and its squad"; S.campSq = S.campSq or {}; S.campSq[hc] = true; log("%s", tostring(why))
         else log("host squad %d holds a new camp: not made with it here (%s)", hh, tostring(okC and why or hc)) end
       end
     end
     if not lh then
-      lh = S.eng:spawnCompleteUnit(FName(w[5]), { X = tonumber(w[7]), Y = tonumber(w[8]), Z = tonumber(w[9]) }, { Pitch = 0.0, Yaw = 0.0, Roll = 0.0 }, owner, 0, 0).Value
+      lh = S.eng:spawnCompleteUnit(FName(w[5]), { X = tonumber(w[7]), Y = tonumber(w[8]), Z = tonumber(w[9]) }, { Pitch = 0.0, Yaw = 0.0, Roll = 0.0 }, owner, C.m82fn.coHere(S, hh, w), 0).Value
       how = "squad"
     end
     if lh == -1 or not lh or lh == 0 then
@@ -2677,6 +4583,7 @@ local function makeSquad(S, sc, w)
     end
   end
 end
+C.makeSquadFn = makeSquad      -- (lane 89, round 5) the events module re-makes the host's squad when the try's late camp never came (coop_x_events.lua adoptLate)
 
 -- (lane 76) NEW SQUADS OF ONE HOST TICK ARE MADE IN ONE TICK HERE. The host announces the squads it made in one tick
 -- as N lines in a row, before the state line (S) of the same look. A friend used to make each squad as its line was
@@ -2696,6 +4603,14 @@ local function flushNew(S, sc, why)
   for _, w in ipairs(Q) do
     local ok, e = pcall(makeSquad, S, sc, w)
     if not ok then countErr(S, "makeSquad", e) end
+  end
+  -- (task 82s) the men's lines that came for these squads while they waited, in their order
+  if Q.late then
+    for _, w in ipairs(Q.late) do
+      local f = w[3] == "MU" and C.m82fn.muGot or C.m82fn.mhGot
+      local ok, e = pcall(f, S, w); if not ok then countErr(S, w[3] == "MU" and "muGot" or "mhGot", e) end
+    end
+    S.stats.newLate = (S.stats.newLate or 0) + #Q.late
   end
   S.stats.newBatches = (S.stats.newBatches or 0) + 1
   if #Q > 1 then log("%d new squads of the host made in one tick (%s, the first waited %.0f ms)", #Q, why, (os.clock() - Q.t) * 1000) end
@@ -2800,6 +4715,918 @@ local function pcStart(S, hclk)
   return false
 end
 
+-- (lane 82, int8) the queued call-ups (the mirror's call-up branch), after the tick's host lines: by lord, all at once.
+-- A lord's militia waits (at most 1 s from its first queueing) for the host's names of its men, sent with the host's
+-- full list (MT), so the fill is put to the host's men in the tick it comes (milTick) rather than filled and swapped.
+local function milFlush(S, clock)
+  local HQ = S.homeQ
+  -- (m82l) the host's state lines can carry one send-home in two lines, about 0.2 s apart: while another called-up unit
+  -- of the same lord is still up here, a queued send-home waits up to 0.35 s for it to come in the next lines
+  local hold, sibMoved = false, false
+  if HQ and next(HQ) ~= nil then
+    local oldest, owners = clock, {}
+    for h, t in pairs(HQ) do if type(t) == "number" and t < oldest then oldest = t end; local okO, oa = pcall(function() return S.sc:GetSquad({ Value = h }).ownerPawn:GetAddress() end); if okO and oa then owners[oa] = true end end
+    if clock - oldest < 0.35 then
+      for h2, H2 in pairs(S.host) do
+        if not HQ[h2] and H2.rs ~= 0 and H2.n > 0 and sqValid(h2) then
+          local okO, oa2 = pcall(function() return S.sc:GetSquad({ Value = h2 }).ownerPawn:GetAddress() end)
+          local okS, st2 = pcall(sqState, h2)
+          if okO and owners[oa2] and okS and st2 and st2.rs ~= 0 and (st2.mil or st2.ret) then
+            -- (int19, m82n4) the wait ends as soon as such a unit's head count here changes: the held unit's men with
+            -- the other's new count make a sum the host never had (the host's AI sent A2's militia home alone, its
+            -- retinue went 4 to 5 here 0.43 s later while the militia was held: 10 + 5)
+            S.homeSibN = S.homeSibN or {}
+            if S.homeSibN[h2] == nil then S.homeSibN[h2] = st2.n end
+            hold = true
+            -- (m82s3) only a rise: the other unit still gathering; a fall is its men already leaving (the host's
+            -- lines split one send-home of the player's two units, 66 ms apart: released alone, 7 + 0 for a frame)
+            if st2.n > S.homeSibN[h2] and C.m82sibStop ~= false then sibMoved = true end
+          end
+        end
+      end
+    end
+  end
+  if sibMoved then hold = false; S.stats.homeSibStop = (S.stats.homeSibStop or 0) + 1 end
+  -- (lane 82, task 82f item 1) A FRIEND'S MILITIA SEND-HOME WAITS 0.6 S. Its game's deal at the send-home gives the units
+  -- at home their kit from the region's stock, and on a friend that stock has the host's men's kit back only some time
+  -- after the host's send-home (the host's stock line; exact mode puts this copy's own return back): sent home at once,
+  -- the card read 0/36 against the host's 7/36 for 0.32 to 0.70 s after every send-home (lst82d 12, lst82e 8). Released
+  -- as soon as the kit lay in the storehouse (0.13 to 0.45 s) it still read 0 (lst82g 12 of 12: the game's own deal
+  -- came 0.80 s after the host's send-home); a plain 0.6 s wait left none (x82a, x82c). A unit up again on the host
+  -- meanwhile (a quick re-call) is not sent home here at all, and its spacing is cleared. A lag inside the 3 s rule.
+  -- Switch (friend): Coop.m82homeHold = false; the wait: Coop.m82homeHoldS (0.6).
+  if HQ and next(HQ) ~= nil and not hold and C.m82homeHold ~= false then
+    local floor = tonumber(rawget(C, "m82homeHoldS")) or 0.6
+    for h, t in pairs(HQ) do
+      local H2 = S.host[h]
+      if H2 and (H2.rs ~= 0 or C.m82fn.retKeep(S, h, H2, clock)) then      -- (task 82o: or a ruled retinue the host fills again)
+        HQ[h] = nil; if S.homeT then S.homeT[h] = nil end
+        S.stats.homeHoldCut = (S.stats.homeHoldCut or 0) + 1
+        log("rally: unit %d is up again on the host before its send-home here (it waited %.2f s): it stays up here", h, clock - (type(t) == "number" and t or clock))
+      elseif type(t) == "number" and clock - t < floor then
+        local okS, st = pcall(sqState, h)
+        if okS and st and st.mil then hold = true end                -- a retinue has no kit to wait for
+      end
+    end
+    if next(HQ) == nil then S.homeQ = nil; HQ = nil end
+  end
+  if HQ and next(HQ) ~= nil and not hold then
+    S.homeQ = nil; S.homeSibN = nil
+    local list, waited = {}, 0
+    for h, t in pairs(HQ) do
+      if type(t) == "number" and clock - t > waited then waited = clock - t end
+      if sqValid(h) then pcall(function() S.sc:RequestDisbandSquad({ Value = h }) end); list[#list + 1] = h end
+    end
+    if waited > 0.05 then S.stats.homeHold = (S.stats.homeHold or 0) + 1 end
+    S.stats.sentHome = (S.stats.sentHome or 0) + #list
+    if #list > 1 then S.stats.sentHomeMany = (S.stats.sentHomeMany or 0) + 1 end
+    table.sort(list); log("rally: unit%s %s went home on the host: sent home here%s (queued %.2f s)", #list > 1 and "s" or "", table.concat(list, ","), #list > 1 and " (together)" or "", waited)
+  end
+  do local okRq, eRq = pcall(C.m82fn.retQueue, S, clock); if not okRq then countErr(S, "retQueue", eRq) end end   -- (task 82m)
+  local Q = S.callQ; if not (Q and next(Q) ~= nil) then return end
+  local groups = {}
+  for h, q in pairs(Q) do
+    local okS, st = pcall(sqState, h)
+    -- (task 82m) a hinted retinue stays while the host's hint is fresh OR the host's retinue is up (ret82m1 H1: its men
+    -- at home joined in the host's call-up frame, the hint lasted one pass, and the militia's wait for the host's
+    -- names outlasted it)
+    local hinted = q.hint and ((S.retCall and S.retCall[h] and clock - S.retCall[h].t <= 1.0) or (S.host[h] and (S.host[h].rs or 0) ~= 0))
+    if not (okS and st) or st.rs ~= 0 or not q.H or (S.host[h] and S.host[h].rs == 0 and not hinted) or (q.hint and not hinted) then Q[h] = nil
+    else
+      local okO, oa = pcall(function() return S.sc:GetSquad({ Value = h }).ownerPawn:GetAddress() end)
+      -- (one request's spread: the game puts one request's units about 11 m apart along a line; spots farther than 30 m
+      -- from each other are separate call-ups and are not called up at their midpoint)
+      local H0 = q.H; local qx, qy = (H0.tx ~= 0 and H0.tx) or H0.cx, (H0.ty ~= 0 and H0.ty) or H0.cy
+      -- (int19, m82s4) a unit whose host line has no target yet (tx, ty 0: its spot would be where it stands, at home)
+      -- goes with its lord's other call-up, not alone: A2's three units came here as 32 at its spot and 1523397619 at
+      -- home, two requests 0.13 s apart (5 + 0 for a frame). Test switch: Coop.m82noTgt = false (as before).
+      local noTgt = (H0.tx == 0 and H0.ty == 0 and C.m82noTgt ~= false) or q.hint == true
+      local key
+      for k2, g2 in pairs(groups) do
+        if g2.owner == (okO and oa or 0) and (noTgt or g2.noTgt or (math.abs(g2.x - qx) <= 3000 * #g2.list and math.abs(g2.y - qy) <= 3000)) then key = k2 end
+      end
+      if not key then key = tostring(okO and oa or 0) .. "@" .. tostring(h) end
+      local g = groups[key]; if not g then g = { list = {}, wait = false, owner = okO and oa or 0, x = qx, y = qy, noTgt = noTgt }; groups[key] = g end
+      if g.noTgt and not noTgt then g.noTgt = false; g.x, g.y = qx, qy end
+      g.list[#g.list + 1] = h
+      if not q.hint then g.real = true end          -- (task 82m) a unit the game calls up by itself (a hinted retinue only rides along)
+      local fresh = S.hostTokT and S.hostTokT[h] and S.hostTokT[h] >= q.t - 1.0
+      if st.mil and (not S.mine[h] or C.m82own ~= false) and not fresh and clock - q.t < 1.0 then g.wait = true end
+    end
+  end
+  for _, g in pairs(groups) do
+    if not g.wait and g.real then
+      -- (task 82m) the units the game calls up by itself first (the helper's request names the first), the hinted retinue after
+      table.sort(g.list, function(a, b) local ha, hb = Q[a].hint == true, Q[b].hint == true; if ha ~= hb then return hb end
+        local A, B = Q[a].H, Q[b].H; local ax, bx = (A.tx ~= 0 and A.tx) or A.cx, (B.tx ~= 0 and B.tx) or B.cx; if ax ~= bx then return ax < bx end; return a < b end)
+      -- the centre of the host's spots of the units with a target (all of them when none has one)
+      local sx, sy, sz, n = 0, 0, 0, 0
+      for _, h in ipairs(g.list) do local H = Q[h].H
+        if not Q[h].hint and (not (H.tx == 0 and H.ty == 0) or C.m82noTgt == false) then n = n + 1; sx = sx + ((H.tx ~= 0 and H.tx) or H.cx); sy = sy + ((H.ty ~= 0 and H.ty) or H.cy); sz = sz + (H.tz or 0) end end
+      if n == 0 then for _, h in ipairs(g.list) do local H = Q[h].H; n = n + 1; sx = sx + H.cx; sy = sy + H.cy; sz = sz + (H.tz or 0) end end
+      if n > 1 or #g.list > 1 then S.stats.milNoTgt = (S.stats.milNoTgt or 0) + ((n < #g.list) and 1 or 0) end
+      if rallyMany(g.list, sx / n, sy / n, sz / n) then
+        for _, h in ipairs(g.list) do
+          if Q[h].hint then S.stats.retGroup = (S.stats.retGroup or 0) + 1; log("rally: retinue %d (being called up on the host under 5 men) goes into this call-up of its lord's units, one request", h) end
+          local M = S.mir[h]; if M then M.rallyN = (M.rallyN or 0) + 1 end; Q[h] = nil
+        end
+        S.stats.milBatch = (S.stats.milBatch or 0) + 1; if #g.list > 1 then S.stats.milBatchMany = (S.stats.milBatchMany or 0) + 1 end
+      end
+    end
+  end
+end
+-- (lane 82, int8) for 12 s after a call-up the unit is mirrored every tick with the names step's half second lifted:
+-- the game's fill of the friend's unit is put to the host's men in the tick it is seen, not 0.25 to 0.75 s later
+local function milTick(S, clock)
+  if not S.rallyT then return end
+  -- (lane 82, task 82e) A UNIT HOME ON THE HOST AND STILL UP HERE WITH MEN (filled late here) needs no step of its own:
+  -- the host's full state line (every 0.5 s) lists every unit, one at home too, and the mirror's own send-home takes
+  -- it as soon as it has men (late82a: the player's unit called up here 10 s after the host sent it home had 7 men
+  -- 0.08 s later and was sent home 0.18 s after the call). The step that stood here (int21, Coop.m82lateHome) rested on
+  -- the host's lines for a unit at home stopping after 3 s (only the 20-a-second partial lines do) and never fired in
+  -- a game run (0 of 182 friend logs): removed.
+  for h, t in pairs(S.rallyT) do
+    if clock - t < 12.0 and S.host[h] and S.host[h].rs ~= 0 and (not S.mine[h] or C.m82own ~= false) then
+      local M = S.mir[h]; local H = S.host[h]
+      -- only a unit not in a fight whose men differ in number from the host's, or for which new names came
+      local okS, st = pcall(sqState, h)
+      -- (lane 82, int8) A RIVAL'S RETINUE has no names and its men are not recruits: the host's head count, with the
+      -- game's own calls. Its men gather at their own pace on each copy (m82d: the host 2, 3, 4, 5 over 2.5 s, here 4, 5
+      -- in 0.4 s; m82h, m82m, m82n alike): men over the host's count are taken out (removeFromSquad: a man taken stays
+      -- out, rt82) and the same men are given back as the host's count rises (turnToSoldierJoinSquad: back with his kit,
+      -- rt82). Never in a fight. A man this copy's game puts back by itself three times is left (no loop).
+      if okS and st and st.ret and not st.mil and not S.mine[h] and not st.eng and not H.eng and M and C.m82ret == true then   -- (off unless Coop.m82ret = true: never fired in six runs, the retinue was behind there)
+        M.retOut = M.retOut or {}; M.retBack = M.retBack or {}
+        if st.n > H.n then
+          local list = aliveList(h)
+          for i = #list, H.n + 1, -1 do
+            local e = list[i]
+            if e and valid(e.u) and (M.retBack[e.tok] or 0) < 3 and pcall(function() e.u:removeFromSquad() end) then
+              M.retOut[#M.retOut + 1] = e.u; S.stats.retOut = (S.stats.retOut or 0) + 1
+            end
+          end
+        elseif st.n < H.n and #M.retOut > 0 then
+          while st.n < H.n and #M.retOut > 0 do
+            local u = table.remove(M.retOut)
+            if valid(u) and pcall(function() u:turnToSoldierJoinSquad({ Value = h }) end) then st.n = st.n + 1; S.stats.retBack = (S.stats.retBack or 0) + 1 end
+          end
+        end
+        -- a man taken out who is in the unit again without this copy's call: the game put him back (counted per man)
+        for i = #M.retOut, 1, -1 do
+          local u = M.retOut[i]
+          local inNow = false; pcall(function() local ua = u:GetAddress(); for _, e in ipairs(aliveList(h)) do if e.u:GetAddress() == ua then inNow = true end end end)
+          if inNow then local tk = soldierTok(u); M.retBack[tk] = (M.retBack[tk] or 0) + 1; table.remove(M.retOut, i); S.stats.retReadded = (S.stats.retReadded or 0) + 1
+            if M.retBack[tk] == 3 then log("mirror: retinue %d: the game put %s back three times: left in", h, tostring(tk)) end end
+        end
+      end
+      -- (lane 82, int19: THE RETINUE'S GATHER) a rival's retinue men are tied to their unit at home already (each man's
+      -- assignedSquadID is the unit's, m82y: 5 given, 0 in); a call-up moves them into the unit at the game's own pace
+      -- on each copy (the host 0 -> 5 in 0.12 s, here 3, 4, 5 over half a second: m82o, p, q, v, w, a count the host
+      -- never had). Below the host's head count here, the men given and not yet in join at once with the game's own
+      -- call (turnToSoldierJoinSquad, rt82), by unit id, never more than the host's count; a man whose join does not
+      -- take is tried three times at most. Not in a fight. Test switch: Coop.m82retjoin = false (as before).
+      if okS and st and st.ret and not st.mil and not S.mine[h] and not st.eng and not H.eng and M and st.rs ~= 0
+         and st.n < H.n and C.m82retjoin ~= false then
+        local inU = {}
+        for _, e in ipairs(aliveList(h)) do local okA, a = pcall(function() return e.u:GetAddress() end); if okA and a then inU[a] = true end end
+        local pend = {}
+        pcall(function()
+          local arr = S.eng.unitArr
+          for i = 1, #arr do
+            local u = un(arr[i])
+            if valid(u) then
+              local okV, v, a, dead = pcall(function() return u.assignedSquadID.Value, u:GetAddress(), u.dead end)
+              if okV and v == h and not dead and a and not inU[a] then pend[#pend + 1] = u end
+            end
+          end
+        end)
+        table.sort(pend, function(a, b) return (tonumber(a.UniqueID) or 0) < (tonumber(b.UniqueID) or 0) end)
+        M.retTry = M.retTry or {}
+        local k = 0
+        for _, u in ipairs(pend) do
+          if st.n >= H.n then break end
+          local tk = soldierTok(u) .. "#" .. tostring(u.UniqueID)
+          if (M.retTry[tk] or 0) < 3 then
+            M.retTry[tk] = (M.retTry[tk] or 0) + 1
+            local before = st.n
+            pcall(function() u:turnToSoldierJoinSquad({ Value = h }) end)
+            local okN, n2 = pcall(function() return S.sc:GetUnitCount({ Value = h }) end)
+            if okN and n2 then st.n = n2 end
+            if st.n > before then k = k + 1 end
+          end
+        end
+        if k > 0 then
+          S.stats.retJoin = (S.stats.retJoin or 0) + k
+          log("mirror: retinue %d: %d man%s given to it joined at once (here %d, the host %d)", h, k, k > 1 and "s" or "", st.n, H.n)
+        end
+      end
+      if okS and st and not st.ret and not st.eng and not H.eng and (st.n ~= H.n or (S.hostTokT and S.hostTokT[h] and S.hostTokT[h] > ((M and M.tokTickT) or 0))) then
+        if M then M.tokLookT = nil; M.tokTickT = clock end
+        local ok, e = pcall(mirror, H); if not ok then countErr(S, "mirror (milTick)", e) end
+      end
+    end
+  end
+end
+-- (lane 82, task 82f item 4a) THE READY STATE IN THE TICK IT DIFFERS (1 -> 2). The mirror sets a unit's ready state
+-- when a host line for the unit comes, and a unit whose state stands still on the host is in its full line only (every
+-- 0.5 s): A2's retinue, ready on the host in the frame of its call-up (its 5 men at once), stood rallying here 0.35 s
+-- after its men were in (lst82d: 1 at .587, set 2 at .886). Here for 12 s after this copy's call-up of a unit, every
+-- tick: ready on the host and rallying here is set ready (RALLYST) at once. Test switch (friend): Coop.m82rsTick = false.
+-- (task 82g item 4) AND THE OTHER WAY (2 -> 1) IN THE SAME TICK: this copy's game sets a unit ready in its own kit path
+-- when the unit's men count reaches its equipped list, and its men can come in before the host's (lst82l: A2's militia
+-- ready here 0.48 s before the host, the mirror's 2 -> 1 waits for a host line and 0.25 s). Ready here while the
+-- host's last line says rallying: set rallying in that tick, before anything reads it (at most 40 times a call-up: the
+-- game sets ready again only when another man comes in). Also while this copy waits to send home a unit the host sent
+-- home while it was still rallying (the 0.6 s wait): its last man came in here meanwhile and the game set it ready, a
+-- state the host's unit never had (cln82a part 12: 0.11 s). Test switch (friend): Coop.m82rsEarly = false (as 82f).
+-- (task 82f item 6) the host's last stamina of each man, held every tick until the next MS line: between two lines
+-- this copy's game drains its own men by their own steps (x82c, lst82f: a friend's man sprinting to his place here
+-- drains about 0.06 a second faster), so the bar is the host's value of at most a line's age. A line older than 2.5 s
+-- is dropped (the host sends an unchanged line every 2 s; older: the unit home, or the host's lines stopped).
+C.m82fn.msTick = function(S, clock)
+  if C.m82stamina == false or not S.msHold then return end
+  for h, R in pairs(S.msHold) do
+    if clock - R.t > 2.5 or not sqValid(h) then S.msHold[h] = nil
+    else
+      for _, e in ipairs(aliveList(h)) do
+        local v = R.v[e.tok]
+        if v then pcall(function() if math.abs((tonumber(e.u.stamina) or 0) - v) >= 0.0005 then e.u.stamina = v end end) end
+      end
+    end
+  end
+end
+-- (task 82k) THE MEN'S CARRIED VALUES, ONE WRITER (design_m82_k.txt). uvm82a (rel-0.2.9's code): the stats module's
+-- ST Q wrote morale and stamina BY PLACE over MS's hold BY MARK (the friend's mean 1.0 -> 0.99351 -> 1.0 every 1.5 to
+-- 2 s while the host stayed at 1.0: 19 stretches of a value the host had over 3 s before), ST G wrote gear by place on
+-- men in another order (one man's set on another, looks too), and waited 1.5 s of no change on the host, so the
+-- friend's own kit while its men join showed 1.5 to 3 s (15 stretches of a gear the host never had); MS sent
+-- thousandths (the five-place mean never the host's). MU: the host reads every man of a squad with men (any lord) in
+-- the snapshot's pass: his stamina, morale and experience as the game holds them (%.9g: a float of the game exactly)
+-- and, for a militia man, his Equipment's members (a retainer's set is RGEAR's and the game's: left out); the whole
+-- squad goes out when any value changed (compared as sent), at most every 0.05 s, and unchanged every 2 s:
+--   "MU <host squad> <men> <mark>=<stamina>,<morale>,<experience>[,<g1>.<g2>...];..."   (mark: family.name; "#<place>"
+--   in id order for a man with no name). A friend writes every value that differs on the same man in the tick the
+-- line comes and holds them every tick (muTick, before the modules) while the line is under 2.5 s old; the stats
+-- module writes no ST Q / ST G value on such a squad and its ST X / ST R skip its men. The stats module notes the
+-- check's uv row at each send and write (Coop.stats.uvNote).
+C.m82fn.gearMembers = function()
+  if C.m82gearM then return C.m82gearM end
+  local t = {}
+  pcall(function()
+    StaticFindObject("/Script/ManorLords.SMUnit"):ForEachProperty(function(p)
+      if p:GetFName():ToString() == "Equipment" then
+        p:GetStruct():ForEachProperty(function(q) local o = 0; pcall(function() o = q:GetOffset_Internal() end); t[#t + 1] = { n = q:GetFName():ToString(), o = tonumber(o) or 0 } end)
+      end
+    end)
+  end)
+  table.sort(t, function(a, b) if a.o ~= b.o then return a.o < b.o end; return a.n < b.n end)
+  local names = {}; for i, x in ipairs(t) do names[i] = x.n end
+  if #names > 0 then C.m82gearM = names end
+  return C.m82gearM
+end
+C.m82fn.muMark = function(e, i) return (e.tok and e.tok ~= "-" and e.tok) or ("#" .. i) end   -- (no local: the main chunk is at Lua's 200)
+-- one man's values as sent: "<stamina>,<morale>,<experience>[,<gear>]" (the floats as the game holds them)
+C.m82fn.muVal = function(u, gear)
+  local s = string.format("%.9g,%.9g,%.9g", tonumber(u.stamina) or 0, tonumber(u.morale) or 0, tonumber(u.combatExperience) or 0)
+  local G = gear and C.m82fn.gearMembers()
+  if G then
+    local eq = u.Equipment; local g = {}
+    for j, n in ipairs(G) do g[j] = string.format("%d", math.floor(tonumber(eq[n]) or 0)) end
+    s = s .. "," .. table.concat(g, ".")
+  end
+  return s
+end
+-- the men in the squad's own order (unitArr: the order they joined in), each with his mark ("#<place>" when he has
+-- no name): the host's line goes in that order, so a friend whose men joined in another order still shows the host's
+-- first men of the same count (uvm82b: the friend's Jorg joined first and the host's last; the friend showed a set of
+-- men the host never had for 1.08 s, each man's own gear right)
+C.m82fn.muMen = function(h)
+  local t = {}
+  for i, u in ipairs(unitsOf(h)) do t[#t + 1] = { u = u, mk = C.m82fn.muMark({ tok = soldierTok(u) }, i) } end
+  return t
+end
+-- (task 82n, item 2) THE HOST'S CARD WHERE IT LAGS ITS RECORD. The host's army card draws its bars from its own copy of
+-- the squad, renewed at the game's own events, and leaves them as they were while the unit is home or joining (uvm82e:
+-- the host's card 0.9715 at home while its record held 0.99972), so a friend that draws the host's RECORD shows other
+-- bars than the host's player sees. The host sends the two bars its own card of the squad draws now (FatigueProgress
+-- and MoraleProgress, as the game holds them) with the MU line ("c=<fatigue>,<morale>", after the record's numbers)
+-- when it has such a card; a friend's cardTick draws those, and the record's when the host has no card. The record,
+-- the men and the check's uv row stay the host's record. Test switch (host and friend): Coop.m82cardHost = false.
+C.m82fn.cardStr = function(S, h, clock)
+  if C.m82cardHost == false then return nil end
+  local Q = S.hcardQ; if not Q or Q.world ~= S.worlds then Q = { world = S.worlds, ft = -1e9, by = {} }; S.hcardQ = Q end
+  if clock - Q.ft >= 2.0 then
+    Q.ft = clock; Q.by = {}
+    local okF, all = pcall(FindAllOf, "W_HUD_ArmyUnitCardV2_C")
+    for _, c in ipairs((okF and all) or {}) do
+      if valid(c) then local okH, ch = pcall(function() return c.UnitSquad.ID.Value end); if okH and ch and ch ~= 0 then Q.by[ch] = c end end
+    end
+  end
+  local c = Q.by[h]; if not (c and valid(c)) then return nil end
+  local ok, str = pcall(function()
+    if c.UnitSquad.ID.Value ~= h then Q.ft = -1e9; return nil end       -- the card was given another squad: looked up again
+    local f, m = tonumber(c.FatigueProgress.Percent), tonumber(c.MoraleProgress.Percent)
+    if not (f and m) or f ~= f or m ~= m then return nil end
+    return string.format("%.9g,%.9g", f, m)
+  end)
+  return ok and str or nil
+end
+C.m82fn.muSend = function(S, h, st, K, clock)
+  if (st.n or 0) <= 0 then                                         -- no man in it (at home): nothing to hold
+    -- (task 82l) ITS LAST NUMBERS AT THE SEND-HOME: with no man in it the squad has no step, so its record keeps the
+    -- numbers its last step left and the army card still draws them (uvx82a: the host's 0.89987, the friend's own
+    -- 0.90522 for 47 s at home). The host sends its record's numbers with no man ("MU <h> 0 - a=..."), six times at
+    -- least 0.7 s apart (a friend's send-home comes later than the host's); a friend writes them over its record once
+    -- its own squad has no man (FATHOLD AVG)
+    if K.muStr then K.muStr = nil; K.muHomeN = 0; K.muHomeT = -1e9 end
+    -- (task 82n) and whenever this copy's own card of it draws other bars than last sent (cardStr), at most 4 a second
+    local cs = K.muHomeN and C.m82fn.cardStr(S, h, clock) or nil
+    if K.muHomeN and ((K.muHomeN < 6 and clock - K.muHomeT >= 0.7) or (cs ~= K.muHomeC and clock - K.muHomeT >= 0.25)) and C.m82muAvg ~= false then
+      local av = C.m82fn.avStr(S, h)
+      if av then K.muHomeN = K.muHomeN + 1; K.muHomeT = clock; K.muHomeC = cs; send("MU " .. h .. " 0 - a=" .. av .. (cs and (" c=" .. cs) or "")); S.stats.muSent = (S.stats.muSent or 0) + 1 end
+    end
+    return
+  end
+  K.muHomeN = nil
+  if clock - (K.muT or 0) < 0.05 then return end
+  local parts = {}
+  -- (task 82l) a retainer's worn gear too while his squad is up (uvx82a: A2's retinue wore this copy's own set for
+  -- 6.2 s; up, a retainer does not work, so the game does not change his worn set itself). Switch: Coop.m82muRet = false
+  local gear = st.mil or (st.ret and C.m82muRet ~= false)
+  for _, e in ipairs(C.m82fn.muMen(h)) do parts[#parts + 1] = e.mk .. "=" .. C.m82fn.muVal(e.u, gear) end
+  if #parts == 0 then K.muStr = nil; return end
+  local str = table.concat(parts, ";")
+  -- (task 82l) the squad record's numbers (avgStats) with the men: a friend writes its combat numbers over its own
+  -- (built from its own men's gear at their join) and keeps them for the send-home
+  local av = C.m82muAvg ~= false and C.m82fn.avStr(S, h) or nil
+  if av then str = str .. " a=" .. av end
+  local cs = C.m82fn.cardStr(S, h, clock)                           -- (task 82n) the bars this copy's own card draws
+  if cs then str = str .. " c=" .. cs end
+  if str == K.muStr and clock - (K.muSentT or 0) < 2.0 then return end
+  K.muT = clock; K.muStr = str; K.muSentT = clock
+  send("MU " .. h .. " " .. #parts .. " " .. str); S.stats.muSent = (S.stats.muSent or 0) + 1
+  local X = rawget(C, "stats"); if X and X.uvNote then pcall(X.uvNote, S, h) end
+end
+-- (task 82l) the squad record's avgStats as the host holds it: its 13 numbers in the record's order (+200h on), each as
+-- the game holds it (%.9g), comma-separated; nil when the struct is not the known one (13 floats 4 bytes apart)
+C.m82fn.avNames = function()
+  if C.m82avN ~= nil then return C.m82avN or nil end
+  local t = {}
+  pcall(function()
+    StaticFindObject("/Script/ManorLords.Squad"):ForEachProperty(function(p)
+      if p:GetFName():ToString() == "avgStats" then
+        p:GetStruct():ForEachProperty(function(q)
+          local o = -1; pcall(function() o = q:GetOffset_Internal() end)
+          t[#t + 1] = { n = q:GetFName():ToString(), o = tonumber(o) or -1, k = q:GetClass():GetFName():ToString() }
+        end)
+      end
+    end)
+  end)
+  table.sort(t, function(a, b) return a.o < b.o end)
+  local names, ok = {}, #t >= 13
+  for i = 1, math.min(#t, 13) do
+    if t[i].o ~= (i - 1) * 4 or t[i].k ~= "FloatProperty" then ok = false end
+    names[i] = t[i].n
+  end
+  ok = ok and names[11] == "stamina" and names[12] == "morale"
+  C.m82avN = ok and names or false
+  if not ok then log("MU: the squad record's avgStats is not the known 13 floats (%d members): its numbers are not carried", #t) end
+  return ok and names or nil
+end
+C.m82fn.avStr = function(S, h)
+  local names = C.m82fn.avNames(); if not names then return nil end
+  local ok, str = pcall(function()
+    local a = S.sc:GetSquad({ Value = h }).avgStats; local v = {}
+    for i, n in ipairs(names) do local x = tonumber(a[n]); if not x or x ~= x then return nil end; v[i] = string.format("%.9g", x) end
+    return table.concat(v, ",")
+  end)
+  return ok and str or nil
+end
+-- one man's values written where they differ (the floats compared as the host sent them); the number written
+C.m82fn.muPut = function(u, v, G, R)
+  local n = 0
+  if v.st and string.format("%.9g", tonumber(u.stamina) or 0) ~= v.st then u.stamina = tonumber(v.st); n = n + 1 end
+  if v.mo and string.format("%.9g", tonumber(u.morale) or 0) ~= v.mo then u.morale = tonumber(v.mo); n = n + 1 end
+  if v.x and string.format("%.9g", tonumber(u.combatExperience) or 0) ~= v.x then u.combatExperience = tonumber(v.x); n = n + 1 end
+  if v.g and G then
+    local eq = u.Equipment; local j, ch = 0, false
+    for x in v.g:gmatch("[^%.]+") do
+      j = j + 1; local nm = G[j]; local want = tonumber(x)
+      if nm and want and math.floor(tonumber(eq[nm]) or 0) ~= want then eq[nm] = want; ch = true end
+    end
+    if ch then n = n + 1; R.gear = (R.gear or 0) + 1; u:SetVAMPVariationsToEquipment() end
+  end
+  return n
+end
+-- friend: the host's values on this copy's men of the squad. With k men here the host's FIRST k men of its line are
+-- shown: a man here who is one of them by his mark gets his own; the others here, in their order, get those of the
+-- host's first k that no man here is (the host's men this copy has not got yet: a man who joined here out of the
+-- host's order shows one of them until the host has him). So the squad here holds the values of men the host had,
+-- also while its men join in another order; a man the host's line does not reach (more men here) keeps his own:
+-- counted (muMiss). Switch: Coop.m82muStand = false (by mark only).
+C.m82fn.muApply = function(S, h, R)
+  local G = C.m82fn.gearMembers()
+  local men = C.m82fn.muMen(h)
+  local k = math.min(#men, #R.list)
+  local first, used, pick = {}, {}, {}
+  for j = 1, k do first[R.list[j].mk] = j end
+  for i, e in ipairs(men) do local j = first[e.mk]; if j then pick[i] = j; used[j] = true end end
+  local stand = 0
+  if C.m82muStand ~= false then
+    local j = 1
+    for i = 1, #men do
+      if not pick[i] then
+        while j <= k and used[j] do j = j + 1 end
+        if j <= k then pick[i] = j; used[j] = true; stand = stand + 1 end
+      end
+    end
+  end
+  local n, miss = 0, 0
+  for i, e in ipairs(men) do
+    local j = pick[i]
+    if j then
+      local ok, c = pcall(C.m82fn.muPut, e.u, R.list[j], G, R)
+      if ok then n = n + (c or 0) else R.err = (R.err or 0) + 1 end
+    else miss = miss + 1 end
+  end
+  if n > 0 then S.stats.muSet = (S.stats.muSet or 0) + n end
+  if miss > 0 then S.stats.muMiss = (S.stats.muMiss or 0) + miss end
+  if stand > 0 then S.stats.muStand = (S.stats.muStand or 0) + stand end
+  return n
+end
+-- (task 82l) the holds of one world: a load or join (C.hold) drops a line (its squad numbers belong to the world being
+-- left or not yet here) and a new world (S.worlds) empties them (82k's gap: MU checked neither)
+C.m82fn.muWorld = function(S)
+  if C.hold then if S.muHold or S.muAvg or S.mhHome then S.muHold = nil; S.muAvg = nil; S.muCard = nil; S.mhHome = nil end; return false end
+  if S.muWorld ~= S.worlds then S.muHold = nil; S.muAvg = nil; S.muCard = nil; S.mhHome = nil; S.muWorld = S.worlds end
+  return true
+end
+C.m82fn.muGot = function(S, w)
+  if C.m82mu == false then return end
+  if not C.m82fn.muWorld(S) then S.stats.muDrop = (S.stats.muDrop or 0) + 1; return end
+  local h = toLocal(tonumber(w[4])); if not (h and sqValid(h)) then return end
+  local n = tonumber(w[5]) or 0
+  local list = {}
+  for item in ((w[6] or "") .. ";"):gmatch("([^;]*);") do
+    local mk, a, b, c, g = item:match("^([^=]+)=([^,]+),([^,]+),([^,]+),?([%d%.%-]*)$")
+    if mk and tonumber(a) and tonumber(b) and tonumber(c) then list[#list + 1] = { mk = mk, st = a, mo = b, x = c, g = (g ~= "" and g or nil) } end
+  end
+  -- (task 82l) the squad record's numbers: kept for FATHOLD AVG (home: the host's squad has no man)
+  -- (task 82n) the bars the host's own card draws ("c=<fatigue>,<morale>"; none: the host has no card of it)
+  local cf, cm
+  for i = 7, 8 do if not cf then cf, cm = (w[i] or ""):match("^c=([%deE%.%-+]+),([%deE%.%-+]+)$") end end
+  S.muCard = S.muCard or {}
+  S.muCard[h] = (tonumber(cf) and tonumber(cm) and C.m82cardHost ~= false) and { f = tonumber(cf), m = tonumber(cm), t = os.clock() } or nil
+  local av = (w[7] or ""):match("^a=([%deE%.,%-+]+)$")
+  if av and C.m82muAvg ~= false then S.muAvg = S.muAvg or {}; S.muAvg[h] = { v = av, home = n <= 0, t = os.clock() } end
+  if n > 0 then
+    S.muHold = S.muHold or {}
+    local R = { list = list, t = os.clock(), n = n, av = (av ~= nil and C.m82muAvg ~= false) }   -- (task 82q) av: this very line carried the record's numbers
+    S.muHold[h] = R
+    C.m82fn.muApply(S, h, R)
+  end
+  S.stats.muGot = (S.stats.muGot or 0) + 1
+  -- (task 82q) the check's note of the row AFTER this tick's native write of the host's record numbers (fhTick's
+  -- P.tick): noted here, before it, the row could hold this copy's own step average of the last step (the challenge's
+  -- finding 1). Without the batch tick (Coop.m82batch = false: no fhTick) at once, as before.
+  if C.m82batch == false then local X = rawget(C, "stats"); if X and X.uvNote then pcall(X.uvNote, S, h) end
+  else S.muNoteQ = S.muNoteQ or {}; S.muNoteQ[h] = true end
+end
+-- (task 82q) the rows of the squads whose lines came this tick, noted for the check (after fhTick)
+C.m82fn.muNotes = function(S)
+  local Qn = S.muNoteQ; if not Qn then return end
+  S.muNoteQ = nil
+  local X = rawget(C, "stats"); if not (X and X.uvNote) then return end
+  for h in pairs(Qn) do pcall(X.uvNote, S, h) end
+end
+C.m82fn.muTick = function(S, clock)
+  if C.m82mu == false or not C.m82fn.muWorld(S) or not S.muHold then return end
+  for h, R in pairs(S.muHold) do
+    if os.clock() - R.t > 2.5 or not sqValid(h) then S.muHold[h] = nil
+    else C.m82fn.muApply(S, h, R) end
+  end
+end
+-- (task 82p, item 2) THE HEADWEAR AT HOME (MH). A man sent home takes his home dress again and the game rolls his
+-- headwear on each copy (dr82p1: after a send-home Equipment.helmetType differed on 6 to 8 of 13 militia men, 282 / 246 /
+-- 204, and on 2 of 3 retainers, 282 / 292; no other member of the home dress differed, the look maps never; the weapon
+-- and shield a man at home holds are his work's, each copy's own job). MU carries a man's gear only while he stands in
+-- a unit that is up. So, for every militia unit and retinue of any lord that is at home (no man in it, rally status
+-- 0), the host sends the worn headwear of the men assigned to it, by mark:
+--   "MH <host squad> <mark>=<helmetType>;..."   when it changed (looked at every 0.25 s) and every 10 s unchanged
+--   "MH <host squad> -"                         the unit is called up: the home line is void (never written again)
+-- A friend writes the host's value on the same man (his mark) while its own copy of the unit is at home: in the tick
+-- the line comes, every tick for 3 s after the line or after its own send-home, then twice a second (its own game's
+-- roll at its own send-home is written over in the next tick). Only helmetType, with the game's own
+-- SetVAMPVariationsToEquipment (lane 29's RHELM write). A mark two men of the unit share is left alone. Switch (host
+-- and friend): Coop.m82home = false.
+C.m82fn.mhStr = function(S, h)
+  local t = {}
+  local a = S.sc:GetSquad({ Value = h }).assignedRecruits; local len = #a          -- (within its length)
+  for i = 1, len do
+    local u = un(a[i])
+    if valid(u) then
+      local mk = soldierTok(u)
+      if mk ~= "-" then t[#t + 1] = mk .. "=" .. string.format("%d", math.floor(tonumber(u.Equipment.helmetType) or 0)) end
+    end
+  end
+  table.sort(t)
+  return table.concat(t, ";")
+end
+C.m82fn.mhSend = function(S, h, st, K, clock)
+  if C.m82home == false or not (st.mil or st.ret) then return end
+  if (st.n or 0) > 0 or (st.rs or 0) ~= 0 then                     -- up or called: MU's; the home line is void
+    if K.mhStr then K.mhStr = nil; send("MH " .. h .. " -") end
+    return
+  end
+  if clock - (K.mhT or -1e9) < 0.25 then return end
+  K.mhT = clock
+  local ok, str = pcall(C.m82fn.mhStr, S, h)
+  if not ok or str == "" then return end
+  if str == K.mhStr and clock - (K.mhSentT or 0) < 10.0 then return end
+  K.mhStr = str; K.mhSentT = clock
+  send("MH " .. h .. " " .. str); S.stats.mhSent = (S.stats.mhSent or 0) + 1
+end
+C.m82fn.mhApply = function(S, h, R)
+  local okS, st = pcall(sqState, h)
+  if not okS or type(st) ~= "table" or (st.n or 0) > 0 or (st.rs or 0) ~= 0 then R.up = true; return 0 end
+  if R.up then R.up = nil; R.fast = os.clock() end                 -- this copy's own send-home just now
+  local n = 0
+  local a = S.sc:GetSquad({ Value = h }).assignedRecruits; local len = #a          -- (within its length)
+  for i = 1, len do
+    local u = un(a[i])
+    if valid(u) then
+      local want = R.by[soldierTok(u)]
+      if want then
+        local eq = u.Equipment
+        if math.floor(tonumber(eq.helmetType) or 0) ~= want then eq.helmetType = want; u:SetVAMPVariationsToEquipment(); n = n + 1 end
+      end
+    end
+  end
+  if n > 0 then
+    S.stats.mhSet = (S.stats.mhSet or 0) + n
+    log("home dress: unit %s: the headwear of %d m%sn here made the host's (%.2f s after %s)", tostring((S.l2h and S.l2h[h]) or h), n, n == 1 and "a" or "e", os.clock() - R.fast, R.fast > R.t and "this copy's send-home" or "the host's line")
+  end
+  return n
+end
+C.m82fn.mhGot = function(S, w)
+  if C.m82home == false or not C.m82fn.muWorld(S) then return end
+  local h = toLocal(tonumber(w[4])); if not (h and sqValid(h)) then return end
+  S.mhHome = S.mhHome or {}
+  if (w[5] or "-") == "-" then S.mhHome[h] = nil; return end
+  local by = {}
+  for mk, v in (w[5] .. ";"):gmatch("([^=;]+)=(%d+);") do if by[mk] == nil then by[mk] = tonumber(v) else by[mk] = false end end
+  local R = { by = by, t = os.clock(), fast = os.clock(), chk = os.clock() }
+  S.mhHome[h] = R; S.stats.mhGot = (S.stats.mhGot or 0) + 1
+  C.m82fn.mhApply(S, h, R)
+end
+C.m82fn.mhTick = function(S, clock)
+  if C.m82home == false or not C.m82fn.muWorld(S) or not S.mhHome then return end
+  local now = os.clock()
+  for h, R in pairs(S.mhHome) do
+    if not sqValid(h) then S.mhHome[h] = nil
+    elseif R.up or now - R.fast < 3.0 or now - R.chk >= 0.5 then R.chk = now; C.m82fn.mhApply(S, h, R) end
+  end
+end
+-- (task 82l) FATHOLD (native, coop_patch 0.9.40; design_m82_l.txt): this copy's own squad step keeps the men's values MU
+-- holds (each man's stamina put back right after the game's tickSquadSkills), so the squad's average the army card
+-- draws as its fatigue bar, and the potential factors built from the men in the same step, are made of the host's
+-- values (82k, uvm82c: the friend's bar a value the host never had 34 times in 98 s, its own step's). The table: the
+-- squads MU holds now (this copy's handles), sent when it changes and every 0.5 s (the native lease is 2 s); AVG: the
+-- host's record numbers of each squad (its combat numbers always; its stamina and morale while this copy's squad has
+-- no man: the card at home). ON in each world while this copy plays in it, OFF while a save loads. A friend only.
+-- Switch (friend): Coop.m82fatHold = false.
+-- (task 82q, DLL 0.9.42, design_m82_q.txt) THE AVERAGE STAMINA WHILE THE UNIT IS UP: the record's average is rebuilt
+-- only in this copy's own squad step, which comes up to a step after the host's (uvq82c1: the host's value is here 0.07
+-- s after its change, the record took it 0.1 to 1.9 s later, and showed values the host's record never had 6 to 20
+-- times a minute; under the session check's load over 3 s late: its "stale" uv rows). The host's stamina is written
+-- with men too (mask 16383 = 8191 + the bit 8192) when the DLL takes the bit (its status has the field "avglive"),
+-- the host's last line had men and carried the numbers, and that line's hold is fresh; else 8191 as before. The
+-- native side writes it only while the squad is in the SET table and its lease is fresh. Morale is left to the step.
+-- Switch (friend): Coop.m82avgUp = false.
+C.m82fn.fhTick = function(S, clock)
+  local P = C.patch
+  if not (P and P.fn and P.send) then return end
+  local Q = S.fth
+  if not Q or Q.world ~= S.worlds then
+    -- a new world: the native tables of the last one out at once (the AVG entries have no lease; a load that did not
+    -- pass through C.hold would leave them); ON again below
+    if Q then P.send("FATHOLD OFF"); P.tick(); log("FATHOLD off (a new world: its tables emptied)") end
+    Q = { world = S.worlds, on = false, key = nil, t = -1e9, chkT = clock, sent = {} }; S.fth = Q
+  end
+  local want = C.m82fatHold ~= false and C.m82mu ~= false and not C.hold and S.worldT ~= nil and clock - S.worldT > 2.0
+  if want and Q.no then return end
+  if not want then
+    if Q.on then Q.on = false; Q.sent = {}; P.send("FATHOLD OFF"); P.tick(); log("FATHOLD off (%s)", C.hold and "a load" or "the switch") end
+    return
+  end
+  if not Q.on or clock - Q.chkT >= 10.0 then        -- (again every 10 s: an ALLOFF from elsewhere takes it out)
+    Q.chkT = clock
+    local it = P.status().items.FATHOLD
+    if not it then if not Q.missSaid then Q.missSaid = true; log("FATHOLD: no FATHOLD line in the native status (older than 0.9.40?): asked again") end; return end
+    if it.state == "unavailable" then Q.no = true; log("FATHOLD not available here (%s): the squad step moves the men's stamina as the game does", tostring(it.why)); return end
+    local live = type(it.why) == "string" and it.why:find("avglive=", 1, true) ~= nil      -- (task 82q) the DLL takes the mask bit 8192
+    if Q.live ~= live then Q.live = live; log("FATHOLD: the average stamina with men (mask bit 8192) %s in this DLL", live and "is there" or "is NOT there (older than 0.9.42): the step's own average while a unit is up, as before") end
+    if it.state ~= "on" or not Q.on then
+      if Q.on then S.stats.fhAgain = (S.stats.fhAgain or 0) + 1 end
+      P.send("FATHOLD ON"); Q.on = true; Q.key = nil; Q.sent = {}
+      pcall(function() local a = S.sc:GetAddress(); if a and a ~= 0 then P.send("FATHOLD COMP " .. string.format("%.0f", a)) end end)
+      log("FATHOLD on (this copy's squad step keeps the men's values MU holds)")
+    end
+  end
+  local ent = {}
+  for h, R in pairs(S.muHold or {}) do if os.clock() - R.t <= 2.5 then ent[#ent + 1] = h end end
+  table.sort(ent)
+  local key = #ent > 0 and table.concat(ent, ",") or "-"
+  if key ~= Q.key or clock - Q.t >= 0.5 then
+    if key ~= Q.key then S.stats.fhSet = (S.stats.fhSet or 0) + 1 end
+    Q.key = key; Q.t = clock
+    P.send("FATHOLD SET " .. key)
+  end
+  -- the host's record numbers: a squad's entry when it changed; out when its squad is gone
+  for h, A in pairs(S.muAvg or {}) do
+    if not sqValid(h) then S.muAvg[h] = nil
+    else
+      -- (task 82q) with men too: only for the numbers of a line with men that is still held
+      local R = S.muHold and S.muHold[h]
+      local up = Q.live and C.m82avgUp ~= false and not A.home and R ~= nil and R.av == true and os.clock() - R.t <= 2.5
+      local key = (up and "16383 " or "8191 ") .. A.v
+      if Q.sent[h] ~= key then
+        Q.sent[h] = key; P.send("FATHOLD AVG " .. h .. " " .. key); S.stats.fhAvg = (S.stats.fhAvg or 0) + 1
+        if up then S.stats.fhAvgUp = (S.stats.fhAvgUp or 0) + 1 end
+      end
+    end
+  end
+  for h in pairs(Q.sent) do if not (S.muAvg and S.muAvg[h]) then Q.sent[h] = nil; P.send("FATHOLD AVG " .. h .. " -") end end
+  P.tick()
+end
+-- (task 82l) THE ARMY CARD'S BARS FROM THE RECORD. A card draws the bars from its own copy of its squad (UnitSquad),
+-- which the game renews at its own events (the army update); MU and FATHOLD change the record without one, so a
+-- friend's card held a bar the host had had over 3 s before (uvm82d: 22 stretches late while the record itself was
+-- in the rule). Every 0.25 s, for each card of a squad the core carries: when the record's average stamina or morale
+-- is not what the card holds, the card's copy takes the record's and the card's own UpdateProgressBars draws them (a
+-- bar it leaves, at home or while the men join, takes the number itself: SetPercent); if the copy does not take the
+-- write, the army grid's own update is asked (at most every 0.5 s). A friend only.
+-- Switch (friend): Coop.m82cardSync = false.
+C.m82fn.cardTick = function(S, clock)
+  if C.m82cardSync == false or C.m82mu == false then return end
+  local Q = S.cardQ; if not Q or Q.world ~= S.worlds then Q = { world = S.worlds, t = -1e9, ft = -1e9, gt = -1e9, cards = {} }; S.cardQ = Q end
+  -- (task 82n) 20 times a second while the host sends its own card's bars (this copy's game redraws a card from the
+  -- record at its own events; the host's card value is put back within a tick or two)
+  local anyCard = C.m82cardHost ~= false and S.muCard and next(S.muCard) ~= nil
+  if clock - Q.t < (anyCard and 0.05 or 0.25) or not (S.muHold or S.muAvg) then return end
+  Q.t = clock
+  if clock - Q.ft >= 2.0 then Q.ft = clock; local okF, all = pcall(FindAllOf, "W_HUD_ArmyUnitCardV2_C"); Q.cards = (okF and all) or {} end
+  local grid = false
+  for _, c in ipairs(Q.cards) do
+    if valid(c) then
+      local okH, h = pcall(function() return c.UnitSquad.ID.Value end)
+      if okH and h and ((S.muHold and S.muHold[h]) or (S.muAvg and S.muAvg[h])) then
+        local okC, e = pcall(function()
+          local a = S.sc:GetSquad({ Value = h }).avgStats
+          local st, mo = tonumber(a.stamina), tonumber(a.morale)
+          if not (st and mo) then return end
+          local cu = c.UnitSquad.avgStats
+          local fb, mb = c.FatigueProgress, c.MoraleProgress
+          -- (task 82n) the bars to draw: the host's own card's when it sent them (its card lags its record), else the record's
+          local HC = C.m82cardHost ~= false and S.muCard and S.muCard[h]
+          local tf, tm = st, mo
+          if HC then tf, tm = HC.f, HC.m end
+          if tonumber(cu.stamina) == st and tonumber(cu.morale) == mo and tonumber(fb.Percent) == tf and tonumber(mb.Percent) == tm then return end
+          if tonumber(cu.stamina) ~= st or tonumber(cu.morale) ~= mo then
+            cu.stamina = st; cu.morale = mo
+            if tonumber(c.UnitSquad.avgStats.stamina) ~= st then grid = true; return end    -- the copy did not take it
+            c:UpdateProgressBars(); S.stats.cardUpd = (S.stats.cardUpd or 0) + 1
+          end
+          if HC and (tonumber(fb.Percent) ~= tf or tonumber(mb.Percent) ~= tm) then S.stats.cardHost = (S.stats.cardHost or 0) + 1 end
+          st, mo = tf, tm
+          -- (uvm82e) the card's own update leaves the bars as they were while the unit is home or joining (both copies'
+          -- cards then keep their last bars: the friend's 0.9991 for 16 s while its record held the host's 0.99972):
+          -- the bars take the record's numbers themselves
+          if tonumber(fb.Percent) ~= st then fb:SetPercent(st); S.stats.cardSet = (S.stats.cardSet or 0) + 1 end
+          if tonumber(mb.Percent) ~= mo then mb:SetPercent(mo); S.stats.cardSet = (S.stats.cardSet or 0) + 1 end
+        end)
+        if not okC then S.stats.cardErr = (S.stats.cardErr or 0) + 1; if (S.stats.cardErr or 0) <= 3 then log("cards: %s", tostring(e)) end end
+      end
+    end
+  end
+  if grid and clock - Q.gt >= 0.5 then
+    Q.gt = clock
+    local okG = pcall(function() for _, g in ipairs(FindAllOf("W_HUD_ArmyUnitGrid_C") or {}) do if valid(g) then g:OnArmyUpdateRequested_Event() end end end)
+    S.stats.cardGrid = (S.stats.cardGrid or 0) + 1
+    if not okG then S.stats.cardErr = (S.stats.cardErr or 0) + 1 end
+  end
+end
+-- (task 82k) a squad whose men the core holds now (the stats module writes none of their values then)
+C.m82fn.muHeld = function(h) local S = C.s; local R = S and S.muHold and S.muHold[h]; return R ~= nil and os.clock() - R.t <= 2.5 end
+-- (task 82h item 2) AND THE PLAYER'S OWN CALL-UP MADE HERE: the host's men in their homes join in the frame of its
+-- call-up and its unit is ready (2) at once (rule82d: 0.25 s after his click); here SQJOIN holds this copy's men until
+-- the host has them, so the unit stood rallying (1), a state the host never had, until the mirror's own step after his
+-- order's 2 s hands-off (rule82c, rule82d: 2.1 to 2.2 s). Within 12 s of his order the same step runs for it. It does
+-- not wait for the order's echo: it only sets 1 <-> 2 while both copies' units are up, which never undoes his call-up
+-- or send-home (rule82d: waiting for the echo, cleared only by the mirror after the hands-off, it never ran).
+-- Switch: Coop.m82rsOwn = false.
+C.m82fn.rsTick = function(S, clock)
+  if C.m82rsTick == false or C.m82rsSet == false or not (C.patch and C.patch.rallySet) then return end
+  local set = S.rallyT
+  if C.m82rsOwn ~= false and S.localOrderT and S.mine then
+    for h, lt in pairs(S.localOrderT) do
+      if S.mine[h] and clock - lt < 12.0 and not (S.rallyT and S.rallyT[h]) then
+        if set == S.rallyT then set = {}; for k, v in pairs(S.rallyT or {}) do set[k] = v end end
+        set[h] = lt
+      end
+    end
+  end
+  if not set then return end
+  for h, t in pairs(set) do
+    local H = S.host[h]
+    if clock - t < 12.0 and H and (((H.rs == 2 or H.rs == 1) and (H.n or 0) > 0) or (H.rs == 0 and S.homeQ and S.homeQ[h])) and sqValid(h) then
+      local okS, st = pcall(sqState, h)
+      local M = S.mir[h]
+      if okS and st and (st.mil or st.ret) and M then
+        if H.rs == 1 or H.rs == 2 then M.hostUpRs = H.rs end
+        if H.rs == 2 and st.rs == 1 and clock - (M.rsSetT or 0) >= 0.25 then
+          M.rsSetT = clock
+          local okW, r = C.patch.rallySet(h, 1, 2)
+          if okW then S.stats.rsSet = (S.stats.rsSet or 0) + 1; S.stats.rsTick = (S.stats.rsTick or 0) + 1; M.rsSetWhy = nil
+            log("rally: unit %d ready state 1 -> 2 here (the host's; in the tick it differed): %s", h, tostring(r))
+          else S.stats.rsSetFail = (S.stats.rsSetFail or 0) + 1 end
+        elseif st.rs == 2 and C.m82rsEarly ~= false and (H.rs == 1 or (H.rs == 0 and M.hostUpRs == 1 and S.homeQ and S.homeQ[h])) then
+          if M.rsEarlyFor ~= t then M.rsEarlyFor = t; M.rsEarlyN = 0 end
+          if M.rsEarlyN < 40 then
+            M.rsEarlyN = M.rsEarlyN + 1; M.rsSetT = clock
+            local okW, r = C.patch.rallySet(h, 2, 1)
+            if okW then S.stats.rsSet = (S.stats.rsSet or 0) + 1; S.stats.rsEarly = (S.stats.rsEarly or 0) + 1; M.rsSetWhy = nil
+              log("rally: unit %d ready here before the host: ready state 2 -> 1 in the tick (the host's rallying): %s", h, tostring(r))
+            else S.stats.rsSetFail = (S.stats.rsSetFail or 0) + 1 end
+          end
+        end
+      end
+    end
+  end
+end
+-- (lane 82, task 82i) OWNHOLD: THE PLAYER'S OWN CALL-UP AND SEND-HOME MADE HERE WAIT FOR THE HOST. His click acted on this
+-- copy's own game at once (82h: rule82a to rule82e): a send-home dealt his men's kit from a stock that is the host's
+-- (GOODS) and has it back only after the host's own send-home, so the card's equipped count read 0 for 0.7 to 1.4 s (a
+-- value the host never has); a call-up showed "rallying" 0.02 to 0.32 s before the host's unit was up, and the host's
+-- unit, its men at home, went from home to ready in one frame (a state it never showed). The native piece (coop_patch
+-- 0.9.37, OWNHOLD; lanes/lane_s21_82/design_m82_click.txt) holds his click on this copy: the rally tool's call-up of his
+-- lord's units (build()'s call of RallySquads) and the army panel's send-home of a militia unit (SetSkillActive's
+-- militia send-home asked by the library loop the panel's buttons use: rec82ia), each for units in the table below
+-- only; the click's units and place wait in a ring this step takes (OWNHOLD TAKE) and sends as his orders (O RALLY at
+-- the click's place, O HOME). The mirror then calls the unit up (SQJOIN's table with the host's count, the names step)
+-- or sends it home (milFlush's 0.6 s wait for the kit) on the host's line, as for a call-up or send-home of the host's
+-- (C.m82fn.ownGo lifts its hands-off for that unit). The table: the player's lord and his militia units the host's
+-- latest full list names, sent on change and every 0.5 s and ONLY while the host's full state flows (a full list within
+-- the last second): with no host state for 2 s the native lease lapses and a click acts here as before (the watcher
+-- reports it). ON in each world 2 s after it, OFF while a save loads. Taken when the send-home button was pressed, when
+-- his lord's rally tool closed since the last tick, and every second. Test switch (friend): Coop.m82ownHold = false.
+C.m82fn.ownTick = function(S, clock)
+  local P = C.patch
+  if not (P and P.fn and P.send and P.ask) then return end
+  local O = S.own; if not O or O.world ~= S.worlds then O = { world = S.worlds, on = false, key = nil, t = -1e9, chkT = clock, takeT = clock }; S.own = O end
+  local want = C.m82ownHold ~= false and not C.hold and S.worldT ~= nil and clock - S.worldT > 2.0 and valid(S.p1)
+  if want and O.no then return end
+  if not want then
+    if O.on then O.on = false; O.key = nil; P.send("OWNHOLD OFF"); P.tick(); log("OWNHOLD off (%s)", C.hold and "a load" or "the switch") end
+    return
+  end
+  if not O.on or clock - O.chkT >= 10.0 then        -- (again every 10 s: an ALLOFF from elsewhere takes it out)
+    O.chkT = clock
+    local it = P.status().items.OWNHOLD
+    if not it then if not O.missSaid then O.missSaid = true; log("OWNHOLD: no OWNHOLD line in the native status (older than 0.9.37?): asked again") end; return end
+    if it.state == "unavailable" then O.no = true; log("OWNHOLD not available here (%s): the player's own call-up and send-home act here at his click, as before", tostring(it.why)); return end
+    O.mil3 = tostring(it.why or ""):find("split=", 1, true) ~= nil      -- (task 82j) a DLL that takes his militia list (0.9.38)
+    if it.state ~= "on" or not O.on then
+      if O.on then S.stats.ownAgain = (S.stats.ownAgain or 0) + 1 end
+      P.send("OWNHOLD ON"); P.tick(); O.on = true; O.key = nil; log("OWNHOLD on (the player's own call-up and send-home made here wait for the host)")
+    end
+  end
+  if S.lastFullT and clock - S.lastFullT < 1.0 then
+    local okA, pa = pcall(function() return S.p1:GetAddress() end)
+    if okA and type(pa) == "number" and pa ~= 0 then
+      -- (task 82j) and all his militia units this copy has, listed or not: a mixed selection with one the host does not
+      -- list is not split natively (it acts here whole, as before), only one with his retinue or mercenaries
+      local list, mil = {}, {}
+      for h in pairs(S.mine) do
+        if sqValid(h) then
+          local okS, st = pcall(sqState, h)
+          if okS and st and st.mil then
+            mil[#mil + 1] = h
+            if S.seenT and S.seenT[h] and S.seenT[h] >= S.lastFullT - 0.3 then list[#list + 1] = h end
+          -- (task 82m) and his retinue the host lists: a click with his militia and his retinue is then held WHOLE and
+          -- goes to the host as one request. Split (82j), the game got his retinue alone and refused it (under 5
+          -- men), so it stayed at home on every copy where the plain game calls it up. Coop.m82ownRet = false: as before.
+          elseif okS and st and st.ret and C.m82ownRet ~= false then
+            if S.seenT and S.seenT[h] and S.seenT[h] >= S.lastFullT - 0.3 then list[#list + 1] = h end
+          end
+        end
+      end
+      table.sort(list); table.sort(mil)
+      local key = string.format("%.0f", pa) .. " " .. (#list > 0 and table.concat(list, ",") or "-") .. (O.mil3 and (" " .. (#mil > 0 and table.concat(mil, ",") or "-")) or "")
+      if key ~= O.key or clock - O.t >= 0.5 then
+        if key ~= O.key then S.stats.ownSet = (S.stats.ownSet or 0) + 1 end
+        O.key = key; O.t = clock
+        P.send("OWNHOLD SET " .. key); P.tick()
+      end
+    end
+  end
+  -- build() raises the lord's switchTab(2) event right after its rally call (lane U), in the click's own frame: a hook
+  -- on it marks the moment (for any pawn: the helper's own call-up only makes one more take, with nothing in it)
+  if not rawget(_G, "__coop_own82_tab") and clock - (O.hookT or -10) >= 3.0 then
+    O.hookT = clock
+    local okH = pcall(RegisterHook, "/Game/CPP_BP/MyPawnCPP_BP3.MyPawnCPP_BP3_C:switchTab", function() local S2 = rawget(_G, "Coop") and _G.Coop.s; if S2 then S2.ownTabT = os.clock() end end)
+    if okH then _G.__coop_own82_tab = true; log("OWNHOLD: the lord's switchTab hooked (a held call-up is taken in the next tick)") end
+  end
+  local okB, bt = pcall(function() return tonumber(S.p1.placeBuilding) end)
+  local tool = okB and bt == 53
+  local trig = (S.disbandT and S.disbandT ~= O.disT) or (S.ownTabT and S.ownTabT ~= O.tabT) or (O.toolWas and not tool) or clock - O.takeT >= 1.0
+  O.toolWas = tool; O.disT = S.disbandT; O.tabT = S.ownTabT
+  if not trig then return end
+  O.takeT = clock
+  local r, why = P.ask("OWNHOLD", "TAKE")
+  if not r then
+    S.stats.ownTakeFail = (S.stats.ownTakeFail or 0) + 1
+    if S.stats.ownTakeFail <= 5 then log("OWNHOLD: the held clicks not taken (%s)", tostring(why)) end
+    return
+  end
+  if (tonumber(r:match("^n=(%d+)")) or 0) == 0 then return end
+  S.ownHoldT = S.ownHoldT or {}
+  for item in r:gmatch("%S+") do
+    local kind, units, place = item:match("^([RH])/%d+/([%d,]+)/?(.*)$")
+    if kind then
+      local sent = {}
+      if kind == "R" then
+        local x, y, z = place:match("^(%-?[%d%.]+),(%-?[%d%.]+),(%-?[%d%.]+)$")
+        x, y, z = tonumber(x), tonumber(y), tonumber(z)
+        for v in units:gmatch("%d+") do
+          local h = tonumber(v)
+          if x and y and S.mine[h] then
+            send(string.format("O RALLY %d %.0f %.0f %.0f", toHost(h), x, y, z or 0))
+            S.ownHoldT[h] = { kind = "R", t = clock }; sent[#sent + 1] = tostring(h)
+            S.stats.ownRally = (S.stats.ownRally or 0) + 1
+          end
+        end
+        log("OWNHOLD: this player's call-up of %s at %.0f,%.0f was held here: sent to the host (O RALLY %s)", units, x or 0, y or 0, #sent > 0 and table.concat(sent, ",") or "none")
+      else
+        for v in units:gmatch("%d+") do
+          local h = tonumber(v)
+          if S.mine[h] then
+            send(string.format("O HOME %d", toHost(h)))
+            S.ownHoldT[h] = { kind = "H", t = clock }; sent[#sent + 1] = tostring(h)
+            S.stats.ownHome = (S.stats.ownHome or 0) + 1
+          end
+        end
+        log("OWNHOLD: this player's send-home of %s was held here: sent to the host (O HOME %s)", units, #sent > 0 and table.concat(sent, ",") or "none")
+      end
+    end
+  end
+end
+-- (task 82i) THE MIRROR ACTS AT ONCE ON A HELD ORDER THE HOST HAS DONE. Its hands-off for the player's own unit (2 s after
+-- his order, its answer still on the way, a click within 0.6 s) keeps it from undoing a change his click made HERE; a
+-- held click made none. So within 8 s of his held order, once the host's state shows it done (called up there while
+-- this copy's unit is at home; sent home there while this copy's is up), the mirror's call-up or send-home runs for it
+-- in that look. Test switch (friend): Coop.m82ownGo = false (the hands-off as before).
+C.m82fn.ownGo = function(S, h, H, clock)
+  local o = S.ownHoldT and S.ownHoldT[h]
+  if not o or C.m82ownGo == false then return false end
+  if clock - o.t > 8.0 then S.ownHoldT[h] = nil; return false end
+  local okS, st = pcall(sqState, h)
+  if not (okS and st) then return false end
+  local go = (o.kind == "R" and H.rs ~= nil and H.rs ~= 0 and st.rs == 0) or (o.kind == "H" and H.rs == 0 and st.rs ~= 0)
+  if go and not o.said then o.said = true; S.stats.ownGo = (S.stats.ownGo or 0) + 1; log("OWNHOLD: the host has this player's %s of unit %d (%.2f s after it was held here): the mirror acts on it now", o.kind == "R" and "call-up" or "send-home", h, clock - o.t) end
+  return go
+end
+-- D <squad> <places> [<marks> [<regions> [<host unit ids>]]]: the soldiers at these places (sorted by id) died on the host.
+-- (lane 64, task 64f) in two steps: the men are named when the line is READ (deathVictims: by mark or place in this
+-- copy's squad as it is then, as before), their deaths are carried out then or, between the host's UB and UE, when
+-- the UE is read (killVictims, C.bodyHeld). Named at the reading, a held man is the right one even when this copy's
+-- squad changes before the UE (the militia mirror takes an unnamed man out of a rival's unit by the host's names).
+local function deathVictims(S, w)
+  local h = toLocal(tonumber(w[4])); local doomed = {}
+  if sqValid(h) then
+    local list = aliveList(h); local taken = {}
+    local toks = {}; if w[6] then for t in w[6]:gmatch("[^,]+") do toks[#toks + 1] = t end end
+    local regs = {}; if w[7] then for t in w[7]:gmatch("[^,]+") do regs[#regs + 1] = t end end   -- (lane 64) each body's region on the host
+    local hids = {}; if w[8] then for t in w[8]:gmatch("[^,]+") do hids[#hids + 1] = tonumber(t) end end   -- (lane 64, item 1) the host's unit ids
+    local k = 0
+    for p in (w[5] or ""):gmatch("%d+") do
+      k = k + 1
+      local e = nil
+      -- a named man (militia) is found by his mark; without a mark, or when nobody here has it, by his place
+      local tok = toks[k]
+      if tok and tok ~= "-" then for _, x in ipairs(list) do if x.tok == tok and not taken[x] then e = x; S.stats.deathsByName = (S.stats.deathsByName or 0) + 1; break end end end
+      if not e then e = list[tonumber(p)]; if e and taken[e] then e = nil end end
+      if e and valid(e.u) then taken[e] = true; doomed[#doomed + 1] = { u = e.u, r = regs[k], hid = hids[k] } end
+    end
+  end
+  return doomed
+end
+local function killVictims(S, doomed)
+  local n = 0
+  for _, d in ipairs(doomed) do if valid(d.u) and not d.u.dead then hostKill(d.u, d.r, d.hid); n = n + 1 end end
+  S.stats.deaths = (S.stats.deaths or 0) + n
+end
+
 local function friendInbox()
   local S = C.s; local sc = S.sc
   -- (lane 64, 0.2.6) The time scale is set only while a state line of the host is handled. A scale above the steady
@@ -2859,9 +5686,20 @@ local function friendInbox()
   for i, line in ipairs(lines) do
     local w = words(line); local kind = w[3]
     -- (lane 76) new squads that wait are made before the first line that is not about them (see flushNew)
-    if S.pendN and kind ~= "N" and not ((kind == "D" or kind == "G" or kind == "MT") and not S.pendN.set[tonumber(w[4]) or -1]) then
+    -- (task 82s) THE MEN'S LINE OF A WAITING SQUAD DOES NOT END THE WAIT. Since task 82k the host sends "MU <squad>"
+    -- right after each new squad's N line, so every N line was made alone, at its own line: l89ag day 365, a rival army
+    -- of four squads (126 men, one frame on the host) stood here as 54 men for 0.18 s (unit count 445, 499, 572; the
+    -- host never had 499). An MU or MH line about a waiting squad is kept and handled right after the squads are
+    -- made (flushNew); one about another squad lets them wait on. Test switch: Coop.m82nLate = false (as before).
+    local keptLate = false
+    if S.pendN and (kind == "MU" or kind == "MH") and C.m82nLate ~= false then
+      if S.pendN.set[tonumber(w[4]) or -1] then local L = S.pendN.late or {}; S.pendN.late = L; L[#L + 1] = w end
+      keptLate = true
+    end
+    if S.pendN and not keptLate and kind ~= "N" and not ((kind == "D" or kind == "G" or kind == "MT" or kind == "ML" or kind == "MS") and not S.pendN.set[tonumber(w[4]) or -1]) then
       flushNew(S, sc, "before the host's " .. tostring(kind) .. " line")
     end
+    if keptLate and S.pendN and S.pendN.set[tonumber(w[4]) or -1] then kind = nil end      -- handled in flushNew
     S.lineEnd = ends[i]                                -- (join) where this line ends in the host's file as this copy has it
     -- (lane 44) the host's goodbye (BYE) and "loading" (HL) count in every state, also during a join (coop_session.lua)
     if (kind == "BYE" or kind == "HL") and C.session then pcall(C.session.line, S, w) end
@@ -2888,6 +5726,7 @@ local function friendInbox()
     if kind == "S" then
       S.stats.states = (S.stats.states or 0) + 1; S.lastStateWall = tonumber(w[2])
       local hs, hp, hclk = tonumber(w[4]), w[5] == "1", tonumber(w[6])
+      if hclk and hclk > 0 then S.hclk = hclk end                     -- (task 82j) the host's clock, for C.m82fn.dayWait
       S.hostSpeed = hs; S.hostPaused = hp
       if not hp and hs and hs > 0.5 then S.lastRunSpeed = hs end
       -- Follow the host's pause and speed, except for a moment after this player changed them (the change is on its
@@ -2974,7 +5813,8 @@ local function friendInbox()
       if w[7] and w[7] ~= "-" then for entry in w[7]:gmatch("[^;]+") do
         local f = {}; for x in entry:gmatch("[^,]+") do f[#f + 1] = x end
         local H = { h = toLocal(tonumber(f[1])), hh = tonumber(f[1]), n = tonumber(f[2]), ctl = tonumber(f[3]), tgt = toLocal(tonumber(f[4])), tx = tonumber(f[5]), ty = tonumber(f[6]), tz = tonumber(f[7]),
-                    push = tonumber(f[8]), behav = tonumber(f[9]), cx = tonumber(f[11]), cy = tonumber(f[12]), eng = f[13] == "1", rs = tonumber(f[14]), wall = tonumber(w[2]), run = tonumber(f[15]), spd = f[16] and tonumber(f[16]) / 10, face = tonumber(f[17]), len = f[18] and tonumber(f[18]) * 10 }
+                    push = tonumber(f[8]), behav = tonumber(f[9]), cx = tonumber(f[11]), cy = tonumber(f[12]), eng = f[13] == "1", rs = tonumber(f[14]), wall = tonumber(w[2]), run = tonumber(f[15]), spd = f[16] and tonumber(f[16]) / 10, face = tonumber(f[17]), len = f[18] and tonumber(f[18]) * 10,
+                    rod = tonumber(f[19]) }     -- (task 82j) the host's Squad.ralliedOnDay (full lines only; an older host: nil)
         H.sk = {}; if f[10] and f[10] ~= "-" then for k in f[10]:gmatch("%d+") do H.sk[#H.sk + 1] = tonumber(k) end end
         if H.h and H.n then
           S.host[H.h] = H; S.seenT[H.h] = clockNow
@@ -2996,6 +5836,7 @@ local function friendInbox()
           else S.stats.mirrorSame = (S.stats.mirrorSame or 0) + 1 end
         end
       end end
+      pcall(C.m82fn.jsCommit, S)                       -- (task 82n) the names read before this squad line are its snapshot's
       -- The host's full list is the truth for every squad that is not the player's (bandit groups are rolled by each
       -- copy: session 17). Each time a full list arrives (4 times a second), a squad that is not on it is removed here
       -- at once (the user's rule, session 19). A new squad on the host is announced ("N") in the line before the list
@@ -3015,29 +5856,68 @@ local function friendInbox()
           end
         end
       end
-    elseif kind == "D" then       -- D <squad> <places> [<marks> [<regions>]]: the soldiers at these places (sorted by id) died on the host
-      local h = toLocal(tonumber(w[4])); local n = 0
-      if sqValid(h) then
-        local list = aliveList(h); local doomed = {}; local taken = {}
-        local toks = {}; if w[6] then for t in w[6]:gmatch("[^,]+") do toks[#toks + 1] = t end end
-        local regs = {}; if w[7] then for t in w[7]:gmatch("[^,]+") do regs[#regs + 1] = t end end   -- (lane 64) each body's region on the host
-        local hids = {}; if w[8] then for t in w[8]:gmatch("[^,]+") do hids[#hids + 1] = tonumber(t) end end   -- (lane 64, item 1) the host's unit ids
-        local k = 0
-        for p in (w[5] or ""):gmatch("%d+") do
-          k = k + 1
-          local e = nil
-          -- a named man (militia) is found by his mark; without a mark, or when nobody here has it, by his place
-          local tok = toks[k]
-          if tok and tok ~= "-" then for _, x in ipairs(list) do if x.tok == tok and not taken[x] then e = x; S.stats.deathsByName = (S.stats.deathsByName or 0) + 1; break end end end
-          if not e then e = list[tonumber(p)]; if e and taken[e] then e = nil end end
-          if e and valid(e.u) then taken[e] = true; doomed[#doomed + 1] = { u = e.u, r = regs[k], hid = hids[k] } end
-        end
-        for _, d in ipairs(doomed) do hostKill(d.u, d.r, d.hid); n = n + 1 end
-      end
-      S.stats.deaths = (S.stats.deaths or 0) + n
+    elseif kind == "UB" then      -- (lane 64, task 64f) the host's tick in which its bodies changed begins: its death lines wait for its UE
+      if C.bodyHold.open then bodyRelease(S, "at the next UB (its UE not read)") end
+      if C.m64bodyTick ~= false then C.bodyHold.open = true; C.bodyHold.t = os.clock() end
+    elseif kind == "UE" then      -- (lane 64, task 64f) ... and ends: every death line read since its UB dies now, in the order read
+      bodyRelease(S, "UE")
+    elseif kind == "D" then
+      -- (lane 64, task 64f) the men named now; their deaths now, or at the host's UE when held (C.bodyHeld)
+      local doomed = deathVictims(S, w)
+      if not C.bodyHeld(function() local okD, eD = pcall(killVictims, S, doomed); if not okD then countErr(S, "D", eD) end end, "D " .. tostring(w[4])) then killVictims(S, doomed) end
     elseif kind == "MT" then      -- MT <host squad> <marks>: the men of another lord's militia unit on the host (round 2)
       local h = toLocal(tonumber(w[4]))
-      if h and w[5] then S.hostToks = S.hostToks or {}; local set = {}; for x in w[5]:gmatch("[^,]+") do set[x] = true end; S.hostToks[h] = set end
+      if h and w[5] then S.hostToks = S.hostToks or {}; local set = {}; for x in w[5]:gmatch("[^,]+") do set[x] = true end; S.hostToks[h] = set
+        S.hostTokT = S.hostTokT or {}; S.hostTokT[h] = os.clock()       -- (lane 82, int8) when the names came (milFlush waits for fresh ones)
+        local nSet = 0; for _ in pairs(set) do nSet = nSet + 1 end      -- (task 82n) kept aside for the join step until this pass's squad line
+        C.m82fn.js(S).pend[h] = { set = set, n = nSet, t = os.clock() } end
+    elseif kind == "ML" then      -- (lane 82, task 82e) ML <host squad> <rally status> <assigned marks> <equipped marks>
+      local h = toLocal(tonumber(w[4]))
+      if h and w[6] and w[7] then
+        local function seq(x) local t = {}; if x ~= "-" then for m in x:gmatch("[^,]+") do t[#t + 1] = m end end; return t end
+        S.hostLists = S.hostLists or {}
+        local key = w[5] .. " " .. w[6] .. " " .. w[7]
+        local L = S.hostLists[h]
+        if not (L and L.key == key) then
+          local rs = tonumber(w[5]) or 0
+          L = { rs = rs, a = seq(w[6]), e = seq(w[7]), key = key, t = os.clock(), home = L and L.home }
+          if rs == 0 then L.home = { a = L.a, e = L.e, key = key } end      -- the last lists of the unit at home
+          S.hostLists[h] = L
+        end
+      end
+    elseif kind == "RC" then      -- (task 82m) RC <host squad> <1|0>: a retinue at home on the host with men being called up (retHint)
+      local h = toLocal(tonumber(w[4]))
+      if h then
+        S.retCall = S.retCall or {}
+        if w[5] == "1" then
+          local R = S.retCall[h]
+          if not R then R = { t0 = os.clock() }; S.retCall[h] = R; S.stats.retCall = (S.stats.retCall or 0) + 1 end
+          R.t = os.clock()
+        -- (task 82n) "RC <squad> 0" no longer drops the hint: it runs out 1 s after the host's last "1". The host sends
+        -- the 0 in the tick its retinue is up, just before the squad line that says so, and a friend that read the 0
+        -- and not yet that squad line had neither the hint nor the retinue up: its militia went up alone and the
+        -- retinue stayed home for the whole call-up (jn82n0 s1Hx1 and s8Fx2, jn82n1 s1Hx1: the timeline fits, the split read itself is not logged)
+        elseif S.retCall[h] then S.retCall[h].off = os.clock() end
+      end
+    elseif kind == "MU" then      -- (task 82k) MU <host squad> <n> <mark>=<stamina>,<morale>,<experience>[,<gear>];...
+      local okMu, eMu = pcall(C.m82fn.muGot, S, w)
+      if not okMu then countErr(S, "muGot", eMu) end
+    elseif kind == "MH" then      -- (task 82p) MH <host squad> <mark>=<helmetType>;... | MH <host squad> -
+      local okMh, eMh = pcall(C.m82fn.mhGot, S, w)
+      if not okMh then countErr(S, "mhGot", eMh) end
+    elseif kind == "MS" then      -- (lane 82, task 82f item 6) MS <host squad> <mark>:<stamina in thousandths>,...
+      local h = toLocal(tonumber(w[4]))
+      if h and w[5] and C.m82stamina ~= false and sqValid(h) then
+        local want = {}
+        for tk, v in w[5]:gmatch("([^,:]+):(%-?%d+)") do want[tk] = tonumber(v) / 1000 end
+        local n = 0
+        for _, e in ipairs(aliveList(h)) do
+          local v = want[e.tok]
+          if v then pcall(function() if math.abs((tonumber(e.u.stamina) or 0) - v) >= 0.001 then e.u.stamina = v; n = n + 1 end end) end
+        end
+        if n > 0 then S.stats.msSet = (S.stats.msSet or 0) + n end
+        S.msHold = S.msHold or {}; S.msHold[h] = { v = want, t = os.clock() }   -- held every tick until the next line (msTick)
+      end
     elseif kind == "HOLD" then    -- HOLD 1|0: the host's world stands still behind a game screen (the S line says "paused")
       if w[4] == "1" then
         if not S.hostHold or os.clock() - (S.hostHoldSaid or 0) >= 30.0 then C.notify("info", "The host has a game screen open: the game waits"); S.hostHoldSaid = os.clock() end
@@ -3059,8 +5939,19 @@ local function friendInbox()
     elseif kind then C.dispatch("host", w, line) end
   end
   if S.pendN and (os.clock() - S.pendN.t >= (S.cfg.newHold or 0.15) or S.pendN.world ~= S.worlds or C.hold) then flushNew(S, sc, "no other line came") end
+  -- (lane 64, task 64f) held death lines: a load drops them (they name the world before); a UE not read 1.0 s after
+  -- its UB: carried out now
+  local BH = C.bodyHold
+  if BH.open or #BH.q > 0 then
+    if C.hold then bodyDrop(S, "a load holds the world")
+    elseif os.clock() - BH.t > 1.0 then bodyRelease(S, "1.0 s after its UB (its UE not read)") end
+  end
 end
 C.friendInboxFn = friendInbox    -- (lane 76) for the desk test
+C.hostInboxFn = hostInbox        -- (lane 82, task 82g) for the desk test
+C.mil82 = { flush = milFlush, tick = milTick, many = rallyMany, mirror = mirror,   -- (lane 82) for the desk test (tests/lane82/t_mil82.lua)
+  listTick = listTick, dealAsHost = dealAsHost, listsBeforeCall = listsBeforeCall,   -- (task 82e) tests/lane82/t_lists82.lua
+  rsTick = C.m82fn.rsTick, retShortTick = C.m82fn.retShortTick, msTick = C.m82fn.msTick }                                                                  -- (task 82f)
 
 -- friend's copy never decides a fight: enemy lords' decisions off, nobody can hurt anybody
 local function friendUpkeep()
@@ -3247,8 +6138,20 @@ if not C.traceF and clock - (S.traceT or -10) > 5.0 then S.traceT = clock; local
     if clock - S.tIn >= 0.02 then S.tIn = clock; crumb(S, "hostInbox"); hostInbox() end
     -- a friend's rally that had to wait for the helper (it was placing a building): try again, give up after 5 s
     if S.rallyQ and next(S.rallyQ) then
+      -- (task 82m) the units waiting for one spot together, in one request (a retinue under 5 men is called up only
+      -- with a unit of 5: one by one it stayed at home)
+      local spots = {}
       for h, q in pairs(S.rallyQ) do
-        if clock - q.t > 5.0 or not sqValid(h) or sqState(h).rs ~= 0 or C.rallyLocal(h, q.x, q.y, q.z) then S.rallyQ[h] = nil end
+        if clock - q.t > 5.0 or not sqValid(h) or sqState(h).rs ~= 0 then S.rallyQ[h] = nil
+        else
+          local key = string.format("%.0f,%.0f", q.x, q.y)
+          local g = spots[key]; if not g then g = { x = q.x, y = q.y, z = q.z, list = {} }; spots[key] = g end
+          g.list[#g.list + 1] = h
+        end
+      end
+      for _, g in pairs(spots) do
+        table.sort(g.list)
+        if C.m82fn.rallyMany(g.list, g.x, g.y, g.z) then for _, h in ipairs(g.list) do S.rallyQ[h] = nil end end
       end
     end
     -- (lane 51) a friend has left the game when it said goodbye (its BYE line: the pause menu's Main Menu or Quit
@@ -3292,21 +6195,36 @@ if not C.traceF and clock - (S.traceT or -10) > 5.0 then S.traceT = clock; local
     -- the army module reads them here, before this tick's snapshot, so that friends get the order before the squad's
     -- new state
     if C.preOrders then crumb(S, "preOrders"); local okP, eP = pcall(C.preOrders, S, clock); if not okP then countErr(S, "preOrders", eP) end end
-    if clock - (S.tFast or 0) >= 0.05 then
-      S.tFast = clock
-      -- (lane 47, round two) every squad's state twice a second (was four times); a squad that moved, fought or got an
-      -- order in the last 3 s stays at 20 a second. A change of a quiet squad reaches a friend at most 0.5 s after it
-      -- happened (was 0.25 s), then the squad is "hot"
-      local full = clock - S.tSnap >= 0.5; if full then S.tSnap = clock end
-      crumb(S, "hostSnapshot"); hostSnapshot(full)
-    end
+    do crumb(S, "retHint"); local okRh, eRh = pcall(C.m82fn.retHint, S, clock); if not okRh then countErr(S, "retHint", eRh) end end   -- (task 82m)
+    crumb(S, "hostSnapshot"); hostSnapStep(S, clock)
   elseif S.role == "friend" then
     -- (lane 28) the same on a friend, before the watcher: a path order must not also go to the host as a plain move
     -- (measured: the host took the move and the path in that order and the squad then walked straight)
     if C.preOrders then crumb(S, "preOrders"); local okP, eP = pcall(C.preOrders, S, clock); if not okP then countErr(S, "preOrders", eP) end end
+    do crumb(S, "ownTick"); local okO, eO = pcall(C.m82fn.ownTick, S, clock); if not okO then countErr(S, "ownTick", eO) end end   -- (task 82i: his held clicks to the host)
     crumb(S, "watch"); watch()
     if clock - S.tUp >= 0.5 then S.tUp = clock; crumb(S, "removeTick"); removeTick(clock); crumb(S, "friendUpkeep"); friendUpkeep() end
+    do crumb(S, "rmFledTick"); local okRf, eRf = pcall(C.m82fn.rmFledTick, S, clock); if not okRf then countErr(S, "rmFledTick", eRf) end end
+    do crumb(S, "rmAirTick"); local okRa, eRa = pcall(C.m82fn.rmAirTick, S, clock); if not okRa then countErr(S, "rmAirTick", eRa) end end   -- (task 82u: a squad that does not flee, every tick)   -- (task 82s: a fled squad's removal, every tick)
+    do crumb(S, "dismissTick"); local okDs, eDs = pcall(C.m82fn.dismissTick, S, clock); if not okDs then countErr(S, "dismissTick", eDs) end end   -- (task 82t: a host company's dismissal pressed here)
     if clock - S.tIn >= 0.02 then S.tIn = clock; crumb(S, "friendInbox"); friendInbox() end
+    -- (task 82h) SQJOIN's table from this tick's host lines BEFORE milFlush: the mirror's call-up runs there, and the men in
+    -- their homes join inside that very call (the kit path's other caller)
+    do crumb(S, "sqTick"); local okSq, eSq = pcall(C.m82fn.sqTick, S, clock); if not okSq then countErr(S, "sqTick", eSq) end
+      crumb(S, "sqRelease"); local okSr, eSr = pcall(C.m82fn.sqRelease, S, clock); if not okSr then countErr(S, "sqRelease", eSr) end   -- (task 82h: the held men the host has)
+      crumb(S, "joinStep"); local okJs, eJs = pcall(C.m82fn.joinStep, S, clock); if not okJs then countErr(S, "joinStep", eJs) end end   -- (task 82n: the join step)
+    do crumb(S, "feTick"); local okFe, eFe = pcall(C.m82fn.feTick, S, clock); if not okFe then countErr(S, "feTick", eFe) end end   -- (task 82r: FLEEEND's table from this tick's host lines)
+    if C.m82batch ~= false then crumb(S, "milFlush"); local okM, eM = pcall(milFlush, S, clock); if not okM then countErr(S, "milFlush", eM) end
+      crumb(S, "milTick"); local okT, eT = pcall(milTick, S, clock); if not okT then countErr(S, "milTick", eT) end
+      crumb(S, "rsTick"); local okR, eR = pcall(C.m82fn.rsTick, S, clock); if not okR then countErr(S, "rsTick", eR) end
+      crumb(S, "msTick"); local okMs, eMs = pcall(C.m82fn.msTick, S, clock); if not okMs then countErr(S, "msTick", eMs) end
+      crumb(S, "muTick"); local okMu, eMu = pcall(C.m82fn.muTick, S, clock); if not okMu then countErr(S, "muTick", eMu) end
+      local okMh, eMh = pcall(C.m82fn.mhTick, S, clock); if not okMh then countErr(S, "mhTick", eMh) end   -- (task 82p)
+      crumb(S, "fhTick"); local okFh, eFh = pcall(C.m82fn.fhTick, S, clock); if not okFh then countErr(S, "fhTick", eFh) end
+      pcall(C.m82fn.muNotes, S)                                    -- (task 82q) the check's uv notes after the native write
+      crumb(S, "cardTick"); local okCd, eCd = pcall(C.m82fn.cardTick, S, clock); if not okCd then countErr(S, "cardTick", eCd) end end   -- (lane 82, int8; task 82f: rsTick; task 82k: muTick; task 82l: fhTick, cardTick)
+    if S.hostLists then crumb(S, "listTick"); local okL, eL = pcall(listTick, S, clock); if not okL then countErr(S, "listTick", eL) end   -- (lane 82, task 82e)
+      crumb(S, "retShortTick"); local okRs, eRs = pcall(C.m82fn.retShortTick, S, clock); if not okRs then countErr(S, "retShortTick", eRs) end end   -- (task 82f item 4c)
     if S.young and next(S.young) ~= nil then crumb(S, "youngTick"); youngTick() end      -- (lane 90) every tick, after the inbox made new squads
     if clock - (S.tBeat or 0) >= 3.0 then S.tBeat = clock; send("H") end      -- "still here"
     -- The host heard and now silent for 10 s may have left (closed the game, crashed, lost the link): this player is
@@ -3339,6 +6257,12 @@ if not C.traceF and clock - (S.traceT or -10) > 5.0 then S.traceT = clock; local
   -- (coop_snap.lua N.frame: the native coop_snap_tick, then its answer): every module of the frame sees this frame's
   -- values; the native piece's own tick (commands) keeps its place among the modules
   local Nsn = rawget(C, "snap"); if Nsn and Nsn.frame then local k0 = os.clock(); pcall(Nsn.frame); kAdd("snap:frame", (os.clock() - k0) * 1000) end
+  -- (lane 83, round 12) the frame ledger (coop_frames.lua): the host's unit list change of this frame goes out before
+  -- any module's line of the frame
+  local Fr0 = rawget(C, "frames"); if Fr0 and Fr0.pre then local k0 = os.clock(); local okF, eF = pcall(Fr0.pre, S, clock); kAdd("frames:pre", (os.clock() - k0) * 1000); if not okF then countErr(S, "frames.pre", eF) end end
+  -- (lane 87, round 6: the lead's ruling) the stats module's day check before any module: on a friend whose day changed
+  -- this frame its held production entries are written first (coop_x_stats.lua X.pre), so no module reads the 30-day window rolled without them
+  local St0 = rawget(C, "stats"); if St0 and St0.pre then local k0 = os.clock(); local okS, eS = pcall(St0.pre, S, clock); kAdd("stats:pre", (os.clock() - k0) * 1000); if not okS then countErr(S, "stats.pre", eS) end end
   if fresh and not S.orderSaid then S.orderSaid = true; local o = {}; for name in pairs(C.modules) do o[#o + 1] = name end; log("modules, in the order they run: %s", table.concat(o, " ")) end
   for name, m in pairs(C.modules) do
     -- (lane 35, round six) the mod stopped inside this tick (Coop.stop from the dev channel, which runs in a module's
@@ -3355,10 +6279,17 @@ if not C.traceF and clock - (S.traceT or -10) > 5.0 then S.traceT = clock; local
       local hk = C.traceF and rawget(C, "traceHook") and C.traceHook[name]      -- (lane 47, round three: test switch only)
       if hk then hookMod = type(hk) == "string" and hk or ("coop_x_" .. name); hookLast = nil; debug.sethook(hookFn, "c") end
       local k0 = os.clock(); local ok, e = pcall(m.tick, S, clock); kAdd(name, (os.clock() - k0) * 1000)
+      -- (lane 83, round 15) a held make whose host frame this module's tick just completed runs now, before the next
+      -- module reads the unit list (l83r35a: the proof read, inside the loop, saw 535 between 532 and 536)
+      if Fr0 and Fr0.mid and Fr0.held and Fr0.held > 0 and name ~= "frames" then local okM, eM = pcall(Fr0.mid, S, clock); if not okM then countErr(S, "frames.mid", eM) end end
       if hk then debug.sethook() end
       if not ok then countErr(S, name .. ".tick", e) end
     end
   end
+  -- (lane 83, round 12) the frame ledger, after every module: a friend's held makes of a whole host frame run here
+  if Fr0 and Fr0.post and S.on then local k0 = os.clock(); local okF, eF = pcall(Fr0.post, S, clock); kAdd("frames:post", (os.clock() - k0) * 1000); if not okF then countErr(S, "frames.post", eF) end end
+  -- (lane 64, task 64f) the host's tick in which its bodies changed ends: its death lines are all out (see bodyLook, UB)
+  if S.bodyUB == clock and S.role == "host" then send("UE"); S.bodyUB = nil end
   crumb(S, "tick done")
 end
 
@@ -3898,6 +6829,7 @@ function C.start(role, name, peers, cfg)
   C.s = { on = true, role = role, name = name or role, peers = peers or {}, cfg = cfg or { followSpeed = true }, seq = 0, readers = {}, stats = { sent = 0, applied = 0 },
           nerr = 0, lastErr = "", ticks = 0, worlds = 0, later = {}, known = {}, sq = {}, chase = {}, mir = {}, mirT = {}, host = {}, mine = {}, localOrderT = {}, h2l = {}, l2h = {}, baseDone = false,
           lastScan = 0, hookT = -10, tIn = 0, tSnap = 0, tUp = 0, startWall = now() }
+  C.bodyHold = { open = false, t = 0, q = {} }                          -- (lane 64, task 64f) no death line held from before this start
   -- Old lines in the other players' link files are history, not messages for this start: skip them. Read from the
   -- beginning, a friend replayed every "load this save" the host had ever sent (session 20: it loaded an old save
   -- first, said "ready" too early, and the host showed a false "left the game"). setRole does the same.

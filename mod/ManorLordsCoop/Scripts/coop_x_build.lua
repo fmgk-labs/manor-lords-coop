@@ -506,8 +506,13 @@ local function pmScan(S, clock)
       local okC, cn = pcall(function() return a:GetClass():GetFName():ToString() end)
       if okC and cn ~= "Road" then
         local l = a:K2_GetActorLocation(); local r = a:K2_GetActorRotation(); local ad = addrOf(a)
-        now[ad] = { x = l.X, y = l.Y, z = l.Z, yaw = r.Yaw }
+        -- (lane 88, round 18; l83r36a's class: an address is not a name) the part's engine name with its place: a part
+        -- freed and another put into its memory between two scans (a replay makes the parts again) is a new part, not
+        -- a move of the old one
+        local okN, nm = pcall(function() return a:GetFName():ToString() end); if not okN then nm = nil end
+        now[ad] = { x = l.X, y = l.Y, z = l.Z, yaw = r.Yaw, nm = nm }
         local w = PM.seen[ad]
+        if w and w.nm ~= nm then w = nil end
         -- a part moved within 2 s of a replay on this manor that the local player did not drag: a side effect of the
         -- replay (the game placing parts again), not sent
         local dragged = PM.drag[ad] and clock - PM.drag[ad] < 1.5

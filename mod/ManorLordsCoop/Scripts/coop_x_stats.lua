@@ -57,7 +57,17 @@
 --   ST U <bkey> <n> <pie> <i>=<e>;...           the time list (n entries) whole; pie = the host's per cents a.b.c
 --   ST D <bkey> <good>=<n>:<hash>,...|<n>:<hash>   digest of every good's list | of the time list (after ASK ALL)
 --   ST E <bkey>=<v>;...                         expertise
+--   ST A <bkey>=<day>;...                       (lane 89) the tracker's DateCreated, the day the building was made. The
+--                                               panel's yield word (GetYieldStatus 4b99870, read in the game file of a
+--                                               test copy) is the goods made over 30 days (365 for a farm), times the
+--                                               window over the building's age (day - DateCreated - 1) while it is
+--                                               younger than the window, against its type's rate, in four brackets of
+--                                               the game's settings. The goods' log is the host's (ST L); the age was
+--                                               each copy's own: l89c day 334, a rival's new building 4@10880,6860 had
+--                                               the word 4 on the host and 3 here for 29 s with the same goods made
 --   ST GONE <bkey>;...                          buildings that left the host's list (the friend drops what it holds)
+--   ST Y <daysTotal>                            (lane 87, round 6) the host's day, sent in the tick its stats module sees
+--                                               its day change, before any list it sends after it (the day-lag hold)
 --   ST GH / GA / GC                             the fertility grid's block hashes, a friend's ask, the host's rows
 --   ST H <rkey> <d/m/y> <map> <good>=<n>;...    a region's day record (the region graphs)
 --   ST M <key> <n> <i>=<v>;...                  FMS = eng.ForeignMarketSupply, BASE = eng.basePrice, <region tag> = its price list
@@ -93,7 +103,11 @@ local DEFAULT_ON = {
   rebuild = false, -- empty a list with entries of this copy's own and build it again as the host's (plain entries only)
   addKey = false,  -- a good the host's map has and this copy's has not: map Add
   removeKey = false, -- a good only this copy's map has: map Remove
+  logHold = true,  -- (lane 87, round 6: report 36 A, H) a friend holds the host's production entries while its day is
+                   --   behind (an entry of a day past its own, or any new entry while the host's day line is past its
+                   --   own) until its own day change (the 30-day window rolls at each copy's own day change; see logCut)
   exp = true,      -- item 6: a building's expertise
+  age = true,      -- (lane 89, task 89 item 5) a building's tracker's day of making (DateCreated): see ST A
   mkt = true,      -- item 4: foreign supply, base price, every region's prices
   men = true,      -- item 7: morale, stamina, experience of the player's squads
   gear = true,     -- item 7: a raised militia man's equipment
@@ -102,6 +116,7 @@ local DEFAULT_ON = {
 }
 local DEFAULT_CFG = {
   budgetMs = 1.0,   -- work per tick, host and friend each
+  logHoldMax = 3.0, -- (lane 87, round 6) seconds a friend holds a host's entry of a day past its own (the bar), then writes it
   hostEvery = 1.0,  -- host: a pass over the buildings at most this often
   applyEvery = 0.5, -- friend: a pass over the host's values at most this often
   ownWait = 2.0,    -- friend: an entry of its own at a list's end waits this long for the host's
@@ -114,6 +129,7 @@ local DEFAULT_CFG = {
   menEvery = 0.5,   -- host: squads' men this often
   menTol = 0.01,    -- ... a change smaller than this (or 0.5 % of the value) is not sent
   gearSettle = 1.5, -- host: a man's equipment must hold this long before it is sent
+  uvNoteEvery = 0.25, -- (task 82k) both copies, while the check's proof is on: each of the player's squads' uv row noted this often unchanged
   famEvery = 5.0,   -- host: family members' and retainers' experience this often
   keyEvery = 60.0,  -- host: every value but the lists again this often
   askAfter = 3.0,   -- friend: "ASK ALL" this long into a world
@@ -129,6 +145,28 @@ local function bump(k, n) X.stats[k] = (X.stats[k] or 0) + (n or 1) end
 local function addr(o) local ok, a = pcall(function() return o:GetAddress() end); if ok then return a end end
 local function hash(s) local h = 5381; for i = 1, #s do h = (h * 33 + s:byte(i)) % 2147483647 end; return string.format("%x", h) end
 local function sendL(sec, line) A.send(line); X.bytes[sec] = (X.bytes[sec] or 0) + #line + 12; bump("lines") end
+-- (lane 89, round 6, item 2: l89l's pie of 8@9460,-7880, 0.62/0.38 on the friend for a minute while the host had
+-- 0.61/0.39: not explained from that run's files) THE TIME PIE'S TRAIL, only while the check runs (the world module's
+-- proof on) and cfg.logU is not false; diagnostics only: the host's sends of a time list with its pie (old > new; d = after an ASK ALL, l = its own look, p = its pass),
+-- a friend's received pies (old > new) and its writes (its pie > the host's), one line a second each
+-- (lane 89, round 16, item 1) also in a world's first cfg.trailStart s (30), check or not: l89ah's start-up fault (the
+-- friend's pie of 32@10240,8120 not the host's from 608.991 to 619.166) lay before the check's switch, where the trail
+-- was dark
+X.uTrail = function()
+  if cfg.logU == false then return false end
+  local w = rawget(C, "world"); if w ~= nil and w.cfg ~= nil and w.cfg.proof == true then return true end
+  local s = rawget(C, "s"); return s ~= nil and s.worldT ~= nil and os.clock() - s.worldT < (tonumber(cfg.trailStart) or 30.0)
+end
+X.uNote = function(dir, k, s)
+  if not X.uTrail() then return end
+  X.uBuf = X.uBuf or {}; local b = X.uBuf[dir]; if not b then b = {}; X.uBuf[dir] = b end
+  if #b < 200 then b[#b + 1] = tostring(k) .. "=" .. tostring(s) end
+end
+X.uFlush = function(clock)
+  if not X.uBuf or clock - (X.uT or -1e9) < 1.0 then return end
+  X.uT = clock
+  for dir, b in pairs(X.uBuf) do if #b > 0 then A.log("stats: U %s: %s", dir, table.concat(b, " ")); X.uBuf[dir] = {} end end
+end
 -- lines under cfg.maxLine: head .. items joined by ";" (an empty list sends "-")
 local function sendParts(sec, head, items)
   local buf, n = {}, #head
@@ -291,7 +329,13 @@ local function index(S, force)
     local arr = S.eng.buildingArr; local m = #arr
     for i = 1, m do
       local b = un(arr[i])
-      if valid(b) then local k = bkey(b); local a = addr(b); if k and a then if by[k] then k = k .. "#" .. i end; by[k] = { i = i, a = a }; list[#list + 1] = k end end
+      if valid(b) then local k = bkey(b); local a = addr(b); if k and a then
+        if by[k] then
+          -- (lane 89, round 6) two buildings on one key: said once per key (which one holds the plain key can change)
+          X.dupSaid = X.dupSaid or {}; if not X.dupSaid[k] and X.uTrail and X.uTrail() then X.dupSaid[k] = true; A.log("stats: index: the key %s is held twice (list places %d and %d)", k, by[k].i, i) end
+          k = k .. "#" .. i
+        end
+        by[k] = { i = i, a = a }; list[#list + 1] = k end end
     end
   end)
   IX = { n = n, t = now, by = by, list = list }
@@ -393,6 +437,7 @@ local function hostTrkB(S, k, b, digest)
       if prime and not HS.firstPassDone then R.t = cur; R.tp = p; return end
       if digest or p ~= R.tp or not R.t or #R.t ~= n then
         local ch = {}; for i = 1, n do ch[#ch + 1] = i .. "=" .. cur[i] end
+        X.uNote("sent", k, tostring(R.tp) .. ">" .. tostring(p) .. (digest and "d" or "p"))     -- (lane 89, round 6)
         R.t = cur; R.tp = p; sendParts("time", string.format("ST U %s %d %s ", k, n, p ~= "" and p or "-"), ch); bump("u_sent"); ptNote(S, k)
       end
     end)
@@ -420,21 +465,42 @@ local function hostExpB(S, k, b, clock, out, full)
   end
 end
 
+-- (lane 89) host: the tracker's DateCreated, sent when it changed (it is set when the building is made) and with every
+-- keyframe; the pass over the buildings reads it with the expertise
+local HA = X.HA or {}; X.HA = HA      -- [bkey] = day
+local function hostAgeB(S, k, b, out, full)
+  if not on.age then return end
+  local c = comp(b, "ProductionTrackerComponent"); if not c then return end
+  local ok, v = pcall(function() return c.DateCreated end)
+  v = ok and tonumber(v) or nil
+  if v and (full or HA[k] ~= v) then out[#out + 1] = k .. "=" .. string.format("%d", v); HA[k] = v end
+end
 -- ---------------------------------------------------------------- host: prices and supply
 local HM = X.HM or {}; X.HM = HM      -- [key] = { strings }
+-- (lane 89, round 7, the check) a market row (section mk) dated at the host's send of its change: a friend's list is
+-- the host's line (MKTHOLD keeps its game from changing it), and the rounds read the row 0.25 s apart (l89n day 415,
+-- mk FMS hash: the host's reads -207 and +53 ms around a friend's value from that line: a poll limit). The row as
+-- X.wideWorld / X.wideRegion make it (BASE: "1|<price>"); not with an element that could not be read. Only while the
+-- check runs.
+local function mkNote(key, n, cur)
+  local w = W(); if not (w and w.cfg and w.cfg.proof and w.proofNoteWorld) then return end
+  for i = 1, n do if cur[i] == "?" then return end end
+  local row = key == "BASE" and ("1|" .. tostring(cur[1])) or (n .. "|" .. hash(table.concat(cur, ",", 1, n)))
+  pcall(w.proofNoteWorld, "mk", key, row); bump("m_noted")
+end
 local function hostList(key, arr, E, full)
   local n = #arr; local cur = {}
   for i = 1, n do local ok, s = pcall(elemStr, E, arr[i]); cur[i] = ok and s or "?" end
   local old = HM[key]; local ch = {}
   for i = 1, n do if full or not old or #old ~= n or old[i] ~= cur[i] then ch[#ch + 1] = i .. "=" .. cur[i] end end
-  if #ch > 0 then HM[key] = cur; sendParts("mkt", string.format("ST M %s %d ", key, n), ch) end
+  if #ch > 0 then HM[key] = cur; sendParts("mkt", string.format("ST M %s %d ", key, n), ch); mkNote(key, n, cur) end
 end
 local function hostMkt(S, full)
   if not on.mkt then return end
   if L.FMS then pcall(function() hostList("FMS", S.eng.ForeignMarketSupply, L.FMS, full) end) end
   pcall(function()
     local v = S.eng.basePrice; local s = fmtV("f", v)
-    if full or not HM.BASE or HM.BASE[1] ~= s then HM.BASE = { s }; sendL("mkt", "ST M BASE 1 1=" .. s) end
+    if full or not HM.BASE or HM.BASE[1] ~= s then HM.BASE = { s }; sendL("mkt", "ST M BASE 1 1=" .. s); mkNote("BASE", 1, { s }) end
   end)
   if L.PRICE then
     local regs = S.eng.regions
@@ -474,6 +540,9 @@ local function raisedMilitia(R, h)
 end
 local function hostMen(S, clock, full)
   if not (on.men or on.gear) then return end
+  -- (task 82k) the core's MU carries every man's morale, stamina, experience and a militia man's gear of every squad
+  -- with men, by mark and exactly (design_m82_k.txt): ST Q and ST G go out only with it switched off (Coop.m82mu = false)
+  if C.m82mu ~= false and C.m82fn and C.m82fn.muSend then return end
   local R = C.armyApi; if not (R and R.sqValid and R.unitsOf) then return end
   local rset = on.gear and retinueSet(S) or {}
   local okL, sq = pcall(function() return S.p1.commandedSquads end); if not okL or not sq then return end
@@ -582,6 +651,7 @@ local function hostTimeLook(S, clock)
         if p and p ~= R.tp then
           local arr = c[L.time]; local n = #arr; local cur = readList(arr, L.TIw, 1, n)
           local ch = {}; for i = 1, n do ch[#ch + 1] = i .. "=" .. cur[i] end
+          X.uNote("sent", k, tostring(R.tp) .. ">" .. tostring(p) .. "l")                          -- (lane 89, round 6)
           R.t = cur; R.tp = p; sendParts("time", string.format("ST U %s %d %s ", k, n, p ~= "" and p or "-"), ch); bump("u_sentLook"); ptNote(S, k)
         end
       end
@@ -606,7 +676,7 @@ local function hostTick(S, clock)
   if not HS.pass and clock - (HS.passT or -1e9) >= cfg.hostEvery then
     local I = index(S)
     if I then pcall(X.hostGone, I, S) end
-    if I then HS.pass = { i = 0, list = I.list, digest = HS.wantDigest, full = HS.fullB, exp = {}, c0 = os.clock() }; HS.wantDigest = nil; HS.fullB = nil; HS.passT = clock end
+    if I then HS.pass = { i = 0, list = I.list, digest = HS.wantDigest, full = HS.fullB, exp = {}, age = {}, c0 = os.clock() }; HS.wantDigest = nil; HS.fullB = nil; HS.passT = clock end
   end
   local P = HS.pass
   if P then
@@ -615,6 +685,7 @@ local function hostTick(S, clock)
       local k = P.list[P.i]
       if not k then
         if #P.exp > 0 then sendParts("exp", "ST E ", P.exp) end
+        if P.age and #P.age > 0 then sendParts("trk", "ST A ", P.age) end   -- (lane 89)
         X.passLong("host", os.clock() - P.c0, #P.list)    -- (lane 83) how long a pass over the buildings takes
         HS.firstPassDone = true                            -- (lane 83) buildings seen from now on are new (hostTrkB)
         HS.pass = nil; break
@@ -623,6 +694,7 @@ local function hostTick(S, clock)
       if b then
         if L.ok or L.TIw then local ok, e = pcall(hostTrkB, S, k, b, P.digest); if not ok then bump("h_err"); X.lastErr = tostring(e) end end
         pcall(hostExpB, S, k, b, clock, P.exp, P.full)
+        if P.age then pcall(hostAgeB, S, k, b, P.age, P.full) end                 -- (lane 89)
       end
     end
   end
@@ -641,6 +713,8 @@ end
 -- FT[bkey] = { g = { [good] = { n = <count>, list = { strings } } }, t = { n, list }, ownT = { [good] = clock } }
 local FT = X.FT or {}; X.FT = FT
 local FE = X.FE or {}; X.FE = FE
+local FA = X.FA or {}; X.FA = FA      -- (lane 89) [bkey] = the host's DateCreated
+X.FAt = X.FAt or {}; X.FAown = X.FAown or {}   -- (lane 89, round 15, item 5) when each came; this copy's own value and its change (see the write)
 local FM = X.FM or {}; X.FM = FM
 -- (lane 83, test only: cfg.logTrace) the market trace: every change of this copy's supply list between two looks, and who
 -- made it: "host" (the host's own game), "game" (a friend's own game, seen before its write), "ours" (a friend's write);
@@ -660,6 +734,7 @@ local FQ = X.FQ or {}; X.FQ = FQ
 local FG = X.FG or {}; X.FG = FG
 local FR = X.FR or {}; X.FR = FR
 local FD = X.FD or {}; X.FD = FD      -- digests waiting to be compared: [bkey] = line
+X.FDn = X.FDn or {}                   -- (lane 89, round 16, item 1) [bkey] = the digest's place among the host's lines
 local FS = X.FS or {}; X.FS = FS      -- the host's specs
 local ASKQ = {}
 local function fT(k) local R = FT[k]; if not R then R = { g = {}, ownT = {} }; FT[k] = R end; return R end
@@ -676,6 +751,7 @@ local function onT(w)
   if w[9] and w[9] ~= "-" then for e in w[9]:gmatch("[^;]+") do E.list[i] = e; i = i + 1 end end
   for j = #E.list, n + 1, -1 do E.list[j] = nil end
   E.n = n; if from == 1 then E.whole = true end      -- a whole list: compared record by record once
+  E.ln = X.lineN                                     -- (lane 89, round 16, item 1) its place among the host's lines (friendDigest)
   bump("t_got")
 end
 local function onC(w)              -- the host's list lost its first entries (the game keeps the last days only)
@@ -688,7 +764,12 @@ local function onU(w)              -- the time list is sent whole, with the host
   local k, n, p = w[5], tonumber(w[6]), w[7]; if not (k and n and p) then return end
   local R = fT(k); local t = { n = n, list = {} }
   items(w[8], function(i, e) i = tonumber(i); if i then t.list[i] = e end end)
-  if #t.list == n then t.p = (p ~= "-") and p or pctOf(t.list); R.t = t; X.tdirty = X.tdirty or {}; X.tdirty[k] = true else bump("u_badLine") end
+  if #t.list == n then
+    t.p = (p ~= "-") and p or pctOf(t.list)
+    if not R.t or R.t.p ~= t.p then X.uNote("got", k, tostring(R.t and R.t.p) .. ">" .. tostring(t.p)) end   -- (lane 89, round 6)
+    t.ln = X.lineN                                   -- (lane 89, round 16, item 1) its place among the host's lines (friendDigest)
+    R.t = t; X.tdirty = X.tdirty or {}; X.tdirty[k] = true
+  else bump("u_badLine"); X.uNote("bad", k, tostring(n) .. ":" .. tostring(#t.list)) end
 end
 local function onM(w) local key, n = w[5], tonumber(w[6]); if not (key and n) then return end; local E = FM[key] or { list = {} }; FM[key] = E; E.n = n; items(w[7], function(i, v) i = tonumber(i); if i then E.list[i] = v end end); E.dirty = true; X.mktDirty = true; if cfg.logTrace and key == "FMS" then log("trace MK recv FMS n=%d %s", n, tostring(w[7])) end end
 local function onIdx(T, w) local key, n = tonumber(w[5]) or w[5], tonumber(w[6]); if not key then return end; local E = T[key] or { list = {} }; T[key] = E; E.n = n; E.t = os.clock(); E.up = nil; items(w[7], function(i, v) E.list[tonumber(i) or i] = v end) end
@@ -713,7 +794,10 @@ cfg.missDrop = cfg.missDrop or 30.0
 -- friend: a building's held values dropped (gone on the host, or not on this copy for cfg.missDrop s)
 -- (the miss mark stays: values the host sends again for a building still missing here are dropped on the next pass
 -- without counting again; it is cleared when the building is found)
-function X.dropKey(k) FT[k] = nil; FE[k] = nil; FD[k] = nil; FL[k] = nil end
+function X.dropKey(k)
+  FT[k] = nil; FE[k] = nil; FD[k] = nil; X.FDn[k] = nil; FL[k] = nil; FA[k] = nil; X.FAt[k] = nil; X.FAown[k] = nil
+  if X.logHold then X.logHold[k] = nil end         -- (lane 87, round 6: report 36 H) and its day-lag hold (see logCut)
+end
 -- host: the keys of buildings that left the index since the last pass, sent as ST GONE <k>;... (rare: a building
 -- demolished or burnt down)
 function X.hostGone(I, S)
@@ -722,7 +806,7 @@ function X.hostGone(I, S)
   for _, k in ipairs(I.list) do now[k] = true end
   HS.keys = now
   if not prev then return end
-  local gone = {}; for k in pairs(prev) do if not now[k] then gone[#gone + 1] = k; HL[k] = nil; HE[k] = nil end end
+  local gone = {}; for k in pairs(prev) do if not now[k] then gone[#gone + 1] = k; HL[k] = nil; HE[k] = nil; HA[k] = nil end end
   if #gone > 0 then table.sort(gone); sendParts("trk", "ST GONE ", gone) end
 end
 on.log = (on.log == nil) and true or on.log
@@ -771,13 +855,21 @@ local function readLogs(S, tag, only)
   return out
 end
 local function firstDiff(a, b) local n = math.min(#a, #b); for i = 1, n do if a[i] ~= b[i] then return i end end; if #a ~= #b then return n + 1 end; return nil end
-local function hostLog(S, clock)
-  if not on.log or clock - (X.HS.logT or -1e9) < (cfg.logHostEvery or cfg.logReadEvery) then return end
-  X.HS.logT = clock
+-- only: (lane 89, round 14) a follow read of these buildings' logs (X.pre after a day change, see dayDip): it leaves
+-- the 0.5 s pace, an ASK ALL's tail and the day's digest to the full reads
+local function hostLog(S, clock, only)
+  if not on.log then return end
+  if not only then
+    if clock - (X.HS.logT or -1e9) < (cfg.logHostEvery or cfg.logReadEvery) then return end
+    X.HS.logT = clock
+  end
   local r0 = os.clock()
-  local now = readLogs(S, "h"); if not now then return end
-  do local ms = (os.clock() - r0) * 1000; X.logReadMs = math.max(X.logReadMs or 0, ms); bump("l_reads"); bump("l_readMs", math.floor(ms + 0.5)) end   -- (lane 83)
-  local tail = X.HS.logAll; X.HS.logAll = nil
+  local now = readLogs(S, only and "hf" or "h", only); if not now then return end
+  do local ms = (os.clock() - r0) * 1000
+    if only then bump("l_followReads"); bump("l_followMs", math.floor(ms + 0.5))
+    else X.logReadMs = math.max(X.logReadMs or 0, ms); bump("l_reads"); bump("l_readMs", math.floor(ms + 0.5)) end   -- (lane 83)
+  end
+  local tail = nil; if not only then tail = X.HS.logAll; X.HS.logAll = nil end
   for k, B in pairs(now) do
     local R = HL[k]; local sentK = false
     local first = not R
@@ -814,9 +906,10 @@ local function hostLog(S, clock)
       R[g] = e
     end
     for g in pairs(R) do if not B.log[g] then R[g] = nil; sendL("log", string.format("ST L %s %d -1 0 -", k, g)); sentK = true end end
-    if sentK then ptNote(S, k) end
+    if sentK then ptNote(S, k); if only then bump("l_followSent") end end
     end
   end
+  if only then return end
   -- a digest a game day (n and hash of each good's list): a friend that differs asks for the whole list
   local okD, day = pcall(function() return math.floor(S.eng.TemporalComponent.daysTotal) end)
   if okD and day ~= X.HS.logDay then
@@ -908,16 +1001,81 @@ local function onLD(w, mine)
     if not (E and #E.list == n and hash(table.concat(E.list, ",")) == h) then ASKQ[#ASKQ + 1] = "L|" .. k .. "|" .. g; bump("l_digestDiffers") end
   end
 end
+-- (lane 87, round 6) THE DAY-LAG HOLD (see on.logHold). logCut: the part of the host's list E for good g of building k
+-- this copy writes now, given its own day fday. Entries are "<day>/<amount>" in day order; those of a day past fday are
+-- held while the hold of (k, g) is younger than cfg.logHoldMax s; after that they are written and their day is never
+-- held again (X.logHoldDone). (report 36 H) While the host's day line hday is past fday, nothing new is written either:
+-- the part kept is what this copy's list m has in common with the host's (an entry of this copy's own day sent after the
+-- host's day change would join this copy's window before its own roll); after the limit that host day is never held
+-- again (X.logHoldDoneHost). Returns the list to write and whether some entries are held.
+X.logHold = X.logHold or {}; X.logHoldDone = X.logHoldDone or {}; X.logHoldDoneHost = X.logHoldDoneHost or {}
+local function entryDay(x) local d = type(x) == "string" and x:match("^(%-?%d+)/"); return d and tonumber(d) end
+local function logCut(k, g, list, fday, clock, m, hday)
+  if not (on.logHold and fday) then return list, false end
+  local cut = #list
+  while cut > 0 do
+    local d = entryDay(list[cut])
+    if d and d > fday and not X.logHoldDone[d] then cut = cut - 1 else break end
+  end
+  local byHost = false
+  if m and hday and hday > fday and not X.logHoldDoneHost[hday] then
+    local i = firstDiff(m, list)
+    if i and i - 1 < cut then cut = i - 1; byHost = true end
+  end
+  local H = X.logHold[k]
+  if cut == #list then                                           -- nothing past this copy's day (any more)
+    if H and H[g] then H[g] = nil; bump("l_holdRoll"); if not next(H) then X.logHold[k] = nil end end
+    return list, false
+  end
+  if not H then H = {}; X.logHold[k] = H end
+  if not H[g] then H[g] = clock; bump("l_hold"); if byHost then bump("l_holdHost") end end
+  if clock - H[g] >= (cfg.logHoldMax or 3.0) then
+    -- the limit: written anyway, and that day never held again (a day that does not come: paused, a join, a reload)
+    for i = cut + 1, #list do local d = entryDay(list[i]); if d and d > fday then X.logHoldDone[d] = true end end
+    if hday and hday > fday then X.logHoldDoneHost[hday] = true end
+    H[g] = nil; if not next(H) then X.logHold[k] = nil end
+    bump("l_holdExpired")
+    X.holdSaid = (X.holdSaid or 0) + 1
+    if X.holdSaid <= 20 then log("production entries of %s good %d held %.1f s for this copy's day %d (the host's day line %s): written (the limit)", k, g, cfg.logHoldMax or 3.0, fday, tostring(hday)) end
+    return list, false
+  end
+  local part = {}; for i = 1, cut do part[i] = list[i] end
+  return part, true
+end
+X.logCut = logCut                                                -- (tests)
 local function friendLog(S, clock)
   if not on.log then return end
+  -- (lane 87, round 6: report 36 J) the holds and their done days belong to one world (a load of an earlier save brings
+  -- the same day numbers again)
+  if X.holdWorld ~= S.worldT then X.holdWorld = S.worldT; X.logHold = {}; X.logHoldDone = {}; X.logHoldDoneHost = {} end
   -- (lane 83) the buildings whose host lines came are read and written every cfg.logDirtyEvery s (their trackers only);
   -- every building once a cfg.logReadEvery s as before
   local only
-  if clock - (X.flogT or -1e9) >= cfg.logReadEvery then X.flogT = clock; X.fdirty = nil
+  -- (lane 87, round 6) this copy's day changed in this tick: the held buildings written now (X.rollNow, set by tick)
+  if X.rollNow then
+    X.rollNow = nil
+    if next(X.logHold) then only = {}; for k in pairs(X.logHold) do only[k] = true end; bump("l_rollPass") end
+    -- (lane 89, round 10) and the buildings whose host lines came since the last pass (see X.pre)
+    if cfg.logDayRead ~= false and X.fdirty and next(X.fdirty) then
+      only = only or {}; for k in pairs(X.fdirty) do only[k] = true end; X.fdirty = nil; bump("l_rollDirty")
+    end
+  end
+  if only then -- (the roll's pass)
+  elseif clock - (X.flogT or -1e9) >= cfg.logReadEvery then X.flogT = clock; X.fdirty = nil
   elseif X.fdirty and next(X.fdirty) and clock - (X.fdirtyT or -1e9) >= cfg.logDirtyEvery then only = X.fdirty; X.fdirty = nil; bump("l_dirtyPass")
   else return end
   X.fdirtyT = clock
   if not next(FL) then return end
+  local okD, fday = pcall(function() return math.floor(S.eng.TemporalComponent.daysTotal) end)   -- (round 6) this copy's day
+  if not okD then fday = nil end
+  -- (round 6: report 36 H) the host's day line (W D at the host's day change; the world module keeps it as fr.hostDay and
+  -- resets it at every new world: nil until the host's next day line)
+  local okH, hday = pcall(function() local d = tonumber(W().fr.hostDay); return d and math.floor(d) or nil end)
+  if not okH then hday = nil end
+  -- (report 36 J) the host's stats module's own day line (ST Y), of this world: it comes before any entry the host sent
+  -- after its day change, where the world module's may come up to a few tenths of a second after them
+  if X.hostDayY and X.hostDayYW == S.worldT and (not hday or X.hostDayY > hday) then hday = X.hostDayY end
+  if cfg.logTrace and hday ~= X.traceHday then X.traceHday = hday; log("trace the host's day line %s, this copy's day %s", tostring(hday), tostring(fday)) end   -- (test only)
   local mine = readLogs(S, "f", only); if not mine then return end
   -- (lane 83) a building whose lines came but whose tracker was not read now stays for the next look
   if only then for k in pairs(only) do if not mine[k] and FL[k] and IX and IX.by[k] then X.fdirty = X.fdirty or {}; X.fdirty[k] = true end end end
@@ -929,11 +1087,14 @@ local function friendLog(S, clock)
         if not (E.n and #E.list == E.n) then bump("l_waitList") end   -- (lane 83: counted; a list still on its way)
         if E.n and #E.list == E.n then
           local m = B.log[g] or {}
-          local i = firstDiff(m, E.list)
+          local want, held = logCut(k, g, E.list, fday, clock, m, hday)
+          if held then X.fdirty = X.fdirty or {}; X.fdirty[k] = true end    -- (round 6) looked at again in 0.25 s
+          local i = firstDiff(m, want)
+          if i and held and i > #want then i = nil end                     -- (round 6) a hold never shortens this copy's own list
           if i and not (E.gone and #m == 0) then
             -- (a good this copy's log has not, or a list too small: the native piece lets the game's own add make the
             --  key or the room first)
-            local part = {}; for j = i, #E.list do part[#part + 1] = E.list[j] end
+            local part = {}; for j = i, #want do part[#part + 1] = want[j] end
             P.send(string.format("HIST TRKSET %s %d %d %s", B.a, g, i - 1, #part > 0 and table.concat(part, ",") or "-")); bump("l_set")
             X.ptWritten = X.ptWritten or {}; X.ptWritten[k] = true
             if cfg.logTrace then log("trace L set %s %d n=%d last=%s %s", k, g, #E.list, tostring(E.list[#E.list]), only and "dirty" or "full") end   -- (lane 83, test only)
@@ -1020,15 +1181,30 @@ local function friendTrkB(S, k, b, R, clock)
     -- the pie as this copy would draw it against the host's: when the per cents differ, the host's totals are written
     -- (this copy's own work since then is dropped; its per cents are the host's at once)
     local arr = c[L.time]; local n = #arr
-    if n ~= R.t.n then bump("u_countDiffers")
-    elseif (gamePct(c) or pctOf(readList(arr, L.TIw, 1, n))) ~= R.t.p then
-      for i = 1, n do local h = R.t.list[i]; if h then local r = arr[i]; if rec(r, L.TIw) ~= h then putRec(r, L.TIw, h, true); bump("u_put") end end end
+    if n ~= R.t.n then bump("u_countDiffers"); X.uNote("count", k, tostring(n) .. ":" .. tostring(R.t.n))
+    else
+      local mine = gamePct(c) or pctOf(readList(arr, L.TIw, 1, n))
+      if mine ~= R.t.p then
+        local put = false
+        for i = 1, n do local h = R.t.list[i]; if h then local r = arr[i]; if rec(r, L.TIw) ~= h then putRec(r, L.TIw, h, true); bump("u_put"); put = true end end end
+        X.uNote(put and "put" or "same", k, tostring(mine) .. ">" .. tostring(R.t.p))   -- (lane 89, round 6) the trail
+      end
     end
   end
 end
 -- a digest of the host's: equal lists are taken as the host's here (so later lines continue them), others are asked for
-local function friendDigest(S, k, b, line)
+-- (lane 89, round 16, item 1: l89ah day 293, pt 32@10240,8120 timePct, the friend's pie 27.56.17 against the host's
+-- 26.57.17 from the host's line of 608.991 to its next of 618.194) A DIGEST IS OLDER THAN THE LINES THAT CAME AFTER IT.
+-- The host answers an ASK ALL with each building's time list (ST U) and then its digest (ST D); the friend keeps the
+-- digest for its pass over the buildings (1 ms a tick: 4.6 s for 110 buildings at the join). When the host's list
+-- changed before the pass reached the building (ST U 26.57.17), the digest of the list before still matched this copy's
+-- own list, and its time part stored this copy's list (27.56.17) as the host's, over the newer line: the friend's
+-- looks then found its pie equal to the stored one and wrote nothing until the host's next change, 10.2 s later. Now a
+-- list (time, or a good's) whose host line came after the digest (dn: the digest's place among the host's lines) is
+-- left as that line made it. Off: Coop.stats.cfg.digestOrder = false (as before).
+local function friendDigest(S, k, b, line, dn)
   local R = fT(k); R.full = true
+  local order = cfg.digestOrder ~= false and dn ~= nil
   local c = comp(b, "ProductionTrackerComponent"); if not c then return end
   local gs, ts = line:match("^([^|]*)|(.*)$"); if not gs then return end
   local mine = {}
@@ -1038,13 +1214,17 @@ local function friendDigest(S, k, b, line)
   for g, n, h in gs:gmatch("(%-?%d+)=(%d+):(%x+)") do
     g = tonumber(g); n = tonumber(n)
     local m = mine[g]
-    if m and #m == n and hash(table.concat(m, ";")) == h then R.g[g] = { n = n, list = m }; bump("d_same")      -- equal here: the host's
+    if order and R.g[g] and R.g[g].ln and R.g[g].ln > dn then bump("d_newer")                                -- (round 16) a newer line came
+    elseif m and #m == n and hash(table.concat(m, ";")) == h then R.g[g] = { n = n, list = m }; bump("d_same")      -- equal here: the host's
     elseif R.g[g] and R.g[g].n == n and #R.g[g].list == n and hash(table.concat(R.g[g].list, ";")) == h then bump("d_stored")  -- lines had it
     else ASKQ[#ASKQ + 1] = k .. "|" .. g; R.g[g] = { list = {}, wait = true }; bump("d_differs") end
   end
   local okT = pcall(function()
     local tn, th = ts:match("^(%d+):(%x+)$")
-    if tn and L.TIw then local arr = c[L.time]; local t = readList(arr, L.TIw, 1, #arr); if #t == tonumber(tn) and hash(table.concat(t, ";")) == th then R.t = { n = #t, list = t, p = gamePct(c) or pctOf(t) } end end
+    if tn and L.TIw then local arr = c[L.time]; local t = readList(arr, L.TIw, 1, #arr); if #t == tonumber(tn) and hash(table.concat(t, ";")) == th then
+      if order and R.t and R.t.ln and R.t.ln > dn then bump("d_timeNewer"); X.uNote("digest", k, "left:" .. tostring(R.t.p))   -- (round 16) the host's newer line stays
+      else R.t = { n = #t, list = t, p = gamePct(c) or pctOf(t) }; X.uNote("digest", k, "own:" .. tostring(R.t.p)) end
+    end end
   end)
   if not okT then bump("d_timeErr") end
 end
@@ -1054,6 +1234,7 @@ local function friendBuildings(S, clock, t0)
     if clock - (X.fpassT or -1e9) < cfg.applyEvery then return true end
     local I = index(S); if not I then return true end
     local keys = {}; for k in pairs(FT) do keys[#keys + 1] = k end; for k in pairs(FE) do if not FT[k] then keys[#keys + 1] = k end end; for k in pairs(FD) do if not FT[k] and not FE[k] then keys[#keys + 1] = k end end
+    for k in pairs(FA) do if not FT[k] and not FE[k] and not FD[k] then keys[#keys + 1] = k end end      -- (lane 89)
     F = { i = 0, keys = keys, c0 = os.clock() }; X.fpass = F; X.fpassT = clock
     BYKEY = (L.TE and L.TE.hasObj) and byKey(S) or nil     -- only when an entry names a building (not seen yet)
   end
@@ -1065,16 +1246,53 @@ local function friendBuildings(S, clock, t0)
       -- not on this copy (gone, or not built here yet): counted once; dropped after cfg.missDrop s (the host's
       -- keyframe sends a building's values again if it turns up); a building gone on the host is dropped at once (ST GONE)
       local M = X.miss; if not M then M = {}; X.miss = M end
-      if not M[k] then M[k] = clock; if FT[k] or FE[k] then bump("f_noBuilding") end
+      if not M[k] then M[k] = clock; if FT[k] or FE[k] or FA[k] then bump("f_noBuilding") end
       elseif clock - M[k] >= cfg.missDrop then X.dropKey(k); bump("f_dropped") end
     else
       if X.miss then X.miss[k] = nil end
-      if FD[k] then local line = FD[k]; FD[k] = nil; local ok, e = pcall(friendDigest, S, k, b, line); if not ok then X.lastErr = tostring(e) end end
+      if FD[k] then local line, dn = FD[k], X.FDn[k]; FD[k] = nil; X.FDn[k] = nil; local ok, e = pcall(friendDigest, S, k, b, line, dn); if not ok then X.lastErr = tostring(e) end end
       if FT[k] then local ok, e = pcall(friendTrkB, S, k, b, FT[k], clock); if not ok then bump("f_err"); X.lastErr = tostring(e) end end
       local E = FE[k]
       if E and on.exp and L.exp then
         local c = comp(b, "ExpertiseComponent")
         if c then pcall(function() if fmtV("f", c[L.exp]) ~= E then c[L.exp] = tonumber(E); bump("e_put") end end) end
+      end
+      -- (lane 89) the host's DateCreated (the age the yield word scales by)
+      -- (lane 89, round 15, item 5: l89ag 20 writes, every one within 10 s of this copy's own finish of the building,
+      -- 10 of them written back within 6 s; l89ab 93@9260,7421 324 -> 325 3.0 s later) THIS COPY'S GAME SETS THE DAY AT
+      -- ITS FINISH (a site's or an upgrade's), and the host's value stored here came while it was a site (0, or the day
+      -- before the upgrade): written over the finish's day, the host's new day came 0.7 to 2.2 s later. Inside the
+      -- 30-day window the yield word scales by the age (l89ad 18@10345,-8438 326 / 334, 117@9740,6460 309 / 339), so the
+      -- panel could show another word for that second. Now a change of this copy's own value (one this module did not
+      -- write) waits for a host value that came after it, or cfg.ageWait s (5; the host's line follows its own finish
+      -- at its pass): only then is the stored one written. Off: Coop.stats.cfg.ageWait = 0 (written at once, as before).
+      local Ag = FA[k]
+      if Ag and on.age then
+        local c = comp(b, "ProductionTrackerComponent")
+        local want = tonumber(Ag)
+        if c and want then
+          local okA, cur = pcall(function() return c.DateCreated end)
+          local curN = okA and tonumber(cur) or nil
+          local wait = tonumber(cfg.ageWait) or 5.0
+          -- own: this copy's value as last seen (v, seen: the pass that saw it); a change of it came after that pass
+          -- (t, the earliest it can have come) and was seen at ct. A host value that came before t is from before it.
+          if curN and wait > 0 then
+            local own = X.FAown[k]
+            if own and own.v ~= curN then X.FAown[k] = { v = curN, t = own.seen or -1e9, ct = clock, seen = clock }; bump("a_ownChange")
+            elseif own then own.seen = clock
+            else X.FAown[k] = { v = curN, t = -1e9, seen = clock } end
+          end
+          local own = X.FAown[k]
+          local hold = wait > 0 and own and own.ct and curN == own.v and (X.FAt[k] or -1e9) < own.t and clock - own.ct < wait
+          if okA and curN ~= want and hold then bump("a_held")
+          elseif okA and curN ~= want then
+            local okW = pcall(function() c.DateCreated = want end)
+            if okW then
+              bump("a_put"); X.FAown[k] = { v = want, t = -1e9, seen = clock }      -- (this module's own write: not a change of the game's)
+              if (X.stats.a_put or 0) <= 20 then log("the tracker's DateCreated of %s set to the host's %d (was %s)", k, want, tostring(cur)) end
+            else bump("a_err") end
+          end
+        end
       end
     end
   end
@@ -1116,10 +1334,12 @@ local function friendMkt(S)
 end
 local function friendMen(S)
   local R = C.armyApi; if not (R and R.sqValid and R.unitsOf) then return end
+  -- (task 82k) a squad whose men the core holds (MU) has its one writer there: ST Q / ST G write nothing on it
+  local held = C.m82fn and C.m82fn.muHeld
   if on.men then
     for hh, H in pairs(FQ) do
       local h = A.toLocal(hh)
-      if h and R.sqValid(h) then
+      if h and R.sqValid(h) and not (held and held(h)) then
         local okU, men = pcall(R.unitsOf, h)
         if okU and men then
           if #men ~= H.n then bump("q_countDiffers")
@@ -1139,7 +1359,7 @@ local function friendMen(S)
   if on.gear and L.EQ then
     for hh, H in pairs(FG) do
       local h = A.toLocal(hh)
-      local up = h and R.sqValid(h) and raisedMilitia(R, h)
+      local up = h and R.sqValid(h) and raisedMilitia(R, h) and not (held and held(h))
       if up then H.up = true end
       -- home again or gone: not written any more (one not called up here yet waits for its call-up, 30 s at most)
       if not up then if H.up or os.clock() - (H.t or 0) > 30.0 then FG[hh] = nil; bump("g_dropped") end
@@ -1158,6 +1378,13 @@ local function friendMen(S)
   end
 end
 local function friendRetFam(S)
+  -- (task 82k) a man in a squad the core holds (MU) has his experience from there: ST X / ST R leave him
+  local heldMen = {}
+  if S.muHold and C.m82fn and C.m82fn.muHeld and C.armyApi then
+    for h in pairs(S.muHold) do
+      if C.m82fn.muHeld(h) then pcall(function() for _, u in ipairs(C.armyApi.unitsOf(h)) do local a = addr(u); if a then heldMen[a] = true end end end) end
+    end
+  end
   for key, H in pairs(FR) do
     if key:sub(1, 2) == "R:" then
       if on.fam then
@@ -1168,7 +1395,7 @@ local function friendRetFam(S)
             local fi, mi = tostring(id):match("^(%d+)%.(%d+)$"); fi, mi = tonumber(fi), tonumber(mi)
             if fi and fi <= #fams then
               local mem = fams[fi].familyMembers
-              if mi <= #mem then local u = un(mem[mi]); if valid(u) and fmtV("f", u.combatExperience) ~= s then u.combatExperience = tonumber(s); bump("x_put") end end
+              if mi <= #mem then local u = un(mem[mi]); if valid(u) and not heldMen[addr(u) or 0] and fmtV("f", u.combatExperience) ~= s then u.combatExperience = tonumber(s); bump("x_put") end end
             end
           end
         end) end
@@ -1177,7 +1404,7 @@ local function friendRetFam(S)
       local _, list = retinueSet(S)
       for _, m in ipairs(list) do
         if m.k == key then
-          for id, s in pairs(H.list) do local u = m.men[tonumber(id) or 0]; if valid(u) then pcall(function() if fmtV("f", u.combatExperience) ~= s then u.combatExperience = tonumber(s); bump("r_put") end end) end end
+          for id, s in pairs(H.list) do local u = m.men[tonumber(id) or 0]; if valid(u) and not heldMen[addr(u) or 0] then pcall(function() if fmtV("f", u.combatExperience) ~= s then u.combatExperience = tonumber(s); bump("r_put") end end) end end
         end
       end
     end
@@ -1191,11 +1418,14 @@ end
 local function friendTimeOne(S, k, R)
   local b = bObj(S, k); local c = b and comp(b, "ProductionTrackerComponent"); if not c then return end
   local arr = c[L.time]; local n = #arr
-  if n ~= R.t.n then bump("u_countDiffers"); return end
-  if (gamePct(c) or pctOf(readList(arr, L.TIw, 1, n))) ~= R.t.p then
+  if n ~= R.t.n then bump("u_countDiffers"); X.uNote("count", k, tostring(n) .. ":" .. tostring(R.t.n)); return end
+  local mine = gamePct(c) or pctOf(readList(arr, L.TIw, 1, n))
+  if mine ~= R.t.p then
     local put = false
     for i = 1, n do local h = R.t.list[i]; if h then local r = arr[i]; if rec(r, L.TIw) ~= h then putRec(r, L.TIw, h, true); bump("u_putLook"); put = true end end end
     if put then ptNote(S, k) end                                 -- (lane 83) the friend's row dated at the write
+    -- (lane 89, round 6) the trail: written (its pie > the host's), or its records already the host's and the pie not
+    X.uNote(put and "put" or "same", k, tostring(mine) .. ">" .. tostring(R.t.p))
   end
 end
 local function friendTimeLook(S, clock)
@@ -1296,6 +1526,32 @@ function X.wideRegion(P, r, k)
   local ok, s = pcall(function() local arr = r.price; local t = {}; for i = 1, #arr do t[i] = elemStr(L.PRICE, arr[i]) end; return #arr .. "|" .. hash(table.concat(t, ",")) end)
   if ok then P.mk[k] = s end
 end
+-- (task 82k) one squad's uv row: men | mean morale | mean stamina (two places) | experience (one place; "-" for
+-- mercenaries) | gear hash (a called-up militia; "-" else). The men's values are summed in sorted order: the men's order
+-- in a squad may differ between copies, and equal sets of the game's floats then give equal strings on both (summed in
+-- each copy's own order, the last bits could differ). The day sample and the notes below make it the same way.
+-- (task 82l, the lead's yes) morale and stamina are the squad record's averages (avgStats.morale, avgStats.stamina):
+-- what the army card's two bars draw (uvx82a: |bar - member| median 0.0000 on both copies), up or at home (with no man
+-- in it the record keeps its last step's numbers and the card still draws them). Switch: cfg.uvAvg = false (the men's
+-- means, as 82k).
+local function uvRow(R, h)
+  learn()
+  local men = R.unitsOf(h); local m, s, x, g = {}, {}, {}, {}
+  for j, u in ipairs(men) do m[j] = tonumber(u.morale) or 0; s[j] = tonumber(u.stamina) or 0; x[j] = tonumber(u.combatExperience) or 0; g[j] = gearStr(u) or "-" end
+  table.sort(m); table.sort(s); table.sort(x); table.sort(g)
+  local sm, ss, sx = 0, 0, 0
+  for j = 1, #men do sm = sm + m[j]; ss = ss + s[j]; sx = sx + x[j] end
+  local okS, st = pcall(R.sqState, h); local merc = okS and type(st) == "table" and st.merc
+  local n = math.max(#men, 1)
+  local mo, sa = sm / n, ss / n
+  if cfg.uvAvg ~= false then
+    local okA, am, as = pcall(function() local a = C.s.sc:GetSquad({ Value = h }).avgStats; return tonumber(a.morale), tonumber(a.stamina) end)
+    if okA and am and as then mo, sa = am, as end
+  end
+  return string.format("%d|%.2g|%.2g|%s|%s", #men, mo, sa, merc and "-" or string.format("%.1f", sx),
+    raisedMilitia(R, h) and hash(table.concat(g, "/")) or "-")
+end
+X.uvRow = uvRow
 function X.wideWorld(P, S)
   learn()
   if P.mk then
@@ -1309,18 +1565,57 @@ function X.wideWorld(P, S)
       for i = 1, #sq do
         local h = sq[i].Value
         if h and h ~= 0 and R.sqValid(h) then
-          local men = R.unitsOf(h); local m, s, x, g = 0, 0, 0, {}
-          for j, u in ipairs(men) do m = m + (u.morale or 0); s = s + (u.stamina or 0); x = x + (u.combatExperience or 0); g[j] = gearStr(u) or "-" end
-          table.sort(g)                                     -- the men's order in a squad may differ between copies
-          -- as carried: the squad's mean morale and stamina to two places (each man is sent within 0.5 %); experience
-          -- not for mercenaries (not carried); gear only for a called-up militia
-          local okS, st = pcall(R.sqState, h); local merc = okS and type(st) == "table" and st.merc
-          local n = math.max(#men, 1)
-          P.uv["sq" .. tostring(A.toHost(h))] = string.format("%d|%.2g|%.2g|%s|%s", #men, m / n, s / n, merc and "-" or string.format("%.1f", x),
-            raisedMilitia(R, h) and hash(table.concat(g, "/")) or "-")
+          local ok, row = pcall(uvRow, R, h)
+          if ok then P.uv["sq" .. tostring(A.toHost(h))] = row end
         end
       end
     end)
+  end
+end
+-- (task 82k) THE CHECK'S READS OF uv (design_m82_k.txt 4b). The host's rounds do not read uv in the lead's check
+-- (S22_PROOF_ADD_HOST=rs: l82j2's 9 readings "unverified", no host read before the friend's), and a round's read every
+-- 0.4 s or so cannot date a value the host held for less (poll limits). So uv is a section its module notes (the
+-- world's proofNoted, added at load when missing): on both copies, while the proof is on, each of the player's squads'
+-- rows in the tick it changed, at each MU line sent (host) or written (friend), and every cfg.uvNoteEvery s unchanged
+-- (the check's 0.6 s rules), with a squad gone from his list noted "not there" once. Switch: cfg.uvNote = false.
+X.uvLast = X.uvLast or {}
+local function uvNoteOne(S, w, R, h, force)
+  local key = "sq" .. tostring(A.toHost(h))
+  local ok, row = pcall(uvRow, R, h); if not ok then return end
+  local U = X.uvLast[key]; local now = os.clock()
+  if force or not U or U.row ~= row or now - U.t >= (cfg.uvNoteEvery or 0.25) then
+    if w.proofNoteWorld("uv", key, row) then X.uvLast[key] = { row = row, t = now }; bump("uv_notes") end
+  end
+end
+X.uvNote = function(S, h)
+  if cfg.uvNote == false then return end
+  local w = W(); if not (w and w.cfg and w.cfg.proof and w.proofNoteWorld) then return end
+  local R = C.armyApi; if not (R and R.unitsOf and R.sqValid and R.sqValid(h)) then return end
+  local mine = false; pcall(function() mine = S.sc:GetSquad({ Value = h }).ownerPawn:GetAddress() == S.p1:GetAddress() end)
+  if mine then uvNoteOne(S, w, R, h, true) end
+end
+local function uvNotes(S)
+  if cfg.uvNote == false then return end
+  local w = W(); if not (w and w.cfg and w.cfg.proof and w.proofNoteWorld) then return end
+  local R = C.armyApi; if not (R and R.unitsOf and R.sqValid) then return end
+  local seen = {}
+  pcall(function()
+    local sq = S.p1.commandedSquads
+    for i = 1, #sq do
+      local h = sq[i].Value
+      if h and h ~= 0 and R.sqValid(h) then seen["sq" .. tostring(A.toHost(h))] = true; uvNoteOne(S, w, R, h, false) end
+    end
+  end)
+  for key, U in pairs(X.uvLast) do
+    if not seen[key] and U.row ~= false then if w.proofNoteWorld("uv", key, false) then X.uvLast[key] = { row = false, t = os.clock() } end end
+  end
+end
+-- uv a noted section of the world's proof (its rounds still read it when a session names it in proofSecs too)
+do
+  local w = W()
+  if w and w.cfg and cfg.uvNote ~= false then
+    local t = tostring(w.cfg.proofNoted or "")
+    if not (" " .. t .. " "):find(" uv ", 1, true) then w.cfg.proofNoted = (t ~= "" and (t .. " ") or "") .. "uv" end
   end
 end
 
@@ -1420,12 +1715,101 @@ local function status()
 end
 X.status = status
 
+-- (lane 83) each change of the day counter the 30-day production window counts from (TemporalComponent.daysTotal,
+-- read by getGoodsProducedOver), stamped with this PC's wall clock: the two copies' windows roll at these moments.
+-- (lane 87, round 6: the lead's ruling after l87x, report 38) seen once a change: first in the frame by the core's slot
+-- (X.pre), and again in this module's tick, where it then finds no change (a core without the slot: here, as before)
+local function dayStep(S)
+  local okD, d = pcall(function() return math.floor(S.eng.TemporalComponent.daysTotal) end)
+  local changed = false
+  if okD and d ~= X.lastDT then
+    if X.lastDT then
+      log("daysTotal %d at %.3f", d, A.now and A.now() or os.clock()); X.rollNow = true          -- (round 6: the held entries now)
+      -- (round 6: report 36 J) the host's own day line, ahead of any entry its log read sends after the change
+      if S.role == "host" and on.logHold then sendL("trk", string.format("ST Y %d", d)); bump("l_dayLine") end
+      changed = true
+    end
+    X.lastDT = d
+  end
+  return changed
+end
+-- (report 38) THE CORE'S SLOT (coop.lua body(), before every module's tick): the day check, and on a friend whose day just
+-- changed its held production entries written at once (friendLog's roll pass, which ends with the native piece's tick), so
+-- no module of this frame reads the window rolled without them. l87x: the world module ticked before this module and read
+-- 30=41, 257=19, 30=44 there, counts the host never had.
+-- (lane 89, round 10: pt made, l89r days 404, 424/425, 440/441, l89o day 439) THE HOST'S ENTRIES OF ITS DAY CHANGE GO
+-- OUT IN THAT FRAME. The host read its logs every cfg.logHostEvery (0.5) s, so an entry its game made at the day change
+-- (dated the new day) went out up to 0.5 s later; a friend's day changes 0.3 to 1.7 s after the host's, and when the
+-- entry came after that, its window had rolled without it: the host's old total minus the day that left, a value the
+-- host never had (l89r day 404: 41 for 0.54 s, the host 44 then 43). Now the host reads its logs in the frame its day
+-- changes (after its ST Y line), so the entry reaches a friend before its own roll, held there and written in the roll's
+-- frame (X.pre). And a friend's roll writes the buildings whose host lines came since its last pass too (X.fdirty), not
+-- only the held ones: lines that came after that pass were not held yet. Off: cfg.logDayRead = false.
+-- (lane 89, round 14: pt made, l89y day 356, l89ab days 357 and 407, l82q2 day 359) THE HOST'S OWN DIP AT ITS DAY
+-- CHANGE, DATED; ITS NEW DAY'S FIRST ENTRIES FOLLOWED FRAME BY FRAME. getGoodsProducedOver(30) counts the entries of
+-- days d-30 .. d, so at the change to day d the entry of day d-31 leaves (89@10020,8120 good 216: 327/2 at day 358;
+-- 43@9640,7940 good 261: 377/2 at day 408; 108@9800,7820 good 269: 326/3 at day 357). The game makes the new day's
+-- first entries a frame or more AFTER the day change (l89ab day 358: no 358/1 in the day-change frame's read at 659.795,
+-- the host's dated read at 660.065 counted it, the 0.5 s read pace sent it at 660.418; day 408: four buildings' new-day
+-- entries sent at 918.065, 0.75 s after the change). So the host itself showed old - left for one frame or more (its
+-- dated reads hold 11 to 17 such dips a session: l89aa, l89ab, l89ac), and its entry reached a friend after the
+-- friend's own roll (0.2 to 1.7 s after the host's, median 0.6 s): the friend showed old - left until the entry came,
+-- a value no dated read of the host held (judged foreign or stale). Now, in the frame the host's day changes: (1) the
+-- production row of every building with an entry of day d-32 to d-30 (the one leaving and one either side) is dated
+-- (the proof's note: the host's dip as it stands in that frame; no-op without the check's proof), and (2) those
+-- buildings' logs are read in every frame for cfg.logFollow s, so an entry the game makes then goes out in the frame
+-- it is made and reaches a friend before its own roll (held there and written with the roll, X.pre's roll pass below).
+-- Off: cfg.logDip = false (no notes), cfg.logFollow = 0 (no follow reads).
+cfg.logFollow = cfg.logFollow or 1.5
+local function dayDip(S, clock, d)
+  if not d then return end
+  local keys, n = {}, 0
+  for k, R in pairs(HL) do
+    local hit = false
+    for _, e in pairs(R) do
+      for i = #e, 1, -1 do
+        local dd = entryDay(e[i])
+        if dd then
+          if dd < d - 32 then break end
+          if dd <= d - 30 then hit = true; break end
+        end
+      end
+      if hit then break end
+    end
+    if hit then keys[k] = true; n = n + 1 end
+  end
+  if n == 0 then return end
+  if cfg.logDip ~= false then for k in pairs(keys) do ptNote(S, k); bump("l_dipNote") end end
+  if (tonumber(cfg.logFollow) or 0) > 0 then X.HS.follow = { keys = keys, untilT = clock + cfg.logFollow, world = S.worldT, n = n }; bump("l_follow") end
+end
+X.dayDip = dayDip                                                -- (tests)
+function X.pre(S, clock)
+  if not (valid(S.eng) and valid(S.p1)) then return end
+  local changed = dayStep(S)
+  if changed and S.role == "host" then
+    X.HS.follow = nil                                                    -- (lane 89, round 14) a day's follow ends at the next
+    if on.log and on.logHold and cfg.logDayRead ~= false then
+      X.HS.logT = nil; bump("l_dayRead")
+      local ok, e = pcall(function() learn(); hostLog(S, clock) end); if not ok then bump("l_err"); X.lastErr = tostring(e) end
+    end
+    if on.log then local okD, eD = pcall(dayDip, S, clock, X.lastDT); if not okD then bump("l_err"); X.lastErr = tostring(eD) end end   -- (lane 89, round 14)
+  elseif S.role == "host" and X.HS.follow then
+    local Fw = X.HS.follow
+    if clock > Fw.untilT or Fw.world ~= S.worldT or not on.log then X.HS.follow = nil
+    else local ok, e = pcall(function() learn(); hostLog(S, clock, Fw.keys) end); if not ok then bump("l_err"); X.lastErr = tostring(e) end end
+  end
+  if S.role == "friend" and X.rollNow and on.log and on.logHold and (next(X.logHold) or (cfg.logDayRead ~= false and X.fdirty and next(X.fdirty))) then
+    -- friendTick's own guards before its writes (a join or reload holding, a world's first 5 s, the no-write switch):
+    -- then rollNow stays set and the tick rolls later, as before the slot
+    if C.hold or os.clock() - (S.worldT or 0) < 5.0 or X.noWrite then bump("l_preWait"); return end
+    bump("l_preRoll")
+    local ok, e = pcall(function() learn(); friendLog(S, clock) end); if not ok then bump("l_err"); X.lastErr = tostring(e) end
+  end
+end
+
 local function tick(S, clock)
   if not (valid(S.eng) and valid(S.p1)) then return end
-  -- (lane 83) each change of the day counter the 30-day production window counts from (TemporalComponent.daysTotal,
-  -- read by getGoodsProducedOver), stamped with this PC's wall clock: the two copies' windows roll at these moments
-  do local okD, d = pcall(function() return math.floor(S.eng.TemporalComponent.daysTotal) end)
-    if okD and d ~= X.lastDT then if X.lastDT then log("daysTotal %d at %.3f", d, A.now and A.now() or os.clock()) end; X.lastDT = d end end
+  dayStep(S)
   if S.role == "host" then local ok, e = pcall(hostTick, S, clock); if not ok then bump("err"); X.lastErr = tostring(e) end
   elseif S.role == "friend" then local ok, e = pcall(friendTick, S, clock); if not ok then bump("err"); X.lastErr = tostring(e) end end
   -- (lane 83, run 11b) the fertility overlay is drawn by the game one queued cell a frame (redrawFertilitySlow); a
@@ -1443,6 +1827,8 @@ local function tick(S, clock)
     end)
     if not okD and X.drainErr ~= tostring(eD) then X.drainErr = tostring(eD); log("fertility redraw drain: %s", tostring(eD)) end
   end
+  pcall(uvNotes, S)                                            -- (task 82k) the check's reads of uv, both copies
+  pcall(X.uFlush, clock)                                       -- (lane 89, round 6) the time pie's trail, a line a second
   -- a line a minute, and the bytes of each game day (the owner asked for the bytes a game day costs)
   if clock - (X.logT or 0) >= cfg.logEvery then X.logT = clock; log("%s", status()) end
   local okD, day = pcall(function() return math.floor(S.eng.TemporalComponent.daysTotal) end)
@@ -1709,6 +2095,7 @@ local function onMessage(S, from, kind, w)
   if kind ~= "ST" then return false end
   local sub = w[4]
   if S.role == "friend" and from == "host" then
+    X.lineN = (X.lineN or 0) + 1                          -- (lane 89, round 16, item 1) the host's lines in the order they came
     if sub == "GH" then local now = os.clock(); GRF.due = GRF.due or {}; items(w[5], function(i, h) i = tonumber(i); if i then GRF.h[i] = h; GRF.t[i] = now; GRF.due[i] = now + cfg.gridSettle end end)
     elseif sub == "H" then onH(w)
     elseif sub == "GR" then local ok, e = pcall(friendGridRows, S, w); if not ok then bump("g_err"); X.lastErr = tostring(e) end
@@ -1720,9 +2107,11 @@ local function onMessage(S, from, kind, w)
     elseif sub == "LD" then onLD(w)
     elseif sub == "LS" then onLS(w)
     elseif sub == "U" then onU(w)
-    elseif sub == "D" then if w[5] and w[6] then FD[w[5]] = w[6]; bump("d_got") end
+    elseif sub == "D" then if w[5] and w[6] then FD[w[5]] = w[6]; X.FDn[w[5]] = X.lineN; bump("d_got") end
+    elseif sub == "Y" then local d = tonumber(w[5]); if d then X.hostDayY = math.floor(d); X.hostDayYW = S.worldT; bump("l_dayLine") end   -- (round 6: 36 J)
     elseif sub == "GONE" then if w[5] and w[5] ~= "-" then for k in w[5]:gmatch("[^;]+") do X.dropKey(k); if X.miss then X.miss[k] = nil end; bump("f_gone") end end
     elseif sub == "E" then items(w[5], function(k, v) FE[k] = v end)
+    elseif sub == "A" then items(w[5], function(k, v) FA[k] = v; X.FAt[k] = os.clock() end); X.fpassT = -1e9   -- (lane 89) written in the next pass (FAt: round 15, its time)
     elseif sub == "M" then onM(w)
     elseif sub == "Q" then onIdx(FQ, w)
     elseif sub == "G" then onIdx(FG, w)
@@ -1760,7 +2149,7 @@ C.register("stats", {
     -- (lane 64, task 64d) the production subsystem of the world before is not asked again: it may be freed with that
     -- world (its handle was kept across a load and checked with IsValid alone); readHist finds this world's afresh
     X.subsys = nil
-    for k in pairs(FT) do FT[k] = nil end; for k in pairs(FD) do FD[k] = nil end
+    for k in pairs(FT) do FT[k] = nil end; for k in pairs(FD) do FD[k] = nil end; for k in pairs(X.FDn) do X.FDn[k] = nil end
     if S.role == "host" then for k in pairs(HT) do HT[k] = nil end; for k in pairs(HE) do HE[k] = nil end; for k in pairs(HM) do HM[k] = nil end; for k in pairs(HQ) do HQ[k] = nil end; for k in pairs(HG) do HG[k] = nil end; for k in pairs(HR) do HR[k] = nil end end
   end,
   tick = tick, onMessage = onMessage })

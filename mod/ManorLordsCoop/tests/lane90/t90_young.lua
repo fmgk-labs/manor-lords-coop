@@ -103,7 +103,7 @@ end
 -- 1. the blink: made, quiet all its life, gone on the host 0.55 s after the announcement
 local d, h, S = case()
 check(h ~= nil and S.l2h[h] == 41 and removed[h] ~= nil, "the squad was made here for the host and is gone again")
-check(d and d <= 1.0 and halted[h] == 1, "a blink squad, quiet all its life: halted and removed " .. tostring(d) .. " s after the host's word (was 4.1 to 4.5 s)")
+check(d and d <= 1.0 and not halted[h], "a blink squad, quiet all its life: removed " .. tostring(d) .. " s after the host's word, at the word (lane 82, int21: was halted and removed at the next look; before lane 90 4.1 to 4.5 s)")
 check(S.stats.removedYoung == 1 and S.stats.removedFast == 1, "counted as a young and a short removal")
 
 -- 2. the switch
@@ -146,13 +146,14 @@ check(d and d >= 4.0, "a read that failed once: the 4 s rule (" .. tostring(d) .
 d, h = case(function(S2, hh) squads[hh].Control = 3 end)
 check(d and d >= 4.0 and not halted[h], "it flees here: 4 s without a halt, as before (" .. tostring(d) .. " s)")
 
--- 11. starts to fight after the word, in the 0.4 s wait
-T = T + 30; nextRm = T; S = world(); frames(1.0)
+-- 11. starts to fight after the word, in the 0.4 s wait (only with C.rmNow = false since lane 82's int21: at the word now)
+T = T + 30; nextRm = T; S = world(); frames(1.0); C.rmNow = false
 lines({ N(41, "Brigands") }); frames(0.55)
 h = S.h2l[41]; local t0 = T; lines({ G(41) }); frames(0.1)
 squads[h].isEngaged = true
 for _ = 1, 160 do if removed[h] then break end; frames(0.05, function() if T - t0 > 2.0 and squads[h] then squads[h].isEngaged = false end end) end
-check(removed[h] and removed[h] - t0 >= 4.0, "starts to fight right after the word: the short way is dropped, the 4 s rule (" .. tostring(removed[h] and removed[h] - t0) .. " s)")
+check(removed[h] and removed[h] - t0 >= 4.0, "C.rmNow = false, starts to fight right after the word: the short way is dropped, the 4 s rule (" .. tostring(removed[h] and removed[h] - t0) .. " s)")
+C.rmNow = nil
 
 -- 12. made in another world
 d = case(function(S2) S2.worlds = (S2.worlds or 0) + 1 end)

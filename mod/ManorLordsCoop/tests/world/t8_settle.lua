@@ -35,7 +35,8 @@ local function run(desc, host, friend, want, gap, friendGap)
     end
   end
   local result = table.concat(rows, "\n")
-  assert(sent[1] == "W WATCH 42 " .. id, desc .. ": no request for the differing field")
+  -- (lane 89) the request carries the friend's reading time first ("@<at>": the host serves its reads from 5 s before it)
+  assert(sent[1] == "W WATCH 42 @10.000;" .. id, desc .. ": no request for the differing field (" .. tostring(sent[1]) .. ")")
   assert(result:find(want, 1, true), desc .. "\n" .. result)
   print("PASS " .. desc)
 end

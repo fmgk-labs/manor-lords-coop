@@ -341,6 +341,10 @@ local function beginOne(S, clock)
   -- before the MARK is in the save, what is sent after it is not, and the loading friend reads on from the MARK.
   A.send("J MARK " .. id)
   local ok = S.p1:requestSaveFile(name, name)
+  -- (lane 89, round 20) the host's timers line right behind the mark: the loading friend reads it first thing after its
+  -- load and has the host's month count before its first tick (coop_world.lua monthsWant; a copy's own load leaves the
+  -- count one too high). Off: Coop.world.cfg.monthsAtJoin = false on the host.
+  if C.world and C.world.timersNow then pcall(C.world.timersNow) end
   local who = {}; for p in pairs(J.one.targets) do who[#who + 1] = p end; table.sort(who)
   A.log("join: saving as %s while the game runs (accepted %s), for %s alone", name, tostring(ok), table.concat(who, ", "))
   if not ok then

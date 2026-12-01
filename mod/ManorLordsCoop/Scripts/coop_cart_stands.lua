@@ -20,6 +20,7 @@ local haltedWorld
 local pick, park, word, lag, blocked = {}, {}, {}, {}, {}
 local known, swept, legsEnded, needFull, waitSince = {}, nil, nil, nil, nil
 local since, had, heldAt, again, watch = {}, {}, nil, {}, {}
+local takeDue = nil   -- (lane 88, round 18) when the oldest waiting take may go (scan below, tick)
 local VILLAGER = '^%d+%.%d+%.%d+$'
 -- (lane 74, timber carts) The same rules cover the timber cart (class Resource_TimberCart_C, good 345) that an OX
 -- pulls: lane 5 probe big_b, one call a step: removeResource retired it, equip(345) gave it to the ox (isWagonEquipped),
@@ -39,6 +40,13 @@ P.stats = {own=0, total345=0, hostTotal345=0, take=0, park=0, move=0, ended=0, l
 local function note(kind,who,what)
     P.stats[kind]=P.stats[kind]+1
     if P.onForce then pcall(P.onForce,kind,tostring(who),tostring(what)) end
+    -- (lane 89, round 5, item 5) while the check runs, every change of hands is logged with the hand-cart counts of
+    -- the last scan (here / the host's): l89b to l89i, the friend showed 1 to 3 carts more for 0.15 to 0.54 s, and
+    -- which step left the extra cart (a pair split over two frames, or the game's own unequip) was not in the logs
+    local Wd = rawget(C, 'world')
+    if Wd and Wd.cfg and Wd.cfg.proof and P.cfgLog ~= false then
+        A.log('carts: %s %s %s (hand carts at the last scan: here %s, the host %s)', kind, tostring(who), tostring(what), tostring(P.stats.total), tostring(P.stats.hostTotal))
+    end
 end
 local function live(o) return A.valid(o) and not o:IsActorBeingDestroyed() end
 local function addr(o) return A.valid(o) and o:GetAddress() or nil end
@@ -52,6 +60,31 @@ local function active(S, clock)
     return S == C.s and S.worlds ~= haltedWorld and S.role == 'friend' and J and J.cfg.on and J.cfg.cartPut and J.gateOn
         and not (C.hold or S.linkHold or S.linkWait or (C.session and C.session.leaving))
         and (not heard or clock - heard < J.cfg.quiet) and live(S.eng)
+end
+-- (lane 88, round 14) the start-up of a world, logged by the module itself for its first 90 s (the watcher attaches
+-- later): when it becomes active (and what held it), its first ask for a snapshot, the epoch, the first snapshot,
+-- the first scan, and every second the host's carriers that do not carry here with why (free / q / pend / waiting).
+local ST = {}
+local function stLog(S, fmt, ...)
+    if ST.w ~= S.worlds or os.clock() - ST.t0 > 90 then return end
+    A.log('carts start +%.2f s: ' .. fmt, os.clock() - ST.t0, ...)
+end
+P.stLog = stLog
+local function whyInactive(S, clock)
+    local J = C.jobs
+    local heard = S.heard and S.heard.host
+    if S ~= C.s then return 'another session' end
+    if S.worlds == haltedWorld then return 'halted' end
+    if S.role ~= 'friend' then return 'not a friend' end
+    if not (J and J.cfg.on and J.cfg.cartPut) then return 'board or cartPut off' end
+    if not J.gateOn then return 'the board gate not on yet' end
+    if C.hold then return 'C.hold (a load)' end
+    if S.linkHold then return 'linkHold' end
+    if S.linkWait then return 'linkWait' end
+    if C.session and C.session.leaving then return 'leaving' end
+    if heard and clock - heard >= J.cfg.quiet then return 'the host quiet' end
+    if not live(S.eng) then return 'no engine' end
+    return 'active'
 end
 function P.reset(S)
     world, epoch, nonce, requested, sequence, lastScan = S.worlds, nil, nil, nil, 0, nil
@@ -73,6 +106,7 @@ local function parse(word)
 end
 function P.snapshot(S, body, seq, gen)
     seq=tonumber(seq)
+    if ST.w == S.worlds and not ST.snap and epoch and tonumber(gen) == epoch then ST.snap = true; stLog(S, 'first snapshot (seq %s)', tostring(seq)) end
     if not body or not seq or world ~= S.worlds or not epoch or tonumber(gen) ~= epoch or seq <= sequence then return end
     local standsPart,carriersPart = body:match('^([^|]*)|(.*)$')
     if not standsPart then return end
@@ -112,6 +146,7 @@ function P.receive(S,w)
         if dest and dest.good==218 and w[6] and w[6]:match(VILLAGER) then word[w[6]]={h=dest,at=os.clock()} end
     elseif w[4] == 'CS' and nonce and w[5] == nonce and active(S,os.clock()) and world == S.worlds then
         epoch, nonce = tonumber(w[6]), nil
+        stLog(S, 'the host answered: epoch %s open', tostring(epoch))
         P.snapshot(S,w[7],w[1],epoch)
     end
 end
@@ -222,13 +257,14 @@ local namedSet
 local function named(S,c,taker)
     if not namedSet then
         namedSet={}
-        local function put(a,who) if a then local t=namedSet[a] or {}; namedSet[a]=t; t[who or 0]=true end end
+        -- (round 14) every claim of a unit is kept (a live task and a board record of the same unit both)
+        local function put(a,who,how) if a then local t=namedSet[a] or {}; namedSet[a]=t; local k=who or 0; t[k]=(type(t[k])=='string' and how) and (t[k]..' + '..how) or how or true end end
         local us=S.eng.unitArr
         for i=1,#us do
             local u=A.un(us[i])
             if live(u) and not u.dead then
                 local ts=u.Tasks
-                for j=1,#ts do put(addr(ts[j].Resource),addr(u)) end
+                for j=1,#ts do put(addr(ts[j].Resource),addr(u),'task '..tostring(ts[j].Type)) end
             end
         end
         -- (lane 64, task 64d) a board record's resource is a handle kept past its tick, of no native table (the cart
@@ -236,8 +272,9 @@ local function named(S,c,taker)
         -- which would look at the object; GetAddress reads the handle's own number). Only addresses go into the set,
         -- matched against the carts of this scan by address, as before.
         for _,e in pairs(C.jobs.byKey or {}) do
-            put(e.host and keptAddr(e.host.rec.Resource),e.addr)
-            put(e.q and keptAddr(e.q.rec.Resource),e.addr)
+            local now=os.clock()
+            put(e.host and keptAddr(e.host.rec.Resource),e.addr,e.host and string.format('host record of %s (%s, %.1f s old)',tostring(e.key),tostring(e.host.meta),now-(e.host.t or now)))
+            put(e.q and keptAddr(e.q.rec.Resource),e.addr,e.q and string.format('queued record of %s (%s, %.1f s old)',tostring(e.key),tostring(e.q.meta),now-(e.q.t or now)))
         end
     end
     local t=namedSet[addr(c)]
@@ -288,6 +325,7 @@ local function hold(e,why)
     local now=os.clock()
     if not blocked[k] or now-blocked[k]>=5.0 then blocked[k]=now; note('blocked',e.key,why) end
 end
+local blockedHold=hold
 -- unequip empties the villager's goods (lane 5 probe): only with the host's load known, which is written after it.
 local function canDrop(e)
     if #e.u.Inventory>0 and not e.hl then hold(e,'loaded'); return false end
@@ -485,6 +523,15 @@ local function scan(S,clock)
     -- (sittings word_d1, word_d2: a building count the host did not have, for that long).
     local lackingNow={}
     for _,e in ipairs(lacking) do lackingNow[e.key]=true; since[e.key]=since[e.key] or clock end
+    if ST.w == S.worlds and os.clock() - ST.t0 <= 90 then
+        if not ST.scan then ST.scan = true; P.stLog(S, 'first scan: %d host carriers not carrying here, %d carts free', #lacking, #surplus) end
+        if #lacking > 0 and os.clock() - (ST.lackT or -9) >= 1.0 then
+            ST.lackT = os.clock()
+            local t = {}
+            for _, e in ipairs(lacking) do t[#t + 1] = string.format('%s(free=%s q=%s pend=%s %.1fs)', e.key, tostring(e.free == true), tostring(e.q ~= nil), tostring(e.pend ~= nil), clock - since[e.key]) end
+            P.stLog(S, 'host carriers not carrying here: %s', table.concat(t, ' '))
+        end
+    end
     for k in pairs(since) do if not lackingNow[k] then since[k]=nil end end
     local go,oldest=true,0
     for _,e in ipairs(lacking) do
@@ -493,12 +540,31 @@ local function scan(S,clock)
         if (e.free or e.q or e.pend) and not back then go=false end
         if clock-since[e.key]>oldest then oldest=clock-since[e.key] end
     end
-    if oldest>=(J.cfg.cartTakeWait or 1.2) then go=true end
+    -- (lane 88, round 19) the wait is 0.2 s by default (it was 1.2 s). The alternating trial l88T2, host carries of 3 s
+    -- or more: at 0.2 s the friend's take came 0.82 s after the host's (median; p90 1.05 s, max 1.30 s), at 1.2 s 1.54 s
+    -- (p90 1.98 s, max 2.23 s); the same gain with 2 and with 4 copies on the PC; lost, odd, rollbacks and cart faults 0
+    -- in both arms. A cart a villager drops at its own next start is still given back in its frame (see tick).
+    if oldest>=(J.cfg.cartTakeWait or 0.2) then go=true end
+    -- (lane 88, round 18) the scan runs again at the moment the wait ends, not at the next 0.4 s look (l88K5 / l88S17:
+    -- takes waited 1.5 to 1.9 s on a 1.2 s wait; the host's word to the friend's take: median 1.4, p90 2.1, max 3.7 s)
+    takeDue=nil
+    if not go and #lacking>0 then takeDue=clock+math.max(0,(J.cfg.cartTakeWait or 0.2)-oldest) end
     -- While a take waits, nothing else of the host's word is applied: the host's changes keep their order. (Sitting
     -- word_e2: the host took a cart from a building and 1.2 s later another villager parked one there; this copy
     -- did the park first and showed 2 carts where the host had 1, 0, 1.) The take and what came after it then run
     -- in one scan, so the count goes from one host value to a later one.
     local hold=#lacking>0 and not go
+    -- (lane 88, round 14) a take that waits 1.5 s or more, at any time: one line per carrier and spell, with why (the
+    -- take lag of l88S13 1.7 s and l88B8 3.0 s)
+    for _,e in ipairs(lacking) do
+        local age=clock-since[e.key]
+        if age>=1.5 and since[e.key]~=(ST.slowSaid or {})[e.key] then
+            ST.slowSaid=ST.slowSaid or {}; ST.slowSaid[e.key]=since[e.key]
+            local hc=0; for _,c in ipairs(surplus) do if c and c.good==218 then hc=hc+1 end end
+            A.log('carts: the take of host carrier %s waits %.1f s (free=%s q=%s pend=%s again=%s go=%s hold=%s, free carts %d (hand carts %d), takes waiting %d, totals here %d host %d; last why: %s)',
+                e.key, age, tostring(e.free==true), tostring(e.q~=nil), tostring(e.pend~=nil), tostring(again[e.key]~=nil and again[e.key].now==true), tostring(go), tostring(hold), #surplus, hc, #lacking, total[218], hostTotal[218], tostring(ST.takeWhy and ST.takeWhy[e.key]))
+        end
+    end
     if hold then
         if not heldAt and ((#extra>0 and #missing>0) or (#missing>0 and #surplus>0)) then heldAt=clock; note('held',lacking[1].key,#extra..'/'..#missing) end
     else heldAt=nil end
@@ -560,10 +626,17 @@ local function scan(S,clock)
                     local l=e.u:K2_GetActorLocation()
                     s=nearest(surplus,{X=l.X,Y=l.Y,Z=l.Z},nil,free(g))
                 end
+                if pass==2 and not s and ST.w==S.worlds then ST.takeWhy=ST.takeWhy or {}; ST.takeWhy[e.key]='no free cart of good '..tostring(g)..' ('..#surplus..' free, other goods)' end
                 if s then
                     local id=tonumber(e.u:GetEquippedID(e.u:GetItemEquipmentSlot(g,true)))
-                    if id==nil or id>0 then hold(e,'slot'); lacking[i]=false
-                    elseif retire(S,surplus[s].c,e.addr) then
+                    -- (lane 88, round 14) "hold" is this scan's boolean here, not the function: a slot taken was a call of a
+                    -- boolean (it never happened in a run so far); the function is called by its own name now
+                    if id==nil or id>0 then blockedHold(e,'slot'); lacking[i]=false; ST.takeWhy=ST.takeWhy or {}; ST.takeWhy[e.key]='its slot holds '..tostring(id)
+                    elseif not retire(S,surplus[s].c,e.addr) then
+                        ST.takeWhy=ST.takeWhy or {}
+                        local by={}; for who,how in pairs((namedSet or {})[addr(surplus[s].c)] or {}) do if who~=e.addr then by[#by+1]=string.format('%X:%s',who,tostring(how)) end end
+                        ST.takeWhy[e.key]='the retire of the free cart failed (named by '..(#by>0 and table.concat(by,', ') or 'nobody: master?')..')'
+                    elseif true then
                         local name=surplus[s].name
                         surplus[s]=false; lacking[i]=false; pick[e.key]=nil
                         if give(e.u,g) then note('take',e.key,name) else total[g]=total[g]-1 end
@@ -687,7 +760,7 @@ local function lostOne(key,e,clock)
     r.n=r.n+1; r.now=r.n<=3 or nil
     local ty='-'
     pcall(function() local ts=e.u.Tasks; if #ts>0 then ty=tostring(ts[1].Type) end end)
-    note('lost',key,string.format('task=%s free=%s q=%s pend=%s n=%d', ty, tostring(e.free==true), tostring(e.q~=nil), tostring(e.pend~=nil), r.n))
+    note('lost',key,string.format('task=%s free=%s q=%s pend=%s n=%d unit=%X', ty, tostring(e.free==true), tostring(e.q~=nil), tostring(e.pend~=nil), r.n, addr(e.u) or 0))
 end
 local function runScan(S,clock)
     dirty=nil; lastScan=clock
@@ -773,32 +846,79 @@ end
 -- module still lost 9 carts, 8 with task 30; in count mode the one cart-holding call came from another site
 -- (return 4E14FA7), not one of the three. The skip does not remove the drop; it waits for the read of that site.
 local kcSent, kcT, kcModeSent, kcModeT = nil, nil, nil, nil
+local rkSent, rkT, rkModeSent, rkModeT = nil, nil, nil, nil   -- (round 16) RETKEEP
+local rk2Sent, rk2T = nil, nil                                -- (round 18) RETKEEP SKIP2
+local rkLogged = nil                                          -- (round 19) the RETKEEP list's last log text
 local function keepcartStep(S,clock)
     local Pt, J = C.patch, C.jobs
     if not (Pt and Pt.keepCart and Pt.keepCartSet and J) then return end
-    local mode = J.cfg.keepCart or "off"
+    local mode = J.cfg.keepCart or "skip"
     -- the host counts too (no list: nothing is skipped there): whether the host's carriers drop at the same calls
     if S.role == "host" then
-        local m = mode == "off" and "off" or "count"
+        local m = mode == "count" and "count" or "off"      -- (round 14) the host hooks only on an explicit "count"
         if m == "off" and (kcModeSent == nil or kcModeSent == "off") then return end      -- off and never on: nothing sent
         if kcModeSent ~= m or (m ~= "off" and clock - (kcModeT or -1e9) >= 30.0) then kcModeSent = m; kcModeT = clock; pcall(Pt.keepCart, m) end
         return
     end
-    local on = mode ~= "off" and active(S,clock) and hostCarriers ~= nil
+    local live0 = active(S,clock) and hostCarriers ~= nil
+    local on = mode ~= "off" and live0
+    -- the host-named hand-cart carriers (218) on this copy: KEEPCART's list, and RETKEEP SKIP2's part of its list
+    local units, names = {}, {}
+    if live0 then
+        for key, g in pairs(hostCarriers) do
+            local e = g == 218 and J.byKey and J.byKey[key]
+            if e and live(e.u) then local a = addr(e.u); if a then units[#units + 1] = a; names[#names + 1] = string.format("%s=%X", key, a) end end
+        end
+        table.sort(units)
+    end
     if not on then
         if kcSent ~= "-" then kcSent = "-"; kcT = clock; pcall(Pt.keepCartSet, {}) end
         if kcModeSent ~= "off" and mode == "off" then kcModeSent = "off"; pcall(Pt.keepCart, "off") end
-        return
+        -- (round 18) RETKEEP's list does not hang on KEEPCART's mode (SKIP2 needs the carriers whatever KEEPCART does)
+        if not live0 then return end
+    else
+        if kcModeSent ~= mode or clock - (kcModeT or -1e9) >= 30.0 then kcModeSent = mode; kcModeT = clock; pcall(Pt.keepCart, mode) end
+        local k = #units > 0 and table.concat(units, ",") or "-"
+        -- (round 14) the list's units by board key, logged on each change: the DLL's per-event lines name the unit only
+        if k ~= kcSent then table.sort(names); A.log("carts: KEEPCART list %s", #names > 0 and table.concat(names, " ") or "-") end
+        if k ~= kcSent or clock - (kcT or -1e9) >= 10.0 then kcSent = k; kcT = clock; pcall(Pt.keepCartSet, units) end
     end
-    if kcModeSent ~= mode or clock - (kcModeT or -1e9) >= 30.0 then kcModeSent = mode; kcModeT = clock; pcall(Pt.keepCart, mode) end
-    local units = {}
-    for key, g in pairs(hostCarriers) do
-        local e = g == 218 and J.byKey and J.byKey[key]
-        if e and live(e.u) then local a = addr(e.u); if a then units[#units + 1] = a end end
+    -- (lane 88, round 16) RETKEEP: the host-named oxen pulling a timber cart, the same way (cfg.retKeep, "off" by
+    -- default since l88O3; "off" | "count")
+    if Pt.retKeep and Pt.retKeepSet then
+        local rm = J.cfg.retKeep or "skip"   -- (l88O3: count windows 40 ox losses, skip windows 0 in 4 spells: on by default)
+        if rm ~= rkModeSent or (rm ~= "off" and clock - (rkModeT or -1e9) >= 30.0) then
+            if not (rm == "off" and rkModeSent == nil) then pcall(Pt.retKeep, rm) end
+            rkModeSent = rm; rkModeT = clock
+        end
+        -- (round 18) RETKEEP SKIP2 (0.9.32, lane 64's design_assignkeep.txt): cfg.retKeep2 "on" | "off". (Round 19) ON
+        -- by default: l88A1 (the mod's own family move: 23 of 23 kept, off 16 of 21 dropped) and l88W1 (the host's
+        -- workshop change, the call's own move: 5 of 5 clean, the friend's park 0.14 to 0.76 s after the host's);
+        -- l88S19 with it off had 2 count stretches from that drop (8.3.3 at 4C5B377). Needs the hook (cfg.retKeep not
+        -- "off") and a 0.9.32 DLL (a 0.9.31 DLL has no SKIP2 and takes 64 units at most: the carriers go on the list
+        -- only when SKIP2 is there)
+        local r2 = rm ~= "off" and (J.cfg.retKeep2 or "on") == "on" and Pt.retKeep2Avail ~= nil and Pt.retKeep2Avail() == true
+        if Pt.retKeep2 and (r2 ~= rk2Sent or (r2 and clock - (rk2T or -1e9) >= 30.0)) then
+            if not (r2 == false and rk2Sent == nil) then pcall(Pt.retKeep2, r2) end
+            rk2Sent = r2; rk2T = clock
+        end
+        if rm ~= "off" then
+            local ox, onames = {}, {}
+            for key, g in pairs(hostCarriers) do
+                local e = g == 345 and J.byKey and J.byKey[key]
+                if e and live(e.u) then local a = addr(e.u); if a then ox[#ox + 1] = a; onames[#onames + 1] = string.format("%s=%X", key, a) end end
+            end
+            -- (round 19) the log line names the oxen; the carriers only while KEEPCART's own line (which names them) is
+            -- not written (l88W1: with SKIP2 on, the same carriers in both lines, 95 more lines in 6 min)
+            if r2 then for _, a in ipairs(units) do ox[#ox + 1] = a; if not on then onames[#onames + 1] = string.format("carrier=%X", a) end end end
+            table.sort(ox)
+            local rk = #ox > 0 and table.concat(ox, ",") or "-"
+            table.sort(onames)
+            local lk = table.concat(onames, " ")
+            if rk ~= rkSent and lk ~= rkLogged then rkLogged = lk; A.log("carts: RETKEEP list %s%s", #onames > 0 and lk or "-", (r2 and on) and " (and KEEPCART's carriers)" or "") end
+            if rk ~= rkSent or clock - (rkT or -1e9) >= 10.0 then rkSent = rk; rkT = clock; pcall(Pt.retKeepSet, ox) end
+        end
     end
-    table.sort(units)
-    local k = #units > 0 and table.concat(units, ",") or "-"
-    if k ~= kcSent or clock - (kcT or -1e9) >= 10.0 then kcSent = k; kcT = clock; pcall(Pt.keepCartSet, units) end
 end
 P.keepcartStep = keepcartStep
 local hcCls, hcT = 0, nil
@@ -826,17 +946,21 @@ function P.tick(S,clock)
             if Pt.pickOxen then pcall(Pt.pickOxen, {}) end
             if Pt.pickHandcart then pcall(Pt.pickHandcart, 0) end
             if Pt.keepCartSet then pcall(Pt.keepCartSet, {}) end      -- (lane 88, round 13) KEEPCART: no unit of the old world
+            if Pt.retKeepSet and rkModeSent and rkModeSent ~= "off" then pcall(Pt.retKeepSet, {}) end   -- (round 16) RETKEEP
         end
-        oxCls = 0; hcCls = 0; kcSent = "-"
+        oxCls = 0; hcCls = 0; kcSent = "-"; rkSent = "-"
     end
     oxcartStep(S,clock)
     handcartStep(S,clock)
     keepcartStep(S,clock)
+    if ST.w ~= S.worlds then ST = { w = S.worlds, t0 = os.clock() }; stLog(S, 'world %s, first tick of the module', tostring(S.worlds)) end
+    do local why = whyInactive(S, clock); if why ~= ST.why then ST.why = why; stLog(S, '%s', why == 'active' and 'active' or ('not active: ' .. why)) end end
     if not active(S,clock) then
         if epoch or nonce then P.reset(S) end
         return
     end
     if not epoch then
+        if not ST.ca then ST.ca = true; stLog(S, 'asks the host for a snapshot (Q CA)') end
         if not requested or clock-requested >= 1 then
             if not nonce then
                 serial=(serial or 0)+1
@@ -871,7 +995,7 @@ function P.tick(S,clock)
     -- (2 s: what changes by itself between two words of the host is seen by the two looks above in its own frame;
     -- the audit is the net under them. At 1 s it was most of the 1,540 scans of session l74def, 7.4 ms each.)
     local since=clock-(lastScan or -1e9)
-    if not (dirty or (open and since>=0.4) or since>=(C.jobs.cfg.cartAudit or 2.0)) then return end
+    if not (dirty or (open and since>=0.4) or since>=(C.jobs.cfg.cartAudit or 2.0) or (takeDue and clock>=takeDue)) then return end
     runScan(S,clock)
 end
 -- The host's word rules the hand carts only while this world's snapshot is open here. Before it (a join, a

@@ -410,9 +410,33 @@ local function mercsApply(S, value)
   pcall(function() S.p1:updateMercenayCompanyUI() end)                  -- the game's own spelling
 end
 
+-- (lane 82, task 82t: A CLAIM ENDED A DAY EARLY ON A FRIEND) Every copy's own game takes a day off each claim at its
+-- own day change and ends the claim at 0: the region changes hands, its squads are disbanded and removed and a new
+-- retinue is made (updateClaims 4b749c0 -> 4c5b670; out/s82_class_static.txt section 1). A friend whose day is BEHIND
+-- the host's (the catch-up after a load, a stall) got the host's lower days-left written here and then took its own
+-- day off as well: the claim ended here a whole day before the host's. So on a friend the days left are kept in THIS
+-- copy's days: the host's value plus the days this copy is behind (0 in the steady state; a blocked claim does not
+-- count down and is written as it is), and this copy's value is read back in the host's days for every compare.
+-- When this copy's day turns, its own game takes the day off and the two are equal. Switch: Coop.m82claimDay = false.
+local function claimDayBehind(S)
+  if not S or S.role ~= "friend" or C.m82claimDay == false then return 0 end
+  local d = 0
+  pcall(function()
+    local mine = tonumber(S.eng.TemporalComponent:getTotalDaysAndHours()); local host = tonumber(S.hclk)
+    if mine and mine > 0 and host and host > 0 then d = math.max(0, math.floor(host) - math.floor(mine)) end
+  end)
+  return d
+end
 local function claimsStr(pw)
   local a = pw.claims; local t = {}
-  for i = 1, #a do local c = a[i]; if valid(c.Region) then t[#t + 1] = string.format("%s:%d:%d:%.2f", rkey(c.Region), c.DaysLeft, c.blocked and 1 or 0, c.Score) end end
+  local dd = claimDayBehind(C.s)
+  for i = 1, #a do
+    local c = a[i]
+    if valid(c.Region) then
+      local d = c.DaysLeft; if dd > 0 and not c.blocked then d = d - dd end       -- in the host's days (task 82t)
+      t[#t + 1] = string.format("%s:%d:%d:%.2f", rkey(c.Region), d, c.blocked and 1 or 0, c.Score)
+    end
+  end
   -- by region, not in list order: a copy that had to lay one of the host's claims again holds the same claims in
   -- another order (lane 3, session C: "here gold/nus, host nus/gold" never took, and the item was switched off)
   table.sort(t)
@@ -440,6 +464,12 @@ local function claimsApply(S, pw, value)
   -- second claim the host did not lay, lane 29; or the host's second claim): the list is laid again from the host's
   local extra = false
   for k, n in pairs(haveN) do if not want[k] or #want[k] ~= n then extra = true end end
+  -- (lane 82, task 82u) the host's list has DROPPED this lord's claim on a region: noted with its moment, for the
+  -- region's owner (the events module's friendOwners takes the region for this lord at once when the host's owner
+  -- line names him too, instead of 3 s after the difference: under a lag the region came 5.66 s after the host's)
+  if S.role == "friend" then
+    for k in pairs(haveN) do if not want[k] then R.claimDrop = R.claimDrop or {}; R.claimDrop[k] = { a = addr(pw), t = os.clock() }; R.claimDropT = os.clock() end end
+  end
   local have = {}
   if extra then pw.claims = {} else for k, n in pairs(haveN) do have[k] = n end end
   for _, k in ipairs(order) do
@@ -455,11 +485,14 @@ local function claimsApply(S, pw, value)
     end
   end
   local a = pw.claims; local used = {}
+  local dd = claimDayBehind(S)                     -- (task 82t) the days this copy is behind the host (see claimsStr)
   for i = 1, #a do
     local c = a[i]; local k = valid(c.Region) and rkey(c.Region); local w
     if k and want[k] then used[k] = (used[k] or 0) + 1; w = want[k][used[k]] end
     if w then
-      if c.DaysLeft ~= w.d then c.DaysLeft = w.d end
+      local wd = w.d; if dd > 0 and not w.b then wd = wd + dd end
+      if dd > 0 and c.DaysLeft ~= wd then R.stats.claimDay = (R.stats.claimDay or 0) + 1 end
+      if c.DaysLeft ~= wd then c.DaysLeft = wd end
       if (c.blocked and true or false) ~= w.b then c.blocked = w.b end
       if math.abs(c.Score - w.sc) > 0.005 then c.Score = w.sc + 0.0 end
     end
@@ -1082,6 +1115,56 @@ function M.tick(S, clock)
     end
   end
   if S.role == "friend" and clock - (R.tPrune or 0) >= 0.1 then R.tPrune = clock; local okP, eP = pcall(ownLocalPrune, S, clock); if not okP then R.lastErr = tostring(eP) end end   -- (lane 66)
+  if clock - (R.sqT or 0) >= 0.5 then R.sqT = clock; local okQ, eQ = pcall(R.squadLog, S); if not okQ then R.lastErr = tostring(eQ) end end   -- (lane 89, round 10)
+end
+-- (lane 89, round 10: lane 82's l82j1, rp imm "enemies" 1 on the friend for 18 days after the host's went 0) EACH REGION'S
+-- SQUAD LIST, LOGGED ON BOTH COPIES AT A CHANGE, so a run shows which squad a copy keeps in a region the other left.
+-- Region.squadsPresent holds squad numbers (lane 79: entries are { Value = n }; each copy fills it by itself). A
+-- friend writes each by the host's number (C.s.l2h, "~<own number>" when they differ), "!" after a number the game's
+-- SquadComponent no longer knows, and the region's two answers the check compares (enemies: areAnyEnemySquadsPresent
+-- (false), attack: isUnderAttack). Read only; the list's length is read first, never an entry past it. On while the
+-- check's timing proof runs (Coop.world.cfg.proof); Coop.realm.on.squadLog = false: never, true: always.
+function R.squadLog(S)
+  local on = R.on.squadLog
+  if on == nil then local W = rawget(C, "world"); on = W and W.cfg and W.cfg.proof == true end
+  if not on or not (valid(S.eng) and valid(S.p1)) then return end
+  local sc = R.sqComp
+  if not valid(sc) then local okF, x = pcall(FindFirstOf, "SquadComponent"); sc = okF and valid(x) and x or nil; R.sqComp = sc end
+  local l2h = (S.role == "friend" and S.l2h) or {}
+  R.sqLast = R.sqLast or {}
+  if R.sqWorld ~= S.worlds then R.sqWorld = S.worlds; R.sqLast = {} end
+  local arr = S.eng.regions; local nr = #arr
+  for i = 1, nr do
+    local r = un(arr[i])
+    local k = valid(r) and rkey(r)
+    if k then
+      local okL, list = pcall(function()
+        local a = r.squadsPresent; local n = #a; local l = {}
+        for j = 1, n do
+          local e = a[j]
+          local okV, v = pcall(function() return e.Value end)
+          if not okV or v == nil then okV, v = pcall(function() local x = e:get(); return x.Value or x end) end
+          local h = tonumber(v)
+          if h then
+            local hn = l2h[h] or h
+            local word = tostring(hn) .. ((l2h[h] and l2h[h] ~= h) and ("~" .. h) or "")
+            if sc then local okS, alive = pcall(function() return sc:IsValidSquad({ Value = h }) end); if okS and alive == false then word = word .. "!" end end
+            l[#l + 1] = word
+          else l[#l + 1] = "?" end
+        end
+        table.sort(l)
+        return table.concat(l, ",")
+      end)
+      local okE, e0 = pcall(function() return r:areAnyEnemySquadsPresent(false) end)
+      local okA, atk = pcall(function() return r.isUnderAttack end)
+      local sig = string.format("[%s] enemies=%s attack=%s", okL and list or "?", okE and tostring(e0) or "?", okA and tostring(atk) or "?")
+      if R.sqLast[k] ~= sig then
+        R.sqLast[k] = sig
+        log("realm: squads %s %s", k, sig)
+        R.stats.squadLog = (R.stats.squadLog or 0) + 1
+      end
+    end
+  end
 end
 -- ---- (lane 79) "no claim while enemy units are present", asked on the host
 -- The map's region view (regionViewOverlay_C:updateRegionDetails) asks the region Region:areAnyEnemySquadsPresent and
@@ -1262,7 +1345,7 @@ function R.status()
 end
 
 -- what the lord module (coop_x_lord.lua) uses
-R.api = { addr = addr, rkey = rkey, lords = lords, lordCode = lordCode, regionByKey = regionByKey, claimsStr = claimsStr, claimTags = claimTags, enc = enc, dec = dec }
+R.api = { addr = addr, rkey = rkey, lords = lords, lordCode = lordCode, regionByKey = regionByKey, claimsStr = claimsStr, claimTags = claimTags, enc = enc, dec = dec, claimsApply = claimsApply, claimDayBehind = claimDayBehind }
 
 C.register("realm", M)
 return "coop realm module loaded"

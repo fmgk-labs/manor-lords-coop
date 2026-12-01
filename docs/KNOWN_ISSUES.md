@@ -1,11 +1,11 @@
 # Known issues and limitations
 
-Manor Lords Co-op **0.2.8** (beta for testing with friends). Game version **0.8.117** only.
+Manor Lords Co-op **0.2.9** (beta for testing with friends). Game version **0.8.117** only.
 
-Checked against the project's test records on 2026-11-21. Every number here comes from a recorded test run.
+Checked against the project's test records on 2026-11-30. Every number here comes from a recorded test run.
 Where nothing was run, this page says "never tested".
 
-**0.2.8 was tested on test copies** (two or three copies of the game on one PC) by the lead and helpers. It was not tested over real Steam between two PCs.
+**0.2.9 was tested on test copies** (two or three copies of the game on one PC) by the lead and helpers. It was not tested over real Steam between two PCs.
 
 ## How to read this page
 
@@ -217,6 +217,13 @@ The mod carries these, but nobody clicked them in the game on two copies. The ow
 - **Numbers:** seen once, in one helper's test session; most of that frame was spent in the visit-mode part of the mod. Not seen in the lead's session checks.
 - **Basis:** helper's run on test copies. Being worked on.
 - **Workaround:** none needed; the game goes on by itself.
+
+### F9. The game closes about 10 seconds after its start (rare; the mod loader)
+
+- **You see:** the game closes by itself about 10 seconds after you start it, while the title screen is still loading. No save and no session is open yet.
+- **Numbers:** 1 of the 144 crash records of the project's test copies. Not seen again in 25 starts made on purpose.
+- **Basis:** helper's reading of that crash record and of the mod loader's code: the loader (UE4SS 3.0.1, the build in the zip) takes out one of its own hooks on the first frame while a loading thread of the game can still be inside it. The mod's own DLLs were not loaded yet. Not run without the mod. Every version of the mod has shipped this loader build.
+- **Workaround:** start the game again.
 
 ## G. Smaller open items
 
@@ -432,9 +439,9 @@ The mod carries these, but nobody clicked them in the game on two copies. The ow
 
 ### G30. Visit mode: what it does not do (0.2.7)
 
-- **You see:** while walking you cannot jump (the game binds no jump key in its own visit mode either). Another player's body follows about half a metre behind where that player really is. A walker that starts inside a fence is moved out to open ground.
-- **Numbers:** three copies all walking: each drew the other two 49 to 54 cm behind on average, 81 cm at most.
-- **Basis:** helper's runs and the lead's real-key sittings on test copies. Never over real Steam between two PCs; never with more than three players.
+- **You see:** while walking you cannot jump (the game binds no jump key in its own visit mode either). Another player's body follows about half a metre behind where that player really is. Two friends see each other a little farther behind than they see the host: a friend's place reaches the other friend through the host. A walker that starts inside a fence is moved out to open ground.
+- **Numbers:** in 0.2.9's tests, three copies on one PC, all walking (the friends at 6 to 10 frames a second): each drew the others 36 to 64 cm behind on average, 52 to 134 cm at most (the 134 in a hitch of all three copies). Two friends drew each other farthest: 51 to 64 cm on average, 81 to 134 cm at most, 5 to 20 cm farther than the host drew the same player.
+- **Basis:** helper's runs and the lead's real-key sittings on test copies. Never over real Steam between two PCs; never with more than three players. The two friends' distance is accepted as a limit of the test PC; at players' own frame rates (one copy on each PC) it was never tested and is moved to the beta.
 - **Workaround:** to switch visit mode off on your copy, remove the `#` in front of `visit = off` in `coop.cfg`.
 
 ### G31. A rival house's upgrade count on a friend (fixed in 0.2.7)
@@ -476,9 +483,9 @@ The mod carries these, but nobody clicked them in the game on two copies. The ow
 - **Basis:** helper's runs on test copies (lvF1, lvF2, w15b). Older host lines are not used on purpose: they would show values the host had more than 3 s before.
 - **Workaround:** none needed; it settles by itself.
 
-### G37. Hand carts right after a friend joins (0.2.8)
+### G37. Hand carts right after a friend joins (0.2.8; better in 0.2.9)
 
-- **You see:** in the first seconds after a friend joins, a villager carrying a hand cart on the host can be shown without it on the friend for a few seconds. Later, a friend's carrier can take a cart about 1.7 s after the host's.
+- **You see:** in the first seconds after a friend joins, a villager carrying a hand cart on the host can be shown without it on the friend for a few seconds. Later, a friend's carrier can take a cart about 1.7 s after the host's (0.2.9: about 0.85 s; the join case is fixed in 0.2.9 by holding cart pickups until the cart module is ready).
 - **Numbers:** twice in test runs, 3.6 and 5.5 s past the 3 s bar, both just after a join.
 - **Basis:** helper's runs on test copies. Being worked on.
 - **Workaround:** none needed; it catches up by itself.
@@ -499,6 +506,57 @@ The mod carries these, but nobody clicked them in the game on two copies. The ow
 
 - **You see:** nothing in normal play. A friend's hidden unit count can show a number between two of the host's for under a second, for example when an army and two other units are made in the same moment.
 - **Basis:** helper's runs on test copies. Being worked on.
+- **Workaround:** none needed.
+
+### G41. A key with a modifier can be kept as the modifier alone in the Controls screen (the game's own)
+
+- **You see:** in **Settings > Controls**, when you give a key box a key with a modifier (for example Ctrl+N), the box now and then keeps only the modifier (**LEFT CTRL**).
+- **Numbers:** synthetic test keys in the visit row's key box: Ctrl+N kept as Left Ctrl 4 times in 25, also with the mod's visit module switched off; Shift+N 2 of 2 and Alt+N 1 of 1 kept as the modifier alone. Synthetic keys only, never a real keyboard.
+- **Basis:** helper's runs on test copies (lane 86, r8c), in the visit row's own key box only; it happens with the visit module switched off (the rest of the mod running), so it is not the visit module.
+- **Workaround:** set the key again, or choose a key without a modifier.
+
+### G42. A rival lord's retinue can lose men on a friend around a call-up (0.2.8 and 0.2.9)
+
+- **You see:** another lord's retinue on a friend can have fewer men than on the host after it is called up again soon after a send-home. From then on the friend's game refuses that retinue's call-ups while the host's retinue is up.
+- **Numbers:** in 8 forced rounds, 2 men lost once, both on 0.2.8 and on 0.2.9; on 0.2.9 also 2 losses in 12 first call-ups over other runs.
+- **Basis:** helper's runs on test copies. The cause is not found yet.
+- **Workaround:** none; it does not touch your own units.
+
+### G43. A friend's militia can stay "not ready" for a few seconds after a send-home (0.2.8; less often in 0.2.9)
+
+- **You see:** right after your militia is sent home and called up again, a friend's copy can refuse the call-up for a few seconds, and a unit's rally mark can read differently on the friend for about 12 s.
+- **Numbers:** over 3 s in 9 of 12 send-homes on 0.2.8; in 4 of 12 at speed 1 and none at speed 4 on 0.2.9.
+- **Basis:** helper's runs on test copies.
+- **Workaround:** none needed; it follows the host's next call-up.
+
+### G44. Carts in a building can change one at a time on a friend (0.2.8 and before)
+
+- **You see:** when a building gets several carts at once on the host, a friend's count can step through an in-between number for under a second.
+- **Basis:** helper's runs on test copies.
+- **Workaround:** none needed.
+
+### G45. A market value for a moment on a friend at a merchant's visit (0.2.8 and before)
+
+- **You see:** for about a tenth of a second at a merchant's visit, a friend's market panel can show a value the host never had.
+- **Basis:** helper's runs on test copies (seen in many sessions).
+- **Workaround:** none needed.
+
+### G46. A new building's goods line on a friend before the host's (0.2.8 and before)
+
+- **You see:** a building the host has just finished can show an empty goods line on a friend up to about 3.5 s before the host's own panel has it.
+- **Basis:** helper's runs on test copies.
+- **Workaround:** none needed.
+
+### G47. One kind of building's goods count can differ for days (0.2.8 and before)
+
+- **You see:** in one building type (a type the test save has several of), one goods count can read 1 or 2 on a friend where the host reads 0, for some game days.
+- **Basis:** helper's runs on test copies, in several sessions. Being worked on.
+- **Workaround:** none known.
+
+### G48. A friend sees new soldiers' squads about a second after the host (0.2.9)
+
+- **You see:** a squad the host makes appears on a friend about 1 s later (before 0.2.9: about 0.3 s). This is on purpose: the host now waits until a new squad has stood, so a squad the game makes and removes at once never shows on a friend.
+- **Basis:** helper's runs on test copies.
 - **Workaround:** none needed.
 
 ---

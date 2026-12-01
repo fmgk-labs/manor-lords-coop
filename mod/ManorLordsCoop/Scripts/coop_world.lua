@@ -105,10 +105,15 @@ local DEFAULT_ON = {
   -- lane 39: the same for every other lord's town (a settled region of a rival lord, with families): its totals, months,
   -- wealth, approval, public order, problems, land tax and trade route levels are the host's on a friend in exact mode
   rivals = true,
+  -- (lane 89, task 89 item 2) a rival's livestock order wait is the host's in every tick on a friend (see friendTick);
+  -- false: only at the region job's look, as before
+  liveWaitTick = true,
 }
 local DEFAULT_CFG = {
   budgetMs = 1.5,        -- work per tick (os.clock has 1 ms steps on Windows, so a tick may reach about 2 ms)
+  regionWhole = true,    -- (lane 89, round 11) the host's region job (the totals) runs to its end in the tick it is at the head (runJobs)
   maxSteps = 200,        -- second guard on the work per tick
+  fpMs = 8.0,            -- (lane 89, round 14) the day's fingerprint job's own work per tick, beside the queue's (runFpOwn); 0: the queue's only
   walkRedo = 3,          -- (lane 86) a walk of the building list starts again at most this often when the list moves (walkNext)
   maxLine = 3800,        -- characters per line before the core's prefix (keep a line under 4 KB)
   pollEvery = 0.5, stockEvery = 2.0, exactStockEvery = 0.25, keyEvery = 30.0, bldEvery = 2.0, bldKeyEvery = 120.0, holdEvery = 1.0, fireEvery = 2.0,
@@ -122,10 +127,18 @@ local DEFAULT_CFG = {
   maxDayGap = 0.5,       -- clock gap (days) logged as a mismatch
   director = 1073741824, -- 2^30: the scenario director's next action day on friends (lane_w W4c)
   wideWork = 2,          -- wide sample: objects read per tick (a building counts 1, four families 1, 25 units 1)
+  wideMs = 2,            -- (lane 89, task 89 item 5) wide sample: at most this many ms of a tick (a short day: up to 12). The
+                         --   session check gives the HOST 8: its sample then ends about a second after its day change and
+                         --   its preview lines (W PRE) reach a friend before the friend reads the same rows, so the friend's
+                         --   watch opens at its own reading (l89b: 18 readings whose friend reads began 0.6 to 3.3 s late)
   wideFull = 30,         -- wide sample: every this many samples the host sends the whole sample (19 KB for the test town), else only what changed (about 1 KB)
   wideLogMax = 12,       -- wide sample: differences named per section line in the friend's log (the rest is counted)
   wideKeep = 60,         -- wide sample: days of summaries kept for Coop.world.wide()
   wideUnits = true,      -- wide sample: count the world's units per kind (false: section "un" stays empty)
+  proofBodies = true,    -- (lane 64, task 64f) the timing proof reads every region's rp row in every tick for 1.5 s after this
+                         --   copy's body lists changed (see Check.proofTick); false: the rounds alone
+  redoTimes = true,      -- (lane 64, task 64f) a building or family list read again in a sample drops the times of the rows
+                         --   read before (false: the times stay, as before: the test's control; see wideStep phases 3 and 4)
   -- (lane 76) the timing proof, a TEST TOOL (see Check.proofTick): off for players
   proof = false,         -- keep dated reads of the rows players see: the host sends them when a friend names a field, a friend fills its own series
   proofEvery = 0.25,     --   a round over every row starts this many seconds after the last one started
@@ -145,6 +158,15 @@ local DEFAULT_CFG = {
   proofExtraSecs = "",   -- (lane 83) building sections read by a pass of their own (proofExtra), not by the rounds: off ("")
   proofExtraEvery = 0.4, --   (lane 83) a cycle over every building starts at most this often (seconds): each row read once a cycle
   proofExtraMs = 16,     --   (lane 83) the cycle's share of one tick (ms): a cycle is spread over as many ticks as it needs (l83r4a: 8 ms made cycles of 0.7-2.3 s)
+  proofExtraCatchUp = 0,    -- (lane 89, round 10) a cycle older than this (s) ends in the tick on a friend (l89u: a friend's cycle of 0.76 s): OFF by default after l89v / l89w (the friend's rounds slower there: longest round 1.2-2.9 s against 0.4-1.2 s in l89u; l89v's C read gap of 0.87 s); 0.25: on
+  proofSitesEvery = -1,  -- (lane 89, task 89 item 5) a site's rows (cs, bw, B, C) read again by the timing proof this often (0:
+                         --   every tick; -1: off; the session check sets 0 on the host): see proofSites
+  proofRegionsEvery = -1, -- (lane 89) the lord's own regions' rows read so too (the session check sets 0 on the host): proofRegions
+  proofNewFor = 1.0,     -- (lane 89, round 7) a new building's rows read in every tick for its first this many seconds while
+                         --   the sites' tick reads are on (the host's session check; 0: off): see Check.proofFresh
+  proofNewMax = 40,      --   ... at most this many new buildings at a time
+  proofUnitsEvery = 0,   -- (lane 89, task 89 item 5) the units per kind (section un) counted in one tick this often by the
+                         --   timing proof (0: off; the session check sets 0.25 on the host): see proofUnits
   proofStockEvery = 0.2, --   (lane 76, task 76g) the stock rows (a region's stock S, its supplies rw, every building's stock bs) are
                          --   read all at once, in one tick, this often, outside the rounds and their limit: a round took up to
                          --   0.99 s at speed 8 (session l76p), and a stock reading can be judged only with a read every 0.6 s
@@ -214,13 +236,14 @@ local function send(line)
 end
 
 -- a long list goes out over several lines, each under cfg.maxLine (a friend may be on a slow link)
-local function sendList(head, items, sep)
-  local buf, n = {}, #head
+local function sendList(head, items, sep, lead)
+  local function fresh() if lead then return { lead }, #head + #lead + #sep end; return {}, #head end
+  local buf, n = fresh(); local base = #buf
   for _, it in ipairs(items) do
-    if #buf > 0 and n + #sep + #it > W.cfg.maxLine then send(head .. table.concat(buf, sep)); buf = {}; n = #head end
+    if #buf > base and n + #sep + #it > W.cfg.maxLine then send(head .. table.concat(buf, sep)); buf, n = fresh() end
     buf[#buf + 1] = it; n = n + #it + #sep
   end
-  if #buf > 0 then send(head .. table.concat(buf, sep)) end
+  if #buf > base then send(head .. table.concat(buf, sep)) end
 end
 
 -- every write on the friend's world goes through here, so a dry run (W.dry = true) can show it without doing it
@@ -278,8 +301,18 @@ local function runJobs(budget)
     end
   end
   local onlyPrio = true
+  -- (lane 89, round 11; l89w s8: a rival's region line 3.3-3.5 s after the host's change (rw / rs zwei, day 375) and the
+  -- player's region's reserved good 337 3.25 s after it (s8 goods, R:hof 100337); the host's ticks 0.3 to 0.8 s apart
+  -- in that phase, "world: stall host" at nearly every tick) A REGION PASS IN ONE TICK. A region step (one region: its
+  -- goods, the extra and reserved lists, a rival's taxes, wait and trade lists) costs more than this budget, so a pass
+  -- of the owned regions, the rivals (every second pass) and the lord ran one step a tick: at 2 to 3 ticks a second, a
+  -- pass with the rivals took about 2.5 s and the rivals' lines came about every 3.5 s. Now the host's region job at the
+  -- head of the queue runs to its end in that tick (the others keep the budget and their turn: W.yieldTo; a friend's
+  -- region job, which writes the totals a region a step, is as before). The frame cost is not an acceptance item (the
+  -- owner, 2026-11-15). Off: Coop.world.cfg.regionWhole = false (one step a tick, as before).
   while #W.jobs > 0 do
-    if budget and (os.clock() - t0 >= budget or n >= W.cfg.maxSteps) then break end
+    local whole = W.cfg.regionWhole ~= false and W.jobs[1].name == "hostRegions"
+    if budget and ((os.clock() - t0 >= budget and not whole) or n >= W.cfg.maxSteps) then break end
     if not budget and n >= 1000000 then log("flush stopped after %d steps", n); break end
     local j = W.jobs[1]; local s0 = os.clock()
     if not j.prio then onlyPrio = false end
@@ -300,6 +333,29 @@ local function runJobs(budget)
   local ms = (os.clock() - t0) * 1000
   if budget and ms > (W.maxTickMs or 0) then W.maxTickMs = ms end
 end
+-- (lane 89, round 14: the lead's FSKIP follow-up) THE DAY'S FINGERPRINT JOB HAS ITS OWN WORK PER TICK. In the queue's
+-- 1.5 ms a tick, behind the building scans (hostBld every 2 s, hostFire, the index), the host's job took 3.1 s (median)
+-- to 8.6 s at speed 8 (l89ab, from its W D to its W F line), a day is 5.2 s: 17 of 160 days the next day's job was
+-- refused (W FSKIP; l89z 27, l89y 46), the friend's own 12 (l89ab, l89ac), and a fingerprint read late in its day
+-- compares values read seconds apart on the two copies. Now the job named "fp" also runs up to cfg.fpMs ms in every
+-- tick after the queue's turn, wherever it stands in the queue: its first step comes in the tick of its day change and
+-- the whole job ends within about a second at speed 8. Off: Coop.world.cfg.fpMs = 0.
+local function runFpOwn(ms)
+  if not ms or ms <= 0 then return end
+  local j; for _, x in ipairs(W.jobs) do if x.name == "fp" then j = x; break end end
+  if not j then return end
+  local t0 = os.clock(); local n = 0
+  while os.clock() - t0 < ms / 1000 and n < (W.cfg.maxSteps or 200) do
+    local ok, done = pcall(j.step, j.st); n = n + 1
+    if not ok or done then
+      if not ok then bump("w_err"); W.lastErr = "fp: " .. tostring(done); log("job fp failed: %s", tostring(done)) end
+      for i = 1, #W.jobs do if W.jobs[i] == j then table.remove(W.jobs, i); break end end
+      break
+    end
+  end
+  bump("w_fpOwnSteps", n)
+end
+W.runFpOwn = runFpOwn; W.runJobsT = runJobs; W.addJobT = addJob   -- (lane 89, round 14: the desk test t_fpown.lua)
 
 -- (lane 86, 2026-11-21) THE BUILDING LIST WALKED OVER SEVERAL TICKS. The jobs below read eng.buildingArr by index, one
 -- entry a step. When an entry leaves the list at a place a walk has passed (a demolish, a pile cleared, a collapse), the
@@ -459,6 +515,7 @@ local function fresh(S)
   W.jobs = {}; W.ridx = nil; W.bidx = nil; W.goods = nil; W.tradeSetF = nil; W.owned = nil; W.day = nil; W.ev = nil; W.merch = nil; W.fires = {}; W.pref = nil; W.ruins = nil; W.rv = nil; W.rivalsOut = nil
   W.sent = { reg = {}, bld = {}, lord = {} }; W.pend = {}      -- host: everything is sent again after a load (a keyframe)
   W.fp = { mine = {}, host = {} }; W.miss = 0; W.missT = nil; W.aheadT = nil; W.clockMiss = 0
+  W.fpMineT = {}; W.fpSkipHost = {}; W.fpSkipMine = {}; W.pausedT = nil      -- (lane 89, round 13: see W.fpSkip below)
   -- (lane 86) the 3 s verdicts and their waits are of this world's days: a load can bring the same day numbers again
   W.fpVerdict = nil; W.fpWaitT = nil; W.fpWaiting = nil          -- (lane 82: every part's verdicts, one table)
   W.t = { poll = 0, stock = 0, key = os.clock(), bld = 0, bkey = os.clock(), hold = 0, fire = 0, fstock = 0, fbld = 0 }
@@ -1365,8 +1422,11 @@ local function wideBuilding(P, b, only, place)
       pcall(function() st = wFmt(mc:GetMaintenanceStatus()) end)
       pcall(function() sl = wFmt(mc:GetSliderValue()) end)
       pcall(function() nd = wFmt(mc:DoesBuildingNeedMaintaining()) end)
-      local M = rawget(C, "maint"); local trk = (M and M.trkOf) and M.trkOf(k) or "-"
-      P.mt[k] = st .. "|" .. sl .. "|" .. nd .. "|" .. trk
+      -- (lane 89, round 21) the building goes with the key: trackers the maintenance module has not read yet are read
+      -- now; nil = not read and not readable in this tick: the row is left out, never sampled as "-" (l89as day 326)
+      local M = rawget(C, "maint"); local trk = "-"
+      if M and M.trkOf then trk = M.trkOf(k, b) end
+      if trk then P.mt[k] = st .. "|" .. sl .. "|" .. nd .. "|" .. trk end
     end
   end
   local X = rawget(C, "stats"); if (not only or only == "pt" or only == "ex") and X and X.wideBuilding then pcall(X.wideBuilding, P, b, k) end -- lane 72: sections pt, ex
@@ -1387,6 +1447,20 @@ local function wideNew(tag, day, done)
   return { tag = tag, day = day, done = done, P = P, phase = 1, i = 0, ri = 0, fi = 0, ms = 0, ticks = 0, t0 = os.clock() }
 end
 
+-- (lane 89, round 15, item 1: l89af day 361, pt 89@8993,-8138 timePct "unverified", the friend's own reads 0 and 606 ms)
+-- THE HOST'S PREVIEW OF A GROUP IS COMPLETE. A friend opens its watch of a row at its own sample's read when it knows
+-- then that the row differs from the host's (the host's preview W PRE of the row, its sample, or its last sample); a
+-- friend that read the row before the host's preview of it came opened the watch only when it came, and its own series
+-- of a row its rounds never read (pt, mt, bw, bx, hv, fd, rs, rr, uv, un) had nothing in between: there the host's
+-- sample read the building 240 ms after the friend's, its preview left 107 ms later (the next frame), the friend's
+-- watch loop read it at +606 ms (l89ad 29, l89ae 83, l89af 44 readings read first by the friend, the first gap of
+-- those sections' p90 0.5 to 0.75 s). So the host says when its sample has read a group (world, region, building,
+-- family, units) and every row of it has been previewed ("W PREEND <tag> <group> <time>", after the group's W PRE
+-- lines), and a friend's sample reads a group only after that line (see wideTick: cfg.preWait). Off on the host:
+-- Coop.world.cfg.preEnd = false (a friend then reads as before after its first wait, cfg.preWaitMax).
+local function hostGroupEnd(P, group)
+  if W.S and W.S.role == "host" and P.tag and W.cfg.preEnd ~= false then pcall(Check.groupEnd, P, group) end
+end
 -- one piece of work. Returns its weight (a building is 1), or nil when the sample is complete.
 local function wideStep(S, st)
   local P = st.P; local eng = S.eng
@@ -1394,15 +1468,16 @@ local function wideStep(S, st)
     local ok, e = pcall(wideWorld, P, S); if not ok then P.err = tostring(e) end
     st.regs = {}; local arr = eng.regions
     for i = 1, #arr do local r = un(arr[i]); if valid(r) then st.regs[#st.regs + 1] = r end end
+    hostGroupEnd(P, "world")                             -- (lane 89, round 15, item 1)
     st.phase = 2; return 1
   elseif st.phase == 2 then                              -- one region per step; then the buildings (part 4), then the families (part 3)
     st.ri = st.ri + 1; local r = st.regs[st.ri]
-    if not r then st.phase = 4; st.i = 0; return 0 end
+    if not r then hostGroupEnd(P, "region"); st.phase = 4; st.i = 0; return 0 end
     if valid(r) then local ok, e = pcall(wideRegion, P, r); if not ok then P.err = tostring(e) end end
     return 1
   elseif st.phase == 3 then                              -- four families per step (after the buildings: their keys are known by then)
     local r = st.regs[st.ri]
-    if not r then st.phase = 5; st.i = 0; return 0 end
+    if not r then hostGroupEnd(P, "family"); st.phase = 5; st.i = 0; return 0 end
     local n = 0
     local K = rawget(C, "walk")
     local ok, e = pcall(function()
@@ -1415,10 +1490,14 @@ local function wideStep(S, st)
       -- end (the same count): the sample then had the family that left and lacked the one that moved up. With
       -- Coop.walk (a family told by K.familyId) the region is read again when the family read last is not at its place
       -- or the count changed, three times at most; then it is read on as it is (as before) and the log line says so.
-      if st.fi == 0 then st.fcnt = cnt; st.ft = { fa = {}, fc = {}, keyOf = P.keyOf, tag = P.tag, times = P.times } end
+      -- (lane 64, task 64f) the region's read keeps its own times too, taken over with its rows when the region is done:
+      -- a family read before the list changed and gone in the reading again kept its time in the sample (as a building
+      -- did, see phase 4)
+      local function ftimes() if W.cfg.redoTimes == false then return P.times end; return {} end
+      if st.fi == 0 then st.fcnt = cnt; st.ft = { fa = {}, fc = {}, keyOf = P.keyOf, tag = P.tag, times = ftimes() } end
       if K then
         local fw = st.fw; if not fw then fw = {}; st.fw = fw end
-        local state = K.check(fw, fams, function() st.fi = 0; st.fcnt = cnt; st.ft = { fa = {}, fc = {}, keyOf = P.keyOf, tag = P.tag, times = P.times } end, "wideFam", true)
+        local state = K.check(fw, fams, function() st.fi = 0; st.fcnt = cnt; st.ft = { fa = {}, fc = {}, keyOf = P.keyOf, tag = P.tag, times = ftimes() } end, "wideFam", true)
         if state == "again" then st.fredo = st.ri; bump("w_wideRedo") end
         if fw.walkMoved then st.fmoved = true end
       end
@@ -1432,6 +1511,7 @@ local function wideStep(S, st)
         if not K and cnt ~= st.fcnt and st.fredo ~= st.ri then st.fredo = st.ri; st.fi = 0; bump("w_wideRedo"); return end
         for key, v in pairs(st.ft.fa) do P.fa[key] = v end
         for key, v in pairs(st.ft.fc) do P.fc[key] = v end
+        if st.ft.times ~= P.times then for key, v in pairs(st.ft.times) do P.times[key] = v end end
         if K then K.passEnd(st.fw) end
         st.ri = st.ri + 1; st.fi = 0
       end
@@ -1450,12 +1530,25 @@ local function wideStep(S, st)
       if st.redo <= 2 then
         for _, s in ipairs({ "bl", "bw", "bs", "hv", "an", "bd", "bx", "fd", "mt", "cs", "pt", "ex" }) do P[s] = {} end   -- (lane 67: mt; lane 71: cs; lane 72: pt, ex)
         P.keyOf = {}; P.dup = 0; st.i = 0; st.lastB = nil
+        -- (lane 64, task 64f) and the times the buildings were read at: a building read before the change and gone in
+        -- the reading again kept its time, so the sample said "absent" at a moment it had been read standing (session
+        -- l64e2, day 341: the hut the host demolished, read standing on the friend at 591.404 and named gone at that
+        -- time, 30 ms before the host's line of the demolish went out; the friend took it out 0.14 s later). A building
+        -- without a time is dated at the sample's end (rowTime), as any building a sample lacks.
+        if W.cfg.redoTimes ~= false then for key in pairs(P.times) do if key:sub(1, 9) == "building/" then P.times[key] = nil end end end
         return 0.5
       end
       P.unstable = true
     end
     st.i = st.i + 1
-    if st.i > #arr then st.phase = 3; st.ri = 1; st.fi = 0; return 0 end
+    if st.i > #arr then
+      -- (lane 89, task 89 item 5) the host: a building row of its last sample that this one did not read (the building
+      -- is gone) is previewed "not there" now, so a friend that still has it opens its watch at its own reading, not at
+      -- the comparison (l89a, l89b, l89c: the rival's 42@10000,6520, removed by an upgrade, 10 friend-side readings a run)
+      if W.S and W.S.role == "host" and P.tag and W.cfg.previewGone ~= false then pcall(Check.noteGone, P, "building") end
+      hostGroupEnd(P, "building")                        -- (lane 89, round 15, item 1: after the gone rows' previews)
+      st.phase = 3; st.ri = 1; st.fi = 0; return 0
+    end
     local raw = arr[st.i]; st.lastB = addr(raw)
     local b = un(raw)
     if valid(b) then local ok, e = pcall(wideBuilding, P, b, nil, st.i); if not ok then P.err = tostring(e); P.berr = (P.berr or 0) + 1 end end
@@ -1482,6 +1575,7 @@ local function wideStep(S, st)
   end
   for rk, c in pairs(P.unc) do P.un["role" .. rk] = string.format("%d", c) end
   Check.note(P, "units")
+  hostGroupEnd(P, "units")                               -- (lane 89, round 15, item 1)
   return nil
 end
 
@@ -1529,6 +1623,23 @@ local function wideStart(S, tag, day, done)
   -- the shorter of the last two days: ticks go on while the game is paused, so one day can look far longer than it is
   if tpd and D.tpdLast and D.tpdLast < tpd then tpd, D.tpdLast = D.tpdLast, tpd else D.tpdLast = tpd end
   D.tpd = tpd
+  -- (lane 89, round 9) NEVER A DAY LEFT OUT. l89t day 327: from 807.07 to about 814.4 both copies had frames of 0.27 to
+  -- 0.47 s one after another (a load on the whole PC); the pace, set from the ticks of the last two days, ran past the
+  -- day and the sample of day 327 was left out: the check had no comparison of that day (FAIL: a daily scan lost, an
+  -- unpaired host sample, a pending timed comparison). The running sample is finished now, in this tick (its remaining
+  -- reads at once, as wideSync does: a whole sample is about 50 ms), and the new one starts. Counted in w_wideLate
+  -- (W.wide's "late="). Off: Coop.world.cfg.wideLateFinish = false (left out, as before).
+  if D.run and W.cfg.wideLateFinish ~= false then
+    local st = D.run; local t1 = os.clock(); local steps = 0
+    local okF, eF = pcall(function() while steps < 100000 do local w = wideStep(S, st); if w == nil then break end; steps = steps + 1 end end)
+    st.ms = st.ms + (os.clock() - t1) * 1000; st.ticks = st.ticks + 1
+    D.wideLastMs = st.ms; D.run = nil
+    bump("w_wideLate")
+    log("wide %s: the sample %s was still being taken: finished now in one tick (%d steps, %.0f ms%s)", tostring(tag), tostring(st.tag), steps,
+      (os.clock() - t1) * 1000, okF and "" or (", a step failed: " .. tostring(eF)))
+    if okF then local ok, e = pcall(wideFinish, st); if not ok then bump("w_err"); log("wide %s failed: %s", tostring(st.tag), tostring(e)) end
+    else bump("w_err") end
+  end
   if D.run then bump("w_wideSkip"); log("wide %s: the sample %s is still being taken: this one is left out", tostring(tag), tostring(D.run.tag)); return false end
   D.run = wideNew(tag, day, done)
   local rate = W.cfg.wideWork
@@ -2025,10 +2136,11 @@ function Check.weatherWord(t, v)
     end
   end
 end
-local function watch(s, k, f, tag)
+local function watch(s, k, f, tag, at)
   local D = W.wd; local id = s .. "~" .. k .. "~" .. f; local w = D.watches[id]
   if not w then
     w = { s = s, k = k, f = f, host = {}, friend = {}, seen = {} }; D.watches[id] = w
+    if W.S and W.S.role == "friend" then D.freshW = D.freshW or {}; D.freshW[id] = true end   -- (lane 89, round 15: Check.tick)
     local name = (s == "wx" and k == "TIME" and f) or (s == "W" and weather[tonumber(k)])
     local col = name and weatherCol[name]
     if col then for _, word in ipairs(D.weatherWords or {}) do
@@ -2037,6 +2149,12 @@ local function watch(s, k, f, tag)
   end
   if tag and w.tag ~= tag then
     w.tag = tag; D.ask = D.ask or {}; D.ask[tag] = D.ask[tag] or {}; D.ask[tag][id] = true
+  end
+  -- (lane 89, task 89 item 5) the earliest reading the asks of a day are for: the host serves its kept reads from
+  -- 5 s before it (Check.proofServe), not all its kept 20 s (l89a: 57 % of the host's W OBS lines held reads over 4 s
+  -- older than their line, and every friend parsed them)
+  if tag and at and D.ask and D.ask[tag] and D.ask[tag][id] then
+    D.askAt = D.askAt or {}; local a = D.askAt[tag]; if not a or at < a then D.askAt[tag] = at end
   end
   -- A recurring fault needs the host's history from BEFORE the next day's
   -- sample as well. Let a watch expire when the following day stops naming it.
@@ -2049,7 +2167,7 @@ local function earlyPair(tag, s, k, hostRow, hereRow, ht, ft)
   local host = { sec = { [s] = { [k] = hostRow } } }
   local here = { sec = { [s] = { [k] = hereRow } } }
   for _, x in ipairs(wideCompareSec(WIDE_BY[s], host, here, k).items) do
-    local w = watch(s, k, x.f, tag)
+    local w = watch(s, k, x.f, tag, ft)
     record(w, "friend", ft, x.m); record(w, "host", ht, x.h)
   end
 end
@@ -2089,6 +2207,81 @@ function Check.note(P, group, k)
     end
   end
 end
+-- (lane 89) host: the rows of its last sent sample (D.sent) of a group's sections that this sample has not read, as
+-- "W PRE ... =!" (not there), in the tick its pass over that group ended
+function Check.noteGone(P, group)
+  local D = W.wd; local t = Check.clock(W.S); if not (P.tag and t) then return end
+  for _, s in ipairs(groups[group] or {}) do
+    local map, base = P[s], D.sent and D.sent[s]
+    if map and base then
+      for key in pairs(base) do
+        if map[key] == nil and groupOf(s, key) == group and not sampleTime(P.times, s, key) then
+          D.preview = D.preview or {}; local head = "W PRE " .. P.tag .. string.format(" %.3f ", t)
+          D.preview[head] = D.preview[head] or {}
+          D.preview[head][#D.preview[head] + 1] = s .. "~" .. key .. "=!"
+          bump("w_previewGone")
+        end
+      end
+    end
+  end
+end
+-- (lane 89, round 15, item 1) host: every row of a group is previewed (see hostGroupEnd): the mark goes out after the
+-- group's W PRE lines (Check.previewFlush sends the previews first)
+function Check.groupEnd(P, group)
+  local D = W.wd; local t = Check.clock(W.S); if not (P.tag and t) then return end
+  D.previewEnd = D.previewEnd or {}
+  D.previewEnd[#D.previewEnd + 1] = string.format("W PREEND %s %s %.3f", P.tag, group, t)
+  bump("w_preEnd")
+end
+-- the previews (W PRE) and then the group marks (W PREEND) made since the last flush. Check.tick sends them; the host's
+-- wideTick too at its end (lane 89, round 15: the rows its sample read in this tick go out in this tick, not with the
+-- next frame's Check.tick, a frame later: l89af day 361, read at 236.623 and sent at 236.730; Coop.world.cfg.previewNow
+-- = false: as before)
+function Check.previewFlush()
+  local D = W.wd
+  if D.preview then
+    for head, items in pairs(D.preview) do sendList(head, items, ";") end
+    D.preview = nil
+  end
+  if D.previewEnd then
+    for _, line in ipairs(D.previewEnd) do send(line) end
+    D.previewEnd = nil
+  end
+end
+-- (lane 89, round 10: lane 82's l82k1) A BUILDING NAME A SAMPLE LACKS, DATED WHERE ITS ABSENCE WAS SEEN. The sample
+-- reads the building list in order over many ticks; a building that changed its type in place (a rival's upgrade:
+-- 30@9240,7840 became 97@9240,7840) is read once, at its own place in the list, under the name it had then. Its new
+-- name is missing from the sample, and was dated at the sample's END (l82k1 day 322: read as 30@ at 204.217, the
+-- sample ended at 207.117; the friend's own 97@ reads before 207.117 dropped, its "absent" 3.97 s after the host's
+-- change: stale in seven sections). The absence was seen when the sample read that place under the other name: dated
+-- then. A building at the same place (whole units of the key, 1 off allowed) under another type, read by this
+-- sample: its read time; none (a building that is not there at all): the sample's end, as before. A copy really late
+-- still fails: its old name's row (there on it, gone on the host over 3 s before) and its new name's row (absent then,
+-- a value the host last had over 3 s before). Off: Coop.world.cfg.absentAtPlace = false (the sample's end, as before).
+local function placeTime(sample, s, k)
+  if W.cfg.absentAtPlace == false or groupOf(s, k) ~= "building" then return nil end
+  local t0, x0, y0 = tostring(k):match("^(%d+)@(-?%d+),(-?%d+)$")
+  if not t0 then return nil end
+  x0, y0 = tonumber(x0), tonumber(y0)
+  local idx = sample.placeIdx
+  if not idx then
+    idx = {}
+    for key, t in pairs(sample.times or {}) do
+      local bt, bx, by = key:match("^building/(%d+)@(-?%d+),(-?%d+)$")
+      if bt and type(t) == "number" then idx[#idx + 1] = { bt, tonumber(bx), tonumber(by), t } end
+    end
+    sample.placeIdx = idx
+  end
+  local best
+  for _, e in ipairs(idx) do
+    if e[1] ~= t0 and math.abs(e[2] - x0) <= 1 and math.abs(e[3] - y0) <= 1 and (not best or e[4] < best) then best = e[4] end
+  end
+  if best then bump("w_absentAtPlace") end
+  return best
+end
+local function rowTime(sample, s, k)
+  return sampleTime(sample.times, s, k) or placeTime(sample, s, k) or sample.finish
+end
 function Check.absent(sample)
   local D, tag = W.wd, tostring(sample.tag); local h = D.host[tag]
   for _, spec in ipairs(WIDE) do
@@ -2099,23 +2292,21 @@ function Check.absent(sample)
       local group = groupOf(s, k)
       if (group == "building" or group == "region" or group == "family") and not sampleTime(sample.times, s, k) then
         local x = early and early[k]
-        if h or not x then earlyPair(tag, s, k, base[k], nil, nil, sample.finish)
-        else earlyPair(tag, s, k, x.row, nil, x.t, sample.finish) end
+        local at = placeTime(sample, s, k) or sample.finish     -- (lane 89, round 10) see placeTime
+        if h or not x then earlyPair(tag, s, k, base[k], nil, nil, at)
+        else earlyPair(tag, s, k, x.row, nil, x.t, at) end
       end
     end
     for k in pairs(base) do absent(k) end
     for k in pairs(early or {}) do if not base[k] then absent(k) end end
   end
 end
-local function rowTime(sample, s, k)
-  return sampleTime(sample.times, s, k) or sample.finish
-end
 function Check.section(tag, s, items, sample, fp)
   if #items == 0 then return end
   local batch = { tag = tag, s = s, items = {}, due = os.clock(), fp = fp }
   for _, x in ipairs(items) do
     local at = x.at or (sample and rowTime(sample, s, x.k))
-    local w = watch(s, x.k, x.f, tostring(tag))
+    local w = watch(s, x.k, x.f, tostring(tag), at)
     record(w, "friend", at, x.m)
     Check.proofFill(w, at)
     -- (task 76e) taken before the host had 3 s of dated reads (see THE CHECK'S START at Check.proofTick)
@@ -2350,11 +2541,25 @@ local function proofSecs(Pr)
   end
   return Pr.secs
 end
+-- (lane 89, task 89 item 3) a section kept by its module's notes only (cfg.proofNoted, and not read by the extra pass):
+-- a row with no note in the kept reads has no dated value at all. The rounds never read it, so "not there at every
+-- kept round end" was a value made up: r29final and r29g2s, every pt reading proven "stale" (10 and 12) sat on such
+-- made-up reads (the host's row "0" for 2.5 to 3 s, then its first note 0.2 s before or after the friend's reading,
+-- the friend at the host's value 0.01 to 0.4 s after that note: clean delays); a friend's own series got the same
+-- zeros (proofFill). Such a row's kept reads are its notes only.
+local function notedOnly(Pr, s)
+  if not (Pr.noted and Pr.noted[s]) then return false end
+  for x in tostring(W.cfg.proofExtraSecs or ""):gmatch("%l+") do if x == s and (tonumber(W.cfg.proofExtraEvery) or 0) > 0 then return false end end
+  return true
+end
 local function proofPut(Pr, key, row, t)
   local h = Pr.hist[key]
   if not h then
     h = { t = {}, v = {}, i = 1, n = 0 }; Pr.hist[key] = h
-    for _, e in ipairs(Pr.ends) do h.n = h.n + 1; h.t[h.n] = e; h.v[h.n] = false end      -- not there in the rounds before
+    local s = key:match("^(%l+)~")
+    if not (s and W.cfg.proofNotedFix ~= false and notedOnly(Pr, s)) then
+      for _, e in ipairs(Pr.ends) do h.n = h.n + 1; h.t[h.n] = e; h.v[h.n] = false end    -- not there in the rounds before
+    end
   elseif h.n >= h.i then
     local gap = t - h.t[h.n]
     if gap > Pr.stat.maxGap then Pr.stat.maxGap = gap end
@@ -2369,6 +2574,19 @@ local function proofKey(b)
   local ok, k = pcall(W.bkey, b)
   if not ok or type(k) ~= "string" or k:match("^0@") or k:match("@0,0$") then return nil end
   return k
+end
+-- (lane 89, task 89 item 5) the sites read in every tick (proofSites): on when cfg.proofSitesEvery >= 0 (the host's
+-- session check), at most cfg.proofSitesMax of them (40)
+local function sitesOn() return (tonumber(W.cfg.proofSitesEvery) or -1) >= 0 end
+local function siteAdd(Pr, k, b, mineToo)
+  Pr.sites = Pr.sites or {}
+  local x = Pr.sites[k]
+  if not x then
+    local n = 0; for _ in pairs(Pr.sites) do n = n + 1 end
+    if n >= (tonumber(W.cfg.proofSitesMax) or 40) then return end
+    x = {}; Pr.sites[k] = x
+  end
+  x.b = b; if mineToo then x.mine = true end
 end
 -- (lane 86) what the proof's building phase gathered, cleared when the list moved and it starts again (walkNext)
 local function proofReset(J) J.keyOf = {}; J.own = {}; J.seen = {}; J.dup = 0 end
@@ -2448,11 +2666,13 @@ local function proofStep(S, J, Pr, t)
   for _, s in ipairs(secs.building) do
     local P = { dup = 0, keyOf = J.keyOf, own = J.own, bl = {} }; P[s] = {}
     if pcall(wideBuilding, P, b, s) then proofPut(Pr, s .. "~" .. k, P[s][base], t) else proofPut(Pr, s .. "~" .. k, "?", t) end
+    -- (lane 89, task 89 item 5) a site (any lord's, not built yet): its bar read again in every tick (proofSites)
+    if s == "cs" and k == base and sitesOn() then local okS, built = pcall(gBuilt, b); if okS and built == false then siteAdd(Pr, k, b, false) end end
   end
   -- the fingerprint's building rows (as fpBuilding makes them): the lord's own buildings, not a pile (type 88)
   local okD, dump = pcall(function() return b:GetType() == 88 end)
   if okD and not dump and mine(b.ownerPawn) then
-    local okB, brow, crow = pcall(function()
+    local okB, brow, crow, bbuilt = pcall(function()
       local built = b:IsConstructed()
       local row = table.concat({ built and 1 or 0, b.lv, b:getNumActiveWorkerFamilies(), b:getNumResidingFamilies(), b.onFire and 1 or 0, b.sleep and 1 or 0 }, "|")
       local inventory
@@ -2460,12 +2680,233 @@ local function proofStep(S, J, Pr, t)
         local g = {}; for g2, a in pairs(invOf(b)) do g[#g + 1] = g2 .. ":" .. a end
         table.sort(g); inventory = table.concat(g, ","); if inventory == "" then inventory = "0" end
       end
-      return row, inventory
+      return row, inventory, built
     end)
     proofPut(Pr, "B~" .. k, okB and brow or "?", t)
     if okB and crow then proofPut(Pr, "C~" .. k, crow, t) elseif not okB then proofPut(Pr, "C~" .. k, "?", t) end
+    -- (lane 89, task 89 item 5) a site of the lord's: its B and C rows read again in every tick too (proofSites)
+    if okB and bbuilt == false and k == base and sitesOn() then siteAdd(Pr, k, b, true) end
   end
   return false
+end
+-- (lane 89, task 89 item 5) THE SITES' ROWS IN EVERY TICK (host, cfg.proofSitesEvery >= 0; the session check sets 0):
+-- a site's bar (cs progress) moves a tenth at a time and its finish (B built, C gone) comes in one frame, and the rounds
+-- read them 0.2 to 0.5 s apart: in l89c a friend's 0.5 lay between the host's reads of 0.4 and 0.6 0.38 s apart, and
+-- the saw pit's finish 75 ms from the host's read; both stayed at the read resolution (a value the host may have held
+-- between two reads, or a poll limit). A site the rounds found is read again in every tick until it is finished or
+-- gone, as the bodies' row is; a row that changed goes into the kept reads at that tick and to the watches open on it
+-- (an unchanged one does not: the rounds' reads stand for it, and the kept reads and the W R replies stay short).
+-- (lane 89, after l89d) also a site's bw row (its construction goods and builders: l89d day 335, the saw pit's
+-- constructionGoods with the extra cycle's reads 0.61 s apart), and every row read into the kept reads at least every
+-- cfg.proofSitesBeat s (0.25) while unchanged, so the reads of a site are never far apart (only a change is told to
+-- the watches)
+local SITE_ROWS = { "cs", "bw", "bl", "B", "C" }   -- (lane 89, after l89e: bl too, its built flag: day 302, a poll limit of 103 ms)
+local function siteTell(S, Pr, s, k, row, t)
+  local key = s .. "~" .. k; local h = Pr.hist[key]; row = row or false
+  if h and h.n >= h.i and h.t[h.n] > t then return false end                      -- out of order
+  local same = h and h.n >= h.i and h.v[h.n] == row
+  if same and t - h.t[h.n] < (tonumber(W.cfg.proofSitesBeat) or 0.25) then return false end
+  local xh = h and h.extra; proofPut(Pr, key, row, t); if xh then Pr.hist[key].extra = true end
+  if not same then W.proofTell(S, s, k, row, t) end
+  return not same
+end
+local function proofSites(S, Pr, t, tcs)
+  local own, n = {}, 0
+  for k, x in pairs(Pr.sites) do
+    local b = x.b
+    if not valid(b) then                                         -- taken out: its rows are not there from this read on
+      for _, s in ipairs(SITE_ROWS) do local h = Pr.hist[s .. "~" .. k]; if h and h.n >= h.i and h.v[h.n] ~= false then siteTell(S, Pr, s, k, false, t) end end
+      Pr.sites[k] = nil
+    elseif proofKey(b) ~= k then Pr.sites[k] = nil               -- another key now: the rounds read it
+    else
+      local okC, built = pcall(gBuilt, b)
+      if Pr.secOn and Pr.secOn.cs then
+        local P = { dup = 0, keyOf = {}, own = own, bl = {}, cs = {} }
+        if pcall(wideBuilding, P, b, "cs") and siteTell(S, Pr, "cs", k, P.cs[k], tcs or t) then n = n + 1 end
+      end
+      if Pr.secOn and Pr.secOn.bw then
+        local P = { dup = 0, keyOf = {}, own = own, bl = {}, bw = {} }
+        if pcall(wideBuilding, P, b, "bw") and siteTell(S, Pr, "bw", k, P.bw[k], t) then n = n + 1 end
+      end
+      if Pr.secOn and Pr.secOn.bl then
+        local P = { dup = 0, keyOf = {}, own = own, bl = {} }
+        if pcall(wideBuilding, P, b, "bl") and siteTell(S, Pr, "bl", k, P.bl[k], t) then n = n + 1 end
+      end
+      if x.mine then
+        local okB, brow, crow = pcall(function()
+          local row = table.concat({ b:IsConstructed() and 1 or 0, b.lv, b:getNumActiveWorkerFamilies(), b:getNumResidingFamilies(), b.onFire and 1 or 0, b.sleep and 1 or 0 }, "|")
+          local inventory
+          if W.on.bstock and not b:IsConstructed() and not b.isBeingUpgraded then
+            local g = {}; for g2, a in pairs(invOf(b)) do g[#g + 1] = g2 .. ":" .. a end
+            table.sort(g); inventory = table.concat(g, ","); if inventory == "" then inventory = "0" end
+          end
+          return row, inventory
+        end)
+        if okB then
+          if siteTell(S, Pr, "B", k, brow, t) then n = n + 1 end
+          if crow then if siteTell(S, Pr, "C", k, crow, t) then n = n + 1 end
+          elseif okC and built and Pr.hist["C~" .. k] then if siteTell(S, Pr, "C", k, false, t) then n = n + 1 end end   -- finished: no site's goods any more
+        end
+      end
+      if okC and built then Pr.sites[k] = nil end                -- finished, dated in this read: the rounds again
+    end
+  end
+  return n
+end
+-- (lane 89, after l89d) THE LORD'S REGIONS' ROWS IN EVERY TICK (host, cfg.proofRegionsEvery >= 0; the session check
+-- sets 0): the rounds read one region a step, a region's rows 0.25 to 0.5 s apart, and a friend's value 32 ms before the
+-- host's next read showed it was a poll limit (l89d day 357: hof problems). The sections of the rounds' regions for the
+-- lord's own regions (a few), a change dated at its tick and told to the watches, an unchanged row kept at least every
+-- cfg.proofSitesBeat s; rp keeps its own rule (the bodies' row)
+-- (lane 89, round 3, item 7) ON BOTH COPIES: a friend's own series of a reading begins with its own kept reads
+-- (Check.proofFill: its watch opens only at its comparison, 3-4 s after the reading), and those were its rounds',
+-- one region a step: at speed 8 with the friend at about 300 frames a minute, 0.6-0.8 s apart (l89g day 401, ap hof
+-- problems: the friend's reads at 0, 0.33, 0.95, 1.77, 2.58, 3.40 s, then its watch's every 0.2 s). The fingerprint's
+-- R row of the lord's regions too (l89g day 425, R hof:1: 1.27 s apart).
+local function proofRegions(S, Pr, t)
+  local secs = proofSecs(Pr); local n = 0
+  local regs = S.eng.regions
+  local Rw = {}
+  for i = 1, #regs do
+    local r = un(regs[i])
+    -- (lane 89, round 6) every lord's town, not the lord's alone (cfg.proofRegionsAll; l89m day 367, ap zwei problems:
+    -- the rival's region read by the rounds only, the host's reads 0.63 s apart in the reading's 3 s: unverified)
+    local lords = valid(r) and mine(r.ownerPawn)
+    local town = lords
+    if valid(r) and not town and W.cfg.proofRegionsAll ~= false then local oc = ownerCode(r.ownerPawn); town = oc ~= "-" and oc ~= "X" end
+    if town then
+      local okK, k = pcall(W.rkey, r)
+      if okK and k then
+        for _, s in ipairs(secs.region) do
+          if s ~= "rp" then
+            local P = { [s] = {} }
+            if pcall(wideRegion, P, r, s) and siteTell(S, Pr, s, k, P[s][k], t) then n = n + 1 end
+          end
+        end
+        if lords and W.cfg.proofRegionsFp ~= false then           -- (the fingerprint's R row: the lord's regions only)
+          -- (the R word as fpRegionWords makes it; its F and S words are not read here: S reads every good's stock)
+          local okW, rw = pcall(function() return string.format("%s:%d/%d/%d", k, r.regionalWealth, r.Approval, r.publicOrder) end)
+          Rw[#Rw + 1] = okW and rw or (k .. ":ERR")
+        end
+      end
+    end
+  end
+  if W.cfg.proofRegionsFp ~= false and not Rw.bad then
+    table.sort(Rw)
+    local row = #Rw > 0 and table.concat(Rw, "|") or "-"
+    local h = Pr.hist.R
+    if not (h and h.n >= h.i and (h.t[h.n] > t or (h.v[h.n] == row and t - h.t[h.n] < (tonumber(W.cfg.proofSitesBeat) or 0.25)))) then
+      local changed = not (h and h.n >= h.i and h.v[h.n] == row)
+      proofPut(Pr, "R", row, t); if changed then W.proofTell(S, "R", "R", row, t); n = n + 1 end
+    end
+  end
+  return n
+end
+-- (lane 89, round 7, item 3; the lead's rule of 2026-11-26) A NEW BUILDING'S ROWS IN EVERY TICK OF ITS FIRST SECOND
+-- (host, while the sites' tick reads are on: the session check). The extra pass reads a building's rows once a cycle
+-- (0.4 s) and the rounds one building a step, so the host's first read of a building its game made came 0.3 to 0.6 s
+-- after it came (l89l bd 30@10480,6660 day 415, l89n bd 119@10400,6880 day 314): a friend's first row, its derived
+-- lists still empty (roadDecals, additionalWorkPositions, snappedToRoad), could not be set beside the host's first
+-- moments. The stock pass that dates a building as it came (task 76e: in the tick the building list changed its
+-- length) names it here; its rows of every building section the check reads (the rounds' and the extra pass's; not
+-- the stock row bs, which that pass reads in every tick then, nor a section kept by its module's notes only) are read
+-- in that tick and in every tick for cfg.proofNewFor s (1.0): a change dated at its tick and told to the watches, an
+-- unchanged row kept at least every cfg.proofSitesBeat s. A site goes into the sites' tick reads at once. One line
+-- per building at the end of its first second says what the host's game held then (the bd row's changes by ms).
+function Check.freshAdd(S, Pr, k, b)
+  local span = tonumber(W.cfg.proofNewFor) or 1.0
+  if S.role ~= "host" or not sitesOn() or span <= 0 or not valid(b) then return end
+  Pr.fresh = Pr.fresh or {}
+  if not Pr.fresh[k] then
+    local n = 0; for _ in pairs(Pr.fresh) do n = n + 1 end
+    if n >= (tonumber(W.cfg.proofNewMax) or 40) then Pr.stat.freshFull = (Pr.stat.freshFull or 0) + 1; return end
+  end
+  Pr.fresh[k] = { b = b, untilC = os.clock() + span, reads = 0, changes = 0, tl = {} }
+  local okS, built = pcall(gBuilt, b)
+  if okS and built == false then
+    local okM, own = pcall(function() return mine(b.ownerPawn) and b:GetType() ~= 88 end)
+    siteAdd(Pr, k, b, okM and own or false)
+  end
+end
+-- one building row read now and put as the sites' tick reads put theirs (siteTell: a change dated and told, an unchanged
+-- row kept every cfg.proofSitesBeat s); an extra pass's row keeps that pass's own "not there" rules. -> changed, row
+function Check.rowTell(S, Pr, b, s, k, t, isExtra)
+  local P = { dup = 0, keyOf = {}, own = {}, bl = {} }; P[s] = {}
+  local ok = pcall(wideBuilding, P, b, s)
+  local key = s .. "~" .. k
+  local row = (ok and P[s][k]) or (not ok and "?") or false         -- a sparse row at its zero: "not there"
+  if row == false and not Pr.hist[key] then return false, row end
+  local changed = siteTell(S, Pr, s, k, row, t)
+  local h = Pr.hist[key]
+  if h and isExtra then h.extra = true; h.xc = Pr.xcyc; Pr.xrows = Pr.xrows or {}; Pr.xrows[key] = h end
+  return changed, row
+end
+-- is s read by the extra pass now (the session check names it)
+function Check.isExtra(s)
+  if (tonumber(W.cfg.proofExtraEvery) or 0) <= 0 then return false end
+  for x in tostring(W.cfg.proofExtraSecs or ""):gmatch("%l+") do if x == s then return true end end
+  return false
+end
+-- (lane 89, round 7, the check) THE STORAGES' CART LISTS IN THE TICK A CART COUNT CHANGED (host; the trees module calls
+-- this from its cart ticks, coop_x_trees.lua T.cartsTick): each building's cart list length (SMBuildingMaster.Carts)
+-- against its kept an row, and a building whose length differs read whole (its an row) and put now. l89o day 295, an
+-- 6@8740,8440 Carts: the host's reads 0.34 s apart (0 at -303 ms, 1 at +38 ms) around a friend's 1: a poll limit; a cart
+-- left at a storage is a new cart (the rr count) and an entry of the storage's list in the same frame.
+function W.proofCartsMoved()
+  if not W.cfg.proof then return 0 end
+  local S = W.S; local D = W.wd; local Pr = D and D.proof
+  if not (S and S.role == "host" and Pr and Pr.secOn and Pr.secOn.an) then return 0 end
+  local t = Check.clock(S); if not t then return 0 end
+  local arr = S.eng.buildingArr; local n, x = 0, Check.isExtra("an")
+  for i = 1, #arr do
+    local b = un(arr[i])
+    if valid(b) then
+      local ba = addr(b); local k = (Pr.keyOf and ba and Pr.keyOf[ba]) or proofKey(b)
+      if k and not k:find("#", 1, true) then
+        local okL, nc = pcall(gLen, b, "Carts")
+        if okL and type(nc) == "number" then
+          local h = Pr.hist["an~" .. k]; local kept = "0"
+          if h and h.n >= h.i then kept = fieldValue("an", "Carts", h.v[h.n] or nil) end
+          if tostring(nc) ~= kept and Check.rowTell(S, Pr, b, "an", k, t, x) then n = n + 1 end
+        end
+      end
+    end
+  end
+  Pr.cartsMoved = (Pr.cartsMoved or 0) + 1; Pr.cartsRows = (Pr.cartsRows or 0) + n
+  return n
+end
+function Check.proofFresh(S, Pr, t)
+  local list, extra = {}, {}
+  for _, s in ipairs(Pr.secs and Pr.secs.building or {}) do if not extra[s] then extra[s] = false; list[#list + 1] = s end end
+  if (tonumber(W.cfg.proofExtraEvery) or 0) > 0 then
+    for s in tostring(W.cfg.proofExtraSecs or ""):gmatch("%l+") do
+      if WIDE_BY[s] and proofGroup[s] == "building" and s ~= "bs" then
+        if extra[s] == nil then list[#list + 1] = s end
+        extra[s] = true
+      end
+    end
+  end
+  local n, now = 0, os.clock()
+  for k, x in pairs(Pr.fresh) do
+    local b = x.b
+    if not valid(b) or proofKey(b) ~= k then Pr.fresh[k] = nil          -- gone (the stock pass dates it) or another key now
+    else
+      x.reads = x.reads + 1; x.t0 = x.t0 or t
+      for _, s in ipairs(list) do
+        local changed, row = Check.rowTell(S, Pr, b, s, k, t, extra[s])
+        if changed then
+          n = n + 1; x.changes = x.changes + 1
+          if s == "bd" and #x.tl < 12 then x.tl[#x.tl + 1] = string.format("%d:%s", math.floor((t - x.t0) * 1000 + 0.5), tostring(row)) end
+        end
+      end
+      if now >= x.untilC then
+        Pr.fresh[k] = nil
+        Pr.stat.freshN = (Pr.stat.freshN or 0) + 1
+        log("proof new %s: came %.3f, %d tick reads in its first %.2f s, %d changes dated; bd %s", k, x.t0, x.reads, t - x.t0, x.changes, #x.tl > 0 and table.concat(x.tl, ";") or "-")
+      end
+    end
+  end
+  return n
 end
 local function proofEnd(Pr, t)
   local keep = W.cfg.proofKeep; local rows = 0
@@ -2557,6 +2998,8 @@ local function proofStock(S, Pr, t)
         Pr.stat.went = (Pr.stat.went or 0) + 1; Pr.went = (Pr.went or 0) + 1
       end
     end
+    -- (lane 89, round 7, item 3) a building that came: its rows in every tick of its first second (Check.proofFresh)
+    for _, x in ipairs(fresh) do if x.k == x.base then Check.freshAdd(S, Pr, x.k, x.b) end end
     if Pr.secOn.bl then
       for _, x in ipairs(fresh) do
         local P = { dup = 0, keyOf = keyOf, own = {}, bl = {} }
@@ -2618,29 +3061,65 @@ local function proofExtra(S, Pr, t, untilC)
           if row ~= nil or Pr.hist[key] then
             if not Pr.hist[key] then
               local h = { t = {}, v = {}, i = 1, n = 0 }; Pr.hist[key] = h
-              if Pr.xend then h.n = 1; h.t[1] = Pr.xend; h.v[1] = false end
+              -- (lane 89, task 89 item 5) "not there" at every kept cycle end, not only the one before: l89c, the rows of
+              -- a new rival site, a camp and a pile had one host read in the 3 s before a friend's first reading
+              if Pr.xends and W.cfg.proofNewRows ~= false then for _, e in ipairs(Pr.xends) do h.n = h.n + 1; h.t[h.n] = e; h.v[h.n] = false end
+              elseif Pr.xend then h.n = 1; h.t[1] = Pr.xend; h.v[1] = false end
             end
             proofPut(Pr, key, row, t); local h = Pr.hist[key]; h.extra = true; h.xc = Pr.xcyc; xrows[key] = h
           end
         end
       end
     end
-    if os.clock() >= untilC then break end
+    -- (lane 89, round 10: l89u day 382, pt 8@9328,7620 timePct "unverified": the friend's two reads of the row 0.76 s
+    -- apart, no stall: its cycle at 16 ms a tick took that long) on a FRIEND a cycle older than cfg.proofExtraCatchUp s
+    -- ends in this tick, so a row is read again within about 0.4 s (the cycles' start pace). Not on the host (its
+    -- cycles at 40 ms a tick took 0.25-0.45 s, l89o; one-tick cycles there delayed its stock pass, l83r3) unless
+    -- cfg.proofExtraCatchUpHost = true. cfg.proofExtraCatchUp = 0: as before.
+    local cu = tonumber(W.cfg.proofExtraCatchUp) or 0                  -- (off by default: see DEFAULT_CFG)
+    if S.role ~= "friend" and W.cfg.proofExtraCatchUpHost ~= true then cu = 0 end
+    if os.clock() >= untilC and not (cu > 0 and os.clock() - X.c0 >= cu) then break end
   end
   if X.i <= #X.list then return false end
+  -- (lane 89) a row no longer found: "not there" at EVERY cycle end while its reads are kept, as the stock pass does
+  -- (lane 76: "a series of 'not there' with holes cannot be judged"): l89d, a rival's demolished building 4@9500,7760
+  -- (day 305, 11 readings) and the lord's 86@8981,-8598 (day 341, 4) had one "not there" and then no host read in the
+  -- 3 s before a friend's reading. cfg.proofGoneRows = false: once, as before
+  local every = W.cfg.proofGoneRows ~= false
   for key, h in pairs(xrows) do
     if Pr.hist[key] ~= h then xrows[key] = nil
-    elseif h.xc ~= Pr.xcyc and h.n >= h.i and h.v[h.n] ~= false then h.n = h.n + 1; h.t[h.n] = t; h.v[h.n] = false end
+    elseif h.xc ~= Pr.xcyc and h.n >= h.i and (every or h.v[h.n] ~= false) and h.t[h.n] <= t then h.n = h.n + 1; h.t[h.n] = t; h.v[h.n] = false end
   end
   Pr.xend = t; Pr.x = nil
+  Pr.xends = Pr.xends or {}; Pr.xends[#Pr.xends + 1] = t                -- (lane 89) the kept cycle ends
+  while Pr.xends[1] and t - Pr.xends[1] > (W.cfg.proofKeep or 20) do table.remove(Pr.xends, 1) end
   return true, os.clock() - X.c0
 end
 function Check.proofTick(S)
   local Pr = proofState(); local c0 = os.clock(); local st = Pr.stat
   if Pr.lastC and c0 - Pr.lastC > 5 then Pr.firstT = nil; Pr.tellC = nil end
   Pr.lastC = c0
-  if S.role == "host" and Pr.firstT and c0 - (Pr.tellC or -1e9) >= 10 then
+  -- (lane 89, round 18) every cfg.proofTellEvery s (10): the session check sets 1 on the host, whose proof now runs before
+  -- the friend joins: the friend knows the proof's start within a second of its join, before it compares its first day
+  if S.role == "host" and Pr.firstT and c0 - (Pr.tellC or -1e9) >= (tonumber(W.cfg.proofTellEvery) or 10) then
     Pr.tellC = c0; send(string.format("W PROOF %.3f", Pr.firstT))
+  end
+  -- (lane 89) the sites' rows in every tick (host; see proofSites)
+  -- (lane 89, round 14, item 4: cs 307 of l89y, a friend's site bar 0.9 11 ms before the host's read of it) the BAR (cs)
+  -- dated at the host's frame start, as the units count (unAtFrame, see THE HOST'S FRAME): the state these reads see is
+  -- the frame's (the game does not move while the mod runs; the host's mod writes no site's bar), and the host's lines of the frame
+  -- go out early in it while this read comes late (139 ms of mod a frame at speed 8, l89z). Off: cfg.sitesAtFrame = false.
+  -- First in the tick: a read the rounds make of the same row later in this frame then comes after it (in order; the
+  -- same state), instead of the frame-start read being refused as out of order behind it.
+  if S.role == "host" and (tonumber(W.cfg.proofSitesEvery) or -1) >= 0 and Pr.sites and next(Pr.sites) and c0 - (Pr.sitesC or -1e9) >= (tonumber(W.cfg.proofSitesEvery) or 0) then
+    local tsi = Check.clock(S)
+    -- (the other rows, bw bl B C, at the read: the host's mod may change them in its tick, carrying out a friend's action)
+    local tcs = (W.cfg.sitesAtFrame ~= false and W.frameWall) or tsi
+    if tsi then
+      Pr.sitesC = c0; local s0 = os.clock(); local okS, eS = pcall(proofSites, S, Pr, tsi, tcs)
+      if not okS then st.err = tostring(eS); st.errs = (st.errs or 0) + 1 else st.sitesN = (st.sitesN or 0) + 1; st.sitesNew = (st.sitesNew or 0) + eS end
+      local mss = (os.clock() - s0) * 1000; st.sitesMs = (st.sitesMs or 0) + mss; if mss > (st.sitesMax or 0) then st.sitesMax = mss end
+    end
   end
   -- the stock rows first, and never cut short
   local every = tonumber(W.cfg.proofStockEvery) or 0
@@ -2650,8 +3129,60 @@ function Check.proofTick(S)
   local okN, nb = pcall(function() return #S.eng.buildingArr end)
   if okN and Pr.lastNB and nb ~= Pr.lastNB and W.cfg.proofDense ~= false then Pr.denseUntil = math.max(Pr.denseUntil or 0, c0 + 1.5) end
   if okN then Pr.lastNB = nb end
+  -- (lane 89, round 2, the check) the engine's list lengths (section en) dated in the tick the building list or the
+  -- unit list changed its length (host): the rounds and the fast world reads came 0.25 s apart (l89g day 330: a poll
+  -- limit of buildingArr). Off: cfg.proofEnOnChange = false
+  if S.role == "host" and okN and W.cfg.proofEnOnChange ~= false and Pr.secOn and Pr.secOn.en then
+    local okU, nu = pcall(function() return #S.eng.unitArr end)
+    if okU and (nb ~= Pr.enNB or nu ~= Pr.enNU) then
+      if Pr.enNB ~= nil then
+        local te = Check.clock(S)
+        local Pw = { en = {} }
+        if te and pcall(wideWorld, Pw, S, "en") then for k, row in pairs(Pw.en) do proofPut(Pr, "en~" .. k, row, te); W.proofTell(S, "en", k, row, te) end; st.enNow = (st.enNow or 0) + 1 end
+      end
+      Pr.enNB, Pr.enNU = nb, nu
+    end
+  end
   local dense = Pr.denseUntil ~= nil and c0 < Pr.denseUntil
   if dense then st.dense = (st.dense or 0) + 1; Pr.dense = (Pr.dense or 0) + 1 end
+  -- (lane 64, task 64f; a CHECK change) THE BODIES' ROW. A region's body count (rp ... corpses) changes in one frame
+  -- (a death, a body taken away), and the rounds read the region rows 0.25 to 0.35 s apart: a host value of a fight that
+  -- stood 0.13 to 0.25 s between two deaths (l64e2's line file: wald 1 -> 7, one body at a time) could fall between two
+  -- host reads, and a friend's reading of it was judged "never on the host" (l64e1, day 374: 6 between the host's 5 at
+  -- -110 ms and 7 at +239 ms). So for 1.5 s after the sum of this copy's body lists changed, every region's rp row is read
+  -- in every tick, on each copy. Off: Coop.world.cfg.proofBodies = false (the rounds alone, as before).
+  if W.cfg.proofBodies ~= false then
+    proofSecs(Pr)
+    if Pr.secOn and Pr.secOn.rp then
+      local okB, nb = pcall(function() local n = 0; local regs = S.eng.regions; for i = 1, #regs do local r = un(regs[i]); if valid(r) then n = n + #r.corpses end end; return n end)
+      if okB then
+        if Pr.lastBodies and nb ~= Pr.lastBodies then Pr.rpUntil = c0 + 1.5 end
+        Pr.lastBodies = nb
+      end
+      if Pr.rpUntil and c0 < Pr.rpUntil then
+        local tb = Check.clock(S)
+        if tb then
+          local regs = S.eng.regions
+          for i = 1, #regs do
+            local r = un(regs[i])
+            if valid(r) then
+              local okK, k = pcall(W.rkey, r)
+              if okK and k then
+                local P = { rp = {} }
+                if pcall(wideRegion, P, r, "rp") and P.rp[k] then
+                  proofPut(Pr, "rp~" .. k, P.rp[k], tb)
+                  -- and to the watches open now (session l64f3: the kept reads go to a friend only when its watch opens;
+                  -- after that the watch's own reads, every 0.18 s, missed a value the host had for one tick)
+                  W.proofTell(S, "rp", k, P.rp[k], tb)
+                else proofPut(Pr, "rp~" .. k, "?", tb) end
+              end
+            end
+          end
+          st.rpDense = (st.rpDense or 0) + 1
+        end
+      end
+    end
+  end
   if every > 0 and (dense or c0 - (Pr.stockC or -1e9) >= every) then
     local ts = Check.clock(S)
     if ts then
@@ -2664,6 +3195,16 @@ function Check.proofTick(S)
       local ms = (os.clock() - c0) * 1000
       st.stockN = (st.stockN or 0) + 1; st.stockMs = (st.stockMs or 0) + ms
       if ms > (st.stockMax or 0) then st.stockMax = ms end
+    end
+  end
+  -- (lane 89, round 7, item 3) a new building's rows in every tick of its first second (host; see Check.proofFresh),
+  -- right after the stock pass that dated it as it came
+  if S.role == "host" and Pr.fresh and next(Pr.fresh) then
+    local tf = Check.clock(S)
+    if tf then
+      local f0 = os.clock(); local okF, eF = pcall(Check.proofFresh, S, Pr, tf)
+      if not okF then st.err = tostring(eF); st.errs = (st.errs or 0) + 1 else st.freshR = (st.freshR or 0) + 1; st.freshNew = (st.freshNew or 0) + eF end
+      local msf = (os.clock() - f0) * 1000; st.freshMs = (st.freshMs or 0) + msf; if msf > (st.freshMax or 0) then st.freshMax = msf end
     end
   end
   -- (lane 83) a slice of the extra building sections' cycle (see proofExtra): after the stock pass, at most
@@ -2686,6 +3227,79 @@ function Check.proofTick(S)
       local msx = (os.clock() - x0) * 1000
       st.extraMs = (st.extraMs or 0) + msx
       if msx > (st.extraMax or 0) then st.extraMax = msx end
+    end
+  end
+  -- (lane 89, task 89 item 5) THE UNITS PER KIND (section un), counted in ONE tick every cfg.proofUnitsEvery s, as the
+  -- day sample counts them (wideStep phase 5): the rounds do not read the units group, so every un reading was
+  -- undecided (r29g2s 10, l89a 11: the host's reads 0.4 to 2.2 s apart, only from its watch). A kind gone since the
+  -- count before is dated "not there". Off unless the session check sets it (on the host only).
+  local ue = tonumber(W.cfg.proofUnitsEvery) or 0
+  -- (lane 89, round 2) and in the tick the unit list's length changed (a unit came or went: the count of its kind moved
+  -- in that frame; l89d, l89f: un poll limits of 51 ms with counts 0.1-0.25 s apart)
+  local unChanged = false
+  if ue > 0 and W.cfg.wideUnits and W.cfg.proofUnitsOnChange ~= false then
+    local okL, nl = pcall(function() return #S.eng.unitArr end)
+    if okL then unChanged = Pr.unitsLen ~= nil and nl ~= Pr.unitsLen; Pr.unitsLen = nl end
+  end
+  if ue > 0 and W.cfg.wideUnits and (unChanged or c0 - (Pr.unitsC or -1e9) >= ue) then
+    local tu = (S.role == "host" and W.cfg.unAtFrame ~= false and W.frameWall) or Check.clock(S)   -- (lane 89, round 13) see THE HOST'S FRAME
+    if tu then
+      Pr.unitsC = c0; Pr.secOn = Pr.secOn or {}; Pr.secOn.un = true
+      local okU, cnt = pcall(function()
+        local t = {}; local arr = S.eng.unitArr
+        for i = 1, #arr do
+          local u = arr[i]; local rk = "none"
+          if ptrOk(u) and valid(u) then local okR, role = pcall(gField, u, "currentUnitRole"); rk = okR and wFmt(role) or "?" end
+          t[rk] = (t[rk] or 0) + 1
+        end
+        return t
+      end)
+      if okU then
+        Pr.unKeys = Pr.unKeys or {}
+        local now = {}
+        for rk, n in pairs(cnt) do
+          local key = "un~role" .. rk; now[key] = true; Pr.unKeys[key] = true
+          -- a kind first counted now: "not there" at the count before only (not at every kept round end)
+          if not Pr.hist[key] then local h = { t = {}, v = {}, i = 1, n = 0 }; Pr.hist[key] = h; for _, e in ipairs(Pr.unitsTs or {}) do h.n = h.n + 1; h.t[h.n] = e; h.v[h.n] = false end end
+          proofPut(Pr, key, string.format("%d", n), tu); Pr.hist[key].extra = true
+        end
+        -- (lane 89) a kind gone: "not there" at every count while its reads are kept (l89d day 332: the livestock
+        -- merchants' kind 7 gone, one "not there", then no host read in the 3 s before a friend's reading)
+        for key in pairs(Pr.unKeys) do
+          if not now[key] then local h = Pr.hist[key]; if h and h.n >= h.i and (h.v[h.n] ~= false or W.cfg.proofGoneRows ~= false) and h.t[h.n] <= tu then proofPut(Pr, key, false, tu) end end
+        end
+        Pr.unitsT = tu; st.unitsN = (st.unitsN or 0) + 1
+        Pr.unitsTs = Pr.unitsTs or {}; Pr.unitsTs[#Pr.unitsTs + 1] = tu
+        while Pr.unitsTs[1] and tu - Pr.unitsTs[1] > (W.cfg.proofKeep or 20) do table.remove(Pr.unitsTs, 1) end
+      else st.err = tostring(cnt); st.errs = (st.errs or 0) + 1 end
+    end
+  end
+  -- (lane 89, round 6) THE MERCHANTS' ROW (M: free, livestock) ALSO IN THE TICK EITHER LIST'S LENGTH CHANGED, on both
+  -- copies while the regions' tick reads are on (the session check). l89m day 378: the host's livestock merchant went
+  -- between two of its rounds' reads 0.48 s apart and a friend's 0 came in between: a poll limit. Off:
+  -- cfg.proofMerchOnChange = false.
+  if (tonumber(W.cfg.proofRegionsEvery) or -1) >= 0 and W.cfg.proofMerchOnChange ~= false then
+    -- (and kept at least every cfg.proofSitesBeat s, as the sites' and regions' tick reads: lane 82's l82i1 day 365, M 2
+    -- unverified: the friend's own reads 0.7 s apart on a slow friend while its value was the host's)
+    local okM, mrow = pcall(function() return string.format("%d,%d", #S.eng.freeMerchants, #S.eng.livestockMerchants) end)
+    if okM then
+      local h = Pr.hist.M; local kept = h and h.n >= h.i
+      local changed = Pr.mRow ~= nil and mrow ~= Pr.mRow
+      local tm = (changed or kept) and Check.clock(S) or nil
+      if tm and not (kept and h.t[h.n] > tm) and (changed or tm - h.t[h.n] >= (tonumber(W.cfg.proofSitesBeat) or 0.25)) then
+        proofPut(Pr, "M", mrow, tm); st.merchN = (st.merchN or 0) + 1
+        if changed then W.proofTell(S, "M", "1", mrow, tm); W.proofTell(S, "M", "2", mrow, tm) end   -- (a watch of M names its field: 1 free, 2 livestock)
+      end
+      Pr.mRow = mrow
+    end
+  end
+  -- (lane 89) the lord's regions' rows in every tick (host; see proofRegions)
+  if (tonumber(W.cfg.proofRegionsEvery) or -1) >= 0 and c0 - (Pr.regsC or -1e9) >= (tonumber(W.cfg.proofRegionsEvery) or 0) then   -- (lane 89, round 3: both copies)
+    local tr = Check.clock(S)
+    if tr then
+      Pr.regsC = c0; local r0 = os.clock(); local okR, eR = pcall(proofRegions, S, Pr, tr)
+      if not okR then st.err = tostring(eR); st.errs = (st.errs or 0) + 1 else st.regsN = (st.regsN or 0) + 1; st.regsNew = (st.regsNew or 0) + eR end
+      local msr = (os.clock() - r0) * 1000; st.regsMs = (st.regsMs or 0) + msr; if msr > (st.regsMax or 0) then st.regsMax = msr end
     end
   end
   -- (the mod's ticks themselves: the longest wait between two, and how many over 0.3 s)
@@ -2732,6 +3346,9 @@ function Check.proofTick(S)
     log("proof parts (ms a second): world %.1f, regions %.1f, buildings %.1f, families %.1f", st.part[1] / (c0 - st.c0), st.part[2] / (c0 - st.c0), st.part[3] / (c0 - st.c0), st.part[4] / (c0 - st.c0))
     log("proof: %d rounds in %.0f s, %d rows, %d reads, %.2f ms a second, worst tick %.1f ms, longest round %.3f s, longest gap between two reads of a row %.3f s, gaps over 0.55 s %d, fields served %d%s",
       st.cycles, c0 - st.c0, st.rows, st.reads, st.ms / (c0 - st.c0), st.maxTick, st.maxCycle or 0, st.maxGap, st.gaps, st.ids, st.err and (", read errors " .. tostring(st.errs) .. " (" .. st.err .. ")") or "")
+    if (st.regsN or 0) > 0 then log("proof regions: %d tick reads in %.0f s, %d changes dated, %.2f ms a second, longest %.1f ms", st.regsN, c0 - st.c0, st.regsNew or 0, (st.regsMs or 0) / (c0 - st.c0), st.regsMax or 0) end
+    if (st.sitesN or 0) > 0 then local n = 0; for _ in pairs(Pr.sites or {}) do n = n + 1 end; log("proof sites: %d tick reads in %.0f s, %d changes dated, %.2f ms a second, longest %.1f ms, %d sites now", st.sitesN, c0 - st.c0, st.sitesNew or 0, (st.sitesMs or 0) / (c0 - st.c0), st.sitesMax or 0, n) end
+    if (st.freshR or 0) > 0 then log("proof new: %d buildings through their first second in %.0f s, %d tick reads, %d changes dated, %.2f ms a second, longest %.1f ms, not taken (full) %d", st.freshN or 0, c0 - st.c0, st.freshR, st.freshNew or 0, (st.freshMs or 0) / (c0 - st.c0), st.freshMax or 0, st.freshFull or 0) end
     if (st.extraN or 0) > 0 then log("proof extra (%s): %d cycles in %.0f s, %.2f ms a second, longest slice %.1f ms, longest cycle %.3f s", tostring(W.cfg.proofExtraSecs), st.extraN, c0 - st.c0, (st.extraMs or 0) / (c0 - st.c0), st.extraMax or 0, st.extraGap or 0) end
     log("proof stock: %d passes in %.0f s, %.2f ms a second, longest pass %.1f ms, longest wait between two passes %.3f s, waits over 0.55 s %d; the mod's ticks: longest wait %.3f s, waits over 0.3 s %d",
       st.stockN or 0, c0 - st.c0, (st.stockMs or 0) / (c0 - st.c0), st.stockMax or 0, st.stockGap or 0, st.stockLate or 0, st.tickGap or 0, st.tickLate or 0)
@@ -2757,7 +3374,9 @@ local function proofReads(Pr, s, k, f, add)
   local row = WIDE_BY[s] or s == "B" or s == "C" or s == "O"
   local h = Pr.hist[row and (s .. "~" .. k) or s]
   if h then for i = h.i, h.n do add(h.t[i], proofValue(s, k, f, h.v[i])) end
-  elseif row then for _, e in ipairs(Pr.ends) do add(e, proofValue(s, k, f, false)) end end   -- never there in the kept rounds
+  elseif row and not (WIDE_BY[s] and W.cfg.proofNotedFix ~= false and notedOnly(Pr, s)) then   -- (lane 89: a noted-only row: no reads)
+    for _, e in ipairs(Pr.ends) do add(e, proofValue(s, k, f, false)) end   -- never there in the kept rounds
+  end
 end
 -- friend: this copy's own kept reads of a field since its day sample read it (at). The friend opens its watch of a
 -- field only when the day's comparison is made, up to seconds after the sample read the row; without these its own
@@ -2770,14 +3389,14 @@ function Check.proofFill(w, at)
   proofReads(Pr, w.s, w.k, w.f, function(t, v) if t > at and v ~= nil then record(w, "friend", t, v) end end)
 end
 -- host: the kept reads of a field a friend has just named go into the reply (history[<read time>] = { "<id>=<value>" })
-function Check.proofServe(id, s, k, f, history)
+function Check.proofServe(id, s, k, f, history, from)
   if not W.cfg.proof then return 0 end
   local Pr = proofState(); local wide = WIDE_BY[s]
   if wide and not (Pr.secOn and Pr.secOn[s]) then return 0 end
   if f == "*" and not wide then return 0 end
   local after = Pr.served[id] or -1; local last = after; local n = 0
   proofReads(Pr, s, k, f, function(t, v)
-    if t > after and v ~= nil then
+    if t > after and v ~= nil and not (from and t < from) then
       history[t] = history[t] or {}; history[t][#history[t] + 1] = id .. "=" .. tostring(v); n = n + 1
       if t > last then last = t end
     end
@@ -2828,21 +3447,35 @@ end
 -- rounds every 0.2 s missed values a harvest held for less than that: r27m83 "never had" 194 between the host's
 -- reads 196 and 192), and on a friend when it has written the host's change. A sparse section's row that is
 -- the default is "not there" (false), as the rounds keep it.
+-- (lane 89, round 13) why a note was not made, counted per reason (W.noteMiss; W.proofStat prints them): l89z day 413,
+-- the host's F B lines gave good 257 of 89@9113,-8105 at 374.989 and took it at 376.473, and no dated read of the host
+-- holds that value (its reads 370.922, then 376.449): the friend's 2 / 1 there were judged without the host's.
+local function noteMiss(s, why) W.noteMiss = W.noteMiss or {}; local k = tostring(s) .. ":" .. why; W.noteMiss[k] = (W.noteMiss[k] or 0) + 1; return false end
 function W.proofNote(b, fromSnap, s)
   if not W.cfg.proof then return false end
   s = s or "bs"
   local S = W.S; local D = W.wd; local Pr = D and D.proof
-  if not (S and Pr and Pr.secOn and Pr.secOn[s] and WIDE_BY[s] and valid(b)) then return false end
-  local t = Check.clock(S); if not t then return false end
-  local base = proofKey(b); if not base then return false end
+  -- (lane 89, round 16: lane 82's l82s2 day 293, bd 3@8628,6665 distributedGoods "unverified") A MODULE'S NOTE BEFORE THE
+  -- CHECK'S EXTRA PASS. The host's bd rows were dated by the extra pass alone, which the check switches on after the
+  -- session's first day sample; until then the facts module's notes of the house's market goods were refused (bd:secOff
+  -- 5) and the host's change 3 -> 4 lay in 4.1 s without a dated value while the friend showed 4. Now a note of a
+  -- building or world section that is not on yet switches it on as a noted section (its rows' dated values are their
+  -- notes only, notedOnly; the extra pass takes it over when it starts). Off: Coop.world.cfg.proofNoteOn = false.
+  if S and Pr and Pr.secOn and not Pr.secOn[s] and WIDE_BY[s] and (proofGroup[s] == "building" or proofGroup[s] == "world") and W.cfg.proofNoteOn ~= false then
+    Pr.secOn[s] = true; Pr.noted = Pr.noted or {}; Pr.noted[s] = true; bump("w_proofNoteOn")
+  end
+  if not (S and Pr and Pr.secOn and Pr.secOn[s] and WIDE_BY[s] and valid(b)) then return noteMiss(s, (not Pr) and "noProof" or (not (Pr.secOn and Pr.secOn[s])) and "secOff" or "other") end
+  local t = Check.clock(S); if not t then return noteMiss(s, "noClock") end
+  local base = proofKey(b); if not base then return noteMiss(s, "noKey") end
   local ba = addr(b)
   local k = Pr.keyOf and ba and Pr.keyOf[ba] or base            -- the name the last round gave it (two buildings on one spot)
   local h = Pr.hist[s .. "~" .. k]
-  if h and h.n >= h.i and h.t[h.n] > t then return false end   -- never out of order
+  if h and h.n >= h.i and h.t[h.n] > t then return noteMiss(s, "order") end   -- never out of order
   local P = { dup = 0, keyOf = {}, own = {}, bl = {} }; P[s] = {}
-  if not pcall(wideBuilding, P, b, s) then return false end
+  if not pcall(wideBuilding, P, b, s) then return noteMiss(s, "readErr") end
   local row = P[s][base]
-  if row == nil then if WIDE_BY[s].sparse then row = false else return false end end
+  if row == nil then if WIDE_BY[s].sparse then row = false else return noteMiss(s, "noRow") end end
+  if k ~= base then noteMiss(s, "renamed(made)") end
   proofPut(Pr, s .. "~" .. k, row, t)
   local hn = Pr.hist[s .. "~" .. k]; if s == "bs" and (tonumber(W.cfg.proofStockEvery) or 0) > 0 then hn.stock = true; hn.sc = Pr.scyc end
   if Pr.noted and Pr.noted[s] then hn.noted = true end
@@ -2877,6 +3510,29 @@ function W.proofNote(b, fromSnap, s)
   end
   return true
 end
+-- (lane 89, round 7, the check) A FAMILY'S ROW (fa) DATED AT THE HOST'S SEND of a building's worker list that names its
+-- move: the facts module calls this for every family that left or joined a list it sends (a friend's town module moves
+-- the family when that line comes). The rounds read eight families a step, a family's row 0.3 s apart (l89n day 305,
+-- zwei:F6 and F20 assignedTo: the host's reads -279 and +60 ms around a friend's new workplace from that line: poll
+-- limits). r: the family's region; fid: its place in the region's list from 0 (the game's family id).
+function W.proofNoteFam(r, fid)
+  if not W.cfg.proof then return false end
+  local S = W.S; local D = W.wd; local Pr = D and D.proof
+  if not (S and Pr and Pr.secOn and Pr.secOn.fa and valid(r) and type(fid) == "number") then return false end
+  local t = Check.clock(S); if not t then return false end
+  local okK, k = pcall(W.rkey, r); if not (okK and k) then return false end
+  local fams = r.workerFamilies; local i = math.floor(fid) + 1
+  if i < 1 or i > #fams then return false end                     -- never past the list's end
+  local key = k .. ":F" .. i
+  local P = { fa = {}, fc = {}, keyOf = Pr.keyOf or {} }
+  if not pcall(wideFamily, P, k, fams[i], i) or P.fa[key] == nil then return false end
+  local hk = "fa~" .. key; local h = Pr.hist[hk]
+  if h and h.n >= h.i and h.t[h.n] > t then return false end       -- never out of order
+  proofPut(Pr, hk, P.fa[key], t)
+  Pr.famNotes = (Pr.famNotes or 0) + 1
+  W.proofTell(S, "fa", key, P.fa[key], t)
+  return true
+end
 -- (task 76g) A building that is gone, dated at the moment this copy knows it: the facts module calls this on the host
 -- in the tick it tells a pile "gone", and on a friend in the tick it removes the pile. Session l76p, day 349: the
 -- friend removed its pile 0.41 s after the sample on the host's word, the host's next read that found it gone came
@@ -2903,7 +3559,21 @@ end
 -- away within half a second was never in the host's dated reads (one a round; l7b: the read 0.16 s after the
 -- announcement said 0), so every friend reading of it was "never had". Open watches of an army are told at once
 -- (as W.proofTell does for a row). why: a few words for the log (N and G only; a death is not logged).
+-- (lane 89, round 13; l89aa day 365, Q A1) ON A FRIEND THE NOTE IS TAKEN ONCE, AT THE WORLD MODULE'S TICK. The host
+-- announced three squads of a rival lord in one tick (0 -> 108); the friend made them one by one from those lines in
+-- ONE of its ticks and noted after each: 36 at +323 ms, 72 at +334, 108 at +354, two counts no frame of the friend ever
+-- drew (its screen is drawn between ticks) and the host never had. A friend's note now waits for the world module's
+-- tick of that frame (after the host's lines of the frame were handled): one note, the count as drawn. The host notes
+-- at once (its game made the squads; every note reads the whole count). Off: Coop.world.cfg.qOnce = false.
 function W.proofQ(why)
+  if not W.cfg.proof then return false end
+  local S = W.S
+  if S and S.role == "friend" and W.cfg.qOnce ~= false then
+    W.qDue = W.qDue and (W.qDue .. "+" .. tostring(why)) or tostring(why); return true
+  end
+  return W.proofQNow(why)
+end
+function W.proofQNow(why)
   if not W.cfg.proof then return false end
   local S = W.S; local D = W.wd; local Pr = D and D.proof
   if not (S and Pr) then return false end
@@ -2937,6 +3607,7 @@ function W.proofStat()
     .. string.format("; stock passes: longest wait %.3f s, waits over 0.55 s %d; ticks: longest wait %.3f s, waits over 0.3 s %d; gone notes %d",
       math.max(Pr.stockGap or 0, st.stockGap or 0), (Pr.stockLate or 0) + (st.stockLate or 0), math.max(Pr.tickGap or 0, st.tickGap or 0), (Pr.tickLate or 0) + (st.tickLate or 0), Pr.gone or 0)
     .. string.format("; dense ticks %d, buildings dated as they came %d, as they went %d", Pr.dense or 0, Pr.came or 0, Pr.went or 0)
+    .. (function() local t = {}; for k, v in pairs(W.noteMiss or {}) do t[#t + 1] = k .. "=" .. v end; table.sort(t); return "; notes not made (round 13): " .. (#t > 0 and table.concat(t, " ") or "none") .. (W.noteErr and ("; last note error: " .. W.noteErr:sub(1, 160)) or "") end)()
 end
 -- (task 76e) the stock pass in every tick for <seconds> (see DENSE PASSES at Check.proofTick): coop_town.lua calls it
 -- when a town action is sent or carried out on this copy
@@ -2959,6 +3630,7 @@ function Check.receive(S, from, msg)
   if S.role == "friend" and from == "host" and msg[4] == "PRE" then
     local stamp = tonumber(section)
     if not stamp or (tonumber(tag) and W.day and math.abs(tonumber(tag) - W.day) > 4) then return end
+    D.preSeen = D.preSeen or {}; D.preSeen[tostring(tag)] = os.clock()   -- (lane 89, round 16, item 1) the host's sample of that day still runs (preHold)
     local e = D.early[tag] or {}; D.early[tag] = e
     local mine = D.mine[tag]; local active = D.run and D.run.tag == tag and D.run.P
     for s, k, v in (msg[7] or ""):gmatch("(%l+)~([^=;]+)=([^;]+)") do
@@ -2971,6 +3643,16 @@ function Check.receive(S, from, msg)
         if ft and maps then earlyPair(tag, s, k, row, maps[s][k], stamp, ft) end
       end
     end
+  elseif S.role == "friend" and from == "host" and msg[4] == "PREEND" then
+    -- (lane 89, round 15, item 1) the host's previews of a group of that day are complete (hostGroupEnd): this copy's
+    -- sample reads that group from now on (wideTick, preHold)
+    local nt = tonumber(tag)
+    if not nt or (W.day and math.abs(nt - W.day) > 4) or not section then return end
+    D.preEnd = D.preEnd or {}; D.preEnd[tag] = D.preEnd[tag] or {}; D.preEnd[tag][section] = tonumber(msg[7]) or true
+    D.preEndSeen = true
+    D.preSeen = D.preSeen or {}; D.preSeen[tostring(tag)] = os.clock()   -- (lane 89, round 16, item 1, see preHold)
+    for t in pairs(D.preEnd) do local x = tonumber(t); if x and x < nt - 4 then D.preEnd[t] = nil end end
+    for t in pairs(D.preSeen) do local x = tonumber(t); if x and x < nt - 4 then D.preSeen[t] = nil end end
   elseif S.role == "host" and msg[4] == "FPASK" then
     local P = D.fpSamples[tag]
     if P and P.detail[section] then
@@ -2995,12 +3677,14 @@ function Check.receive(S, from, msg)
   elseif S.role == "host" and msg[4] == "WATCH" and tag and (D.samples[tag] or D.fpSamples[tag] or (D.run and D.run.tag == tag)
       or (W.day and tonumber(tag) and (tonumber(tag) == W.day or tonumber(tag) == W.day + 1))) then
     local history = {}
+    local from                                                   -- (lane 89) the friend's earliest reading less 5 s
+    do local a = tonumber((msg[6] or ""):match("^@([%d%.]+)")); if a then from = a - (tonumber(W.cfg.watchBack) or 5.0) end end
     for id in (msg[6] or ""):gmatch("[^;]+") do
       local s, k, f = descriptor(id)
       if s then
         if C.traceF then C.trace("world WATCH " .. id) end         -- (test switch dev_trace.txt only)
         watch(s, k, f)
-        Check.proofServe(id, s, k, f, history)
+        Check.proofServe(id, s, k, f, history, from)
         for _, tag in ipairs((WIDE_BY[s] and D.samples.order or D.fpSamples.order) or {}) do
           local t, v = prior(tag, s, k, f)
           if t and v ~= nil then
@@ -3030,16 +3714,15 @@ function Check.receive(S, from, msg)
 end
 function Check.tick(S)
   local D, now = W.wd, os.clock()
-  if D.preview then
-    for head, items in pairs(D.preview) do sendList(head, items, ";") end
-    D.preview = nil
-  end
+  if D.preview or D.previewEnd then Check.previewFlush() end
   if D.ask then
     for tag, ids in pairs(D.ask) do
       local words = {}; for id in pairs(ids) do words[#words + 1] = id end
-      sendList("W WATCH " .. tag .. " ", words, ";")
+      local at = D.askAt and D.askAt[tag]
+      -- (lane 89) "@<time>": the earliest reading of these asks (a host of an older build skips it: no field's name)
+      sendList("W WATCH " .. tag .. " ", words, ";", (at and W.cfg.watchFrom ~= false) and string.format("@%.3f", at) or nil)
     end
-    D.ask = nil
+    D.ask = nil; D.askAt = nil
   end
   if W.cfg.proof then
     -- (task 76h) a stall: this tick came over 0.25 s after the one before (see "STALLS" above evidence)
@@ -3072,7 +3755,26 @@ function Check.tick(S)
     D.tickT = tc; D.tickC = now; D.tickF = fr; D.stallTick = S.ticks   -- (not D.tickN: that is the wide sample's own count of ticks)
     Check.proofTick(S)
   end
-  if now < (D.checkNext or 0) then return end
+  -- (lane 89, round 15, item 1) a friend's watch opened since the last loop (at its sample's read, or when a host line
+  -- named the row) is read in this tick, not up to 0.18 s later with the loop: its own series then goes on from the
+  -- sample's read within a frame (l89af: the first own read after the sample's 156 to 281 ms at the median). Off:
+  -- Coop.world.cfg.watchFresh = false.
+  if now < (D.checkNext or 0) then
+    if S.role == "friend" and D.freshW and W.cfg.watchFresh ~= false then
+      local memo = {}
+      for id in pairs(D.freshW) do
+        local w = D.watches[id]
+        if w and now <= (w.untilT or 0) then
+          local ok, v = pcall(read, S, w.s, w.k, w.f, memo)
+          record(w, "friend", Check.clock(S), (ok and v ~= nil) and tostring(v) or "?")
+          bump("w_watchFresh")
+        end
+      end
+    end
+    D.freshW = nil
+    return
+  end
+  D.freshW = nil
   D.checkNext = now + 0.18
   local memo, frames = {}, {}; local t = Check.clock(S)
   for id, w in pairs(D.watches) do
@@ -3192,6 +3894,65 @@ local function widePrune(day)
   for tag, I in pairs(D.inb) do if now - (I.t or now) > 300.0 then D.inb[tag] = nil end end
 end
 
+-- (lane 89, round 15, item 1) friend: its sample reads a group (world, region, building, family, units, in the sample's
+-- order) only after the host's mark that its previews of that group of the day are complete (W PREEND, hostGroupEnd),
+-- so every row it reads is judged in that read against the host's preview or sample: a differing row's watch opens at
+-- this copy's own read and its own series starts there. It waits at most cfg.preWaitMax s in all per sample (2.5; a
+-- host sample that was left out, a lost line), and only once the host has sent such a mark (a host of an older build
+-- sends none). The old sample's finish at the next day change (wideStart) does not wait. Off: Coop.world.cfg.preWait
+-- = false (read at once, as before).
+local PHASE_GROUP = { [1] = "world", [2] = "region", [4] = "building", [3] = "family", [5] = "units" }
+local function preHold(st)
+  local D = W.wd
+  if W.cfg.preWait == false or not D.preEndSeen then return false end
+  local g = PHASE_GROUP[st.phase]; if not g or st.waitOut then return false end
+  local marks = D.preEnd and D.preEnd[tostring(st.tag)]
+  if marks and marks[g] then
+    if st.waitG and st.waitG[g] and not st.waitE[g] then st.waitE[g] = os.clock() end
+    return false
+  end
+  local now = os.clock()
+  st.waitC = st.waitC or now; st.waitG = st.waitG or {}; st.waitE = st.waitE or {}
+  st.waitG[g] = st.waitG[g] or now
+  -- (lane 89, round 16, item 1: l89ah day 293, the session's first day) THE HOST'S SAMPLE STILL RUNS. The host's first
+  -- sample ran at 2 ms a tick (the check sets 8 later) on ticks of about 76 ms: its building group took 4.4 s (region
+  -- mark 605.501, building mark 609.880), its previews (W PRE 293) came all along, 9 to 13 lines each half second; this
+  -- copy gave up 2.6 s after its first wait, 42 ms after the host wrote the building mark, and read its buildings
+  -- without it. Now the limit counts from the host's last line of this day's sample (a preview or a mark: it is still
+  -- reading), so this copy gives up only after cfg.preWaitMax s of the host's silence about that day (a host sample
+  -- left out, a lost line), and at most cfg.preWaitCap s (6) after its first wait; the next day's start ends the wait as
+  -- before. Off: Coop.world.cfg.preWaitRun = false (the limit from the first wait, as round 15).
+  -- OFF BY DEFAULT (round 16, session l89ai): the longer wait put the friend's reads of a group more than 3 s after the
+  -- host's own sample reads of its first rows whenever the host's group ran long (day 294: a 5.07 s wait, four pt
+  -- readings unverified: no host read in the 3 s before); round 15's limit keeps that bounded. On: cfg.preWaitRun = true.
+  local from = st.waitC
+  if W.cfg.preWaitRun == true then
+    local seen = D.preSeen and D.preSeen[tostring(st.tag)]
+    if seen and seen > from then from = seen end
+  end
+  local lim = tonumber(W.cfg.preWaitMax) or 2.5
+  local cap = math.max(lim, tonumber(W.cfg.preWaitCap) or 6.0)
+  if now - st.waitC >= lim and now - from < lim and not st.waitRun then st.waitRun = true; bump("w_preWaitRun") end   -- kept by the host's lines
+  if now - from >= lim or now - st.waitC >= cap then
+    st.waitOut = g; st.waitE[g] = now; bump("w_preWaitOut")
+    if now - st.waitC >= cap then log("wide %s: the host's previews of the %s rows did not end within %.1f s of this copy's first wait (its lines still came): read on", tostring(st.tag), g, now - st.waitC)
+    else log("wide %s: the host's previews of the %s rows did not come within %.1f s of this copy's first wait (%.1f s without a line of that day's sample): read on", tostring(st.tag), g, now - st.waitC, now - from) end
+    return false
+  end
+  return true
+end
+-- the waits of a finished sample, logged when it waited (friend)
+local function preWaitLog(st)
+  if not st.waitG then return end
+  local parts, sum = {}, 0
+  for _, g in ipairs({ "world", "region", "building", "family", "units" }) do
+    local a = st.waitG[g]
+    if a then local e = (st.waitE and st.waitE[g]) or a; sum = sum + (e - a); parts[#parts + 1] = string.format("%s %.0f ms", g, (e - a) * 1000) end
+  end
+  W.preWaits = (W.preWaits or 0) + 1; W.preWaitSum = (W.preWaitSum or 0) + sum
+  log("wide %s: waited for the host's previews %.0f ms (%s)%s%s", tostring(st.tag), sum * 1000, table.concat(parts, ", "), st.waitOut and (", read on without the " .. st.waitOut .. " mark") or "",
+    st.waitRun and ", past the first limit while the host's lines of that day came" or "")   -- (round 16, item 1)
+end
 -- every tick while there is something to do: one section of a finished sample (sent or compared), else a few objects
 -- of the sample that is being taken
 local function wideTick(S)
@@ -3211,10 +3972,16 @@ local function wideTick(S)
   local short = D.tpd and D.tpd < 240
   if D.run and (short or not J) then
     local t1 = os.clock()
-    local limit = 0.002
-    if short and D.wideLastMs and D.tpd > 0 then limit = math.min(0.012, math.max(0.002, D.wideLastMs / 1000 / (D.tpd * 0.4))) end
+    local base = math.max(0.002, (tonumber(W.cfg.wideMs) or 2) / 1000)
+    local limit = base
+    if short and D.wideLastMs and D.tpd > 0 then limit = math.min(math.max(0.012, base), math.max(base, D.wideLastMs / 1000 / (D.tpd * 0.4))) end
     local st = D.run; local work = 0; st.ticks = st.ticks + 1; local fin = false
-    while work < (st.rate or W.cfg.wideWork) or (limit > 0.002 and os.clock() - t1 < limit) do
+    local friend = S.role == "friend"
+    -- (lane 89, round 17, item 5) this player's own acts of this frame (recorded by the click's hook, sent by the town
+    -- module's tick that can come after this one) are out before the sample reads (the own-click rule: sent before the reading)
+    if friend then local Tw = rawget(C, "town"); if Tw and Tw.flushOwn then local okF, n = pcall(Tw.flushOwn, S); if okF and (n or 0) > 0 then bump("w_ownFlush", n) end end end
+    while work < (st.rate or W.cfg.wideWork) or (limit > 0.002 + 1e-9 and os.clock() - t1 < limit) do
+      if friend and preHold(st) then break end           -- (lane 89, round 15, item 1) the host's previews first
       local w = wideStep(S, st)
       if w == nil then fin = true; break end
       work = work + w
@@ -3224,9 +3991,12 @@ local function wideTick(S)
     if fin then
       D.wideLastMs = st.ms
       D.run = nil
+      if friend then pcall(preWaitLog, st) end
       local ok, e = pcall(wideFinish, st); if not ok then bump("w_err"); log("wide %s failed: %s", tostring(st.tag), tostring(e)) end
     end
   end
+  -- (lane 89, round 15, item 1) host: the previews and group marks of this tick's reads go out now, not a frame later
+  if S.role == "host" and W.cfg.previewNow ~= false and (D.preview or D.previewEnd) then Check.previewFlush() end
   -- os.clock is the wall clock here and steps in milliseconds: a tick in which Windows gave the processor to another
   -- program reads long. So the ticks over 2 and over 5 ms are counted, beside the longest one.
   local ms = (os.clock() - t0) * 1000
@@ -3298,7 +4068,7 @@ end
 -- ---------------------------------------------------------------- host: reads and sends
 local function readTimers(S)
   local T = S.eng.TemporalComponent
-  local t = { u = T.daysUntilNextRaid, s = T.daysSinceLastRaid, c = T.lastBanditCampSpawnedDay, m = T.monthsTotal, day = S.eng:getDaysTotal() }
+  local t = { u = T.daysUntilNextRaid, s = T.daysSinceLastRaid, c = T.lastBanditCampSpawnedDay, m = T.monthsTotal, day = S.eng:getDaysTotal(), dom = T.dayOfTheMonth }
   local ok, v = pcall(function() local D = S.eng.questDirector; if valid(D) then return D.scenario_nextActionDay end end)
   if ok then t.d = v end
   return t
@@ -3306,7 +4076,8 @@ end
 
 local function sendTimers(S)
   local t = readTimers(S)
-  send(string.format("W T %d %d %d %s %d %d", t.u, t.s, t.c, t.d and string.format("%d", t.d) or "-", t.m, t.day))      -- lane 36: monthsTotal and the day it was read on
+  -- lane 36: monthsTotal and the day it was read on; lane 89, round 20: the day of the month (monthsWant)
+  send(string.format("W T %d %d %d %s %d %d %d", t.u, t.s, t.c, t.d and string.format("%d", t.d) or "-", t.m, t.day, tonumber(t.dom) or 0))
 end
 
 local function sendWeather(S, changed)
@@ -3510,6 +4281,7 @@ end
 local function hostRegionJob(st)
   local S = W.S
   if not st.list then
+    st.t0 = os.clock(); st.k0 = W.wd and W.wd.tickN or 0     -- (lane 89, round 11) the pass's pace (W.passNote)
     st.list = {}; st.i = 0
     local home = S.p1:getClosestOwnedRegion(); st.home = valid(home) and W.rkey(home) or nil; W.homeKey = st.home
     local arr = S.eng.regions
@@ -3611,6 +4383,12 @@ local function hostRegionJob(st)
           kk = "v" .. g
           if okV and type(tv) == "number" and (full or (last[kk] or 0) ~= tv) then items[#items + 1] = kk .. "=" .. tv; last[kk] = tv end
         end
+      elseif W.on.ownLiveWait ~= false and mine(r.ownerPawn) then
+        -- (lane 89, round 10: lane 82's l82l1) the player's own region's livestock order wait too (kept on a friend in
+        -- every tick, see friendTick): a day change between the host's order call and a friend's left that friend's
+        -- count one day behind for the whole wait
+        local okN, nl = pcall(function() return r.nextLivestockOrderIn end)
+        if okN and type(nl) == "number" and (full or last.nl ~= nl) then items[#items + 1] = "nl=" .. nl; last.nl = nl end
       end
       if #items > 0 then sendList(string.format("W R %s %s ", k, k == st.home and "h" or "-"), items, ",") end
     end
@@ -3623,7 +4401,28 @@ local function hostRegionJob(st)
     v = p.kingsFavour; if st.key or L.f ~= v then items[#items + 1] = "f=" .. v; L.f = v end
   end
   if #items > 0 then send("W L " .. table.concat(items, ",")) end
+  pcall(W.passNote, st)
   return true
+end
+-- (lane 89, round 11) the host's region passes of the last minute: how many, how many with the rivals, the longest in
+-- seconds and in ticks, and the longest wait between two passes with the rivals (logged with the proof's minute lines)
+function W.passNote(st)
+  local P = W.passSt or { n = 0, rv = 0, long = 0, ticks = 0, gap = 0 }; W.passSt = P
+  local c = os.clock(); local d = c - (st.t0 or c); local k = (W.wd and W.wd.tickN or 0) - (st.k0 or 0) + 1
+  P.n = P.n + 1
+  if d > P.long then P.long = d end
+  if k > P.ticks then P.ticks = k end
+  if st.rivals and next(st.rivals) ~= nil then
+    P.rv = P.rv + 1
+    if W.rvLastT then local g = c - W.rvLastT; if g > P.gap then P.gap = g end end
+    W.rvLastT = c
+  end
+  P.t = P.t or c
+  if c - P.t >= 60.0 then
+    log("region passes in %.0f s: %d (with the rivals %d), longest %.2f s over %d tick(s), longest wait between two passes with the rivals %.2f s (a pass in one tick: %s)",
+      c - P.t, P.n, P.rv, P.long, P.ticks, P.gap, W.cfg.regionWhole ~= false and "on" or "off")
+    W.passSt = { n = 0, rv = 0, long = 0, ticks = 0, gap = 0, t = c }
+  end
 end
 
 -- the lord's storage buildings and construction sites, one building per step; sends changes only
@@ -3740,7 +4539,13 @@ local function onHostDay(S, day)
   send(string.format("W D %d %s", day, ok and string.format("%.4f", clk) or "-"))
   try("timers", sendTimers, S)
   if W.on.weather then try("weather", sendWeather, S) end
-  if W.on.fp then addJob("fp", fpJob, { done = function(d, P) Check.remember(W.wd.fpSamples, tostring(d), P); send("W F " .. d .. " " .. fpEncode(P)) end }) end
+  if W.on.fp then
+    local added = addJob("fp", fpJob, { done = function(d, P) Check.remember(W.wd.fpSamples, tostring(d), P); send("W F " .. d .. " " .. fpEncode(P)) end })
+    -- (lane 89, round 13) the day's fingerprint job was refused (the one of the day before still runs: l89z 27 of 160
+    -- days at speed 8, l89y 46): the friends are told, so that their own fingerprint of this day does not wait for one
+    -- that never comes (l89z ended with the friend's fpMine 452 pending: the host's job of 451 ended 2 ms after day 452)
+    if not added and W.cfg.fpSkip ~= false then send("W FSKIP " .. day); bump("w_fpSkipSent"); log("fingerprint day %s: none made here (the job of the day before still runs): the friends are told (W FSKIP)", tostring(day)) end
+  end
   if W.on.wide then                                              -- log only
     wideStart(S, tostring(day), day, function(smp) local D = W.wd; D.posts[#D.posts + 1] = { kind = "send", smp = smp, i = 0, lines = 0, bytes = 0 } end)
   end
@@ -3806,11 +4611,24 @@ local function hostTick(S, clock)
   end
   if Xf and Xf.sentX == true and W.cfg.fastTotals ~= false then try("fastTotals", W.hostFastTotals, S) end   -- (lane 76, task 76e round 3)
   try("confirm", confirmTick, clock)                -- (lane 51) region totals that held long enough go out
+  -- (lane 89, round 5, item 3) A KEYFRAME BEFORE EXACT MODE IS DECLARED AGAIN IS REPEATED. l89h: friend1 joined at
+  -- 162.912 (it loaded the host's save alone; the host did not load). The join's keyframes ran: the facts module's drops
+  -- its "F X 1" (sentX) until its next whole pass, and this module's keyframe scan ran in that gap, so the whole region
+  -- line of hof (162.914) carried the goods and the wealth but not what only exact mode sends: the months of food and
+  -- fuel (sf, sw), the reserved list, the goods off the tradeable list and the whole list's k=1. The keyframe was spent;
+  -- the host's months (3 since before the join) were not sent again until the periodic keyframe 30 s later (193.101), and
+  -- the friend, which had just loaded, showed its own 4 (held still by HOLD) through its day 293 (rw hof supplies_food,
+  -- the session's first reading). Now a keyframe scan made while exact mode was not declared is made once more at the
+  -- first scan after the facts module declares it. Off: Coop.world.cfg.keyAgainX = false.
+  if W.keyNoX and Xf and Xf.sentX == true then
+    W.keyNoX = nil
+    if cfg.keyAgainX ~= false then W.t.key = -1e9; W.t.stock = 0; bump("w_keyAgainX") end
+  end
   if (W.on.stock or W.on.silver or W.on.wealth or W.on.lordExtra) and clock - W.t.stock >= every then
     local key = clock - W.t.key >= cfg.keyEvery
     if addJob("hostRegions", hostRegionJob, { key = key }) then
       W.t.stock = clock
-      if key then W.t.key = clock; try("timers", sendTimers, S); if W.on.weather then try("weather", sendWeather, S) end end
+      if key then W.t.key = clock; W.keyNoX = not (Xf and Xf.sentX == true) or nil; try("timers", sendTimers, S); if W.on.weather then try("weather", sendWeather, S) end end
     end
   end
   if W.on.bstock and clock - W.t.bld >= cfg.bldEvery then
@@ -4253,6 +5071,46 @@ local function hold(item, read, want, write)
   bump("w_hold_" .. item)
 end
 
+-- (lane 89, round 20) THE HOST'S MONTH COUNT FOR THIS COPY'S OWN DAY, WRITTEN AS SOON AS THE HOST'S LINE IS HERE.
+-- A copy's own load of a save leaves its month count one above the count the save was made with (run c1: the host 11 on
+-- day 292, the friend 12 in its first tick after loading the host's join save, on its own day 292). Until now the host's
+-- count was written only by the once-a-second hold, and only when the host's W T line was read on this copy's own day: a
+-- friend that came out of its load a day behind the host (the host plays on while the friend loads) kept its 12 until its
+-- own day reached the host's, plus up to a second (l89ar: 12 for about 4.5 s after the attach, "foreign"; c1: 4.2 s).
+-- Now: (1) the host's count for THIS copy's day is worked out when the line is of a later day (up to 20 days): the W T
+-- line carries the host's day of the month too; the same count when the line's month began on or before this copy's
+-- day, one less when it began after it (on the host the count goes up in the frame its dayOfTheMonth becomes 1: run f1,
+-- days 305 and 336). NOT the game's getMonthFromDay: its months are not the calendar's (f1: it puts a month's start on
+-- day 335, the calendar and the count on 336). A line of an EARLIER day is not used, as before (this copy would show a
+-- count before the host has it); (2) it is written the moment the line is read (W.apply), not at the next hold; (3) the
+-- host sends a W T line right behind its join save's mark (W.timersNow, coop_join.lua), so the loading friend reads it
+-- first thing after its load, before its first tick. Off: Coop.world.cfg.monthsAtJoin = false (then as before: same
+-- day only, once a second, no line at the join save).
+local function monthsWant(S, Ht)
+  if not (Ht and Ht.m and Ht.mday) then return nil end
+  local eng = S.eng; local day = eng:getDaysTotal()
+  -- read by the host on this same day: a month change between the host's read and here cannot be mixed in
+  if Ht.mday == day then return Ht.m end
+  if W.cfg.monthsAtJoin == false then return nil end
+  local k = Ht.mday - day
+  if k < 1 or k > 20 or not Ht.dom or Ht.dom < 1 then return nil end   -- no day of the month: a host before this change
+  if Ht.dom > k then return Ht.m end                 -- the line's month began on or before this copy's day
+  return Ht.m - 1                                    -- 20 days hold one beginning of a month at most
+end
+local function holdMonthsNow(S)
+  local Ht = W.fr and W.fr.timers
+  local okW, want = pcall(monthsWant, S, Ht)
+  if not okW or want == nil then return end
+  local T = S.eng.TemporalComponent
+  local n0 = S.stats and S.stats.w_hold_holdMonths
+  local okC, cur = pcall(function() return T.monthsTotal end)
+  hold("holdMonths", function() return T.monthsTotal end, want, function(v) T.monthsTotal = v end)
+  if (S.stats and S.stats.w_hold_holdMonths) ~= n0 and (W.monthsLog or 0) < 20 then
+    W.monthsLog = (W.monthsLog or 0) + 1
+    log("month count %s -> %d, the host's (its line: %d on its day %d; this copy's day %s)", okC and tostring(cur) or "?", want, Ht.m, Ht.mday, tostring(S.eng:getDaysTotal()))
+  end
+end
+
 -- hold the friend's own random events off; called every second, so a new world is covered within a second of loading
 -- status: raid and camp timer writes proven live on one copy (README session 14); that holding them stops the friend's
 -- own raid / camp over days is lane_w W4a/W4b READ, not yet run. Director (W4c) and merchants (W4g): static read only.
@@ -4274,10 +5132,7 @@ local function holds(S)
     hold("holdDirector", function() local D = eng.questDirector; if not valid(D) then return big end; return D.scenario_nextActionDay end, big,
       function(v) eng.questDirector.scenario_nextActionDay = v end)
   end
-  if W.on.holdMonths and Ht and Ht.m and Ht.mday and Ht.mday == eng:getDaysTotal() then
-    -- read by the host on this same day: a month change between the host's read and here cannot be mixed in
-    hold("holdMonths", function() return T.monthsTotal end, Ht.m, function(v) T.monthsTotal = v end)
-  end
+  if W.on.holdMonths then holdMonthsNow(S) end
   if W.on.holdMerchants then
     hold("holdMerchants", function() return eng.spawnMerchants end, false, function(v) eng.spawnMerchants = v end)
   end
@@ -4288,18 +5143,37 @@ local function holds(S)
   end
 end
 
+-- (lane 89, round 13) W.fpSkip: a day whose fingerprint the host made none of (its W FSKIP line) or this copy made none
+-- of (its own job of the day before still ran) is compared on neither side: the other side's fingerprint of that day
+-- is dropped at once, as tryCompare drops the unmatched days mid-session (3 days later), so that none waits at a
+-- check's end for one that never comes. W.fpMineT: when this copy's own fingerprint was made (settlePendingWhat).
+-- Off: Coop.world.cfg.fpSkip = false.
 local function friendFpDone(day, P)
+  if W.cfg.fpSkip ~= false and W.fpSkipHost and W.fpSkipHost[day] then
+    bump("w_fpSkipMineDropped"); log("fingerprint day %s: the host made none (W FSKIP): this copy's own is not kept", tostring(day))
+    W.lastOwnDay = math.max(W.lastOwnDay or -1, tonumber(day) or -1)
+    return
+  end
   W.fp.mine[day] = P
+  W.fpMineT = W.fpMineT or {}; W.fpMineT[day] = os.clock()
   W.lastOwnDay = math.max(W.lastOwnDay or -1, tonumber(day) or -1)   -- (lane 83: settlePendingWhat)
   tryCompare(W.S, day)
 end
+W.friendFpDone = friendFpDone   -- (lane 89, round 13: for the desk test t_fpskip.lua)
 
 local function friendDayPoll(S)
   local day = S.eng:getDaysTotal()
   if W.day == nil then W.day = day; return end      -- baseline after a load: no sample half-way into a day
   if day ~= W.day then
     W.day = day
-    if W.on.fp then addJob("fp", fpJob, { done = friendFpDone }) end
+    if W.on.fp then
+      local added = addJob("fp", fpJob, { done = friendFpDone })
+      if not added and W.cfg.fpSkip ~= false then
+        W.fpSkipMine = W.fpSkipMine or {}; W.fpSkipMine[day] = true; bump("w_fpSkipMine")
+        if W.fp.host[day] then W.fp.host[day] = nil; bump("w_fpSkipHostDropped") end
+        log("fingerprint day %s: none made here (the job of the day before still runs): the host's of this day is not kept", tostring(day))
+      end
+    end
     if W.on.wide then                                            -- log only
       widePrune(day)
       wideStart(S, tostring(day), day, function(smp) W.wd.mine[smp.tag] = smp; wideTry(S, smp.tag) end)
@@ -4398,7 +5272,9 @@ function W.apply(S, w)
       end
     end
   elseif sub == "T" then
-    F.timers = { u = tonumber(w[5]), s = tonumber(w[6]), c = tonumber(w[7]), d = tonumber(w[8]), m = tonumber(w[9]), mday = tonumber(w[10]) }
+    F.timers = { u = tonumber(w[5]), s = tonumber(w[6]), c = tonumber(w[7]), d = tonumber(w[8]), m = tonumber(w[9]), mday = tonumber(w[10]), dom = tonumber(w[11]) }
+    -- (lane 89, round 20) the month count at once, not at the next hold (see monthsWant)
+    if W.cfg.monthsAtJoin ~= false and W.on.holdMonths and valid(S.eng) then pcall(holdMonthsNow, S) end
   elseif sub == "D" then
     local day, hc = tonumber(w[5]), tonumber(w[6])
     F.hostDay = day
@@ -4419,7 +5295,16 @@ function W.apply(S, w)
     weatherApply(S)
   elseif sub == "F" then
     local day = tonumber(w[5])
-    if day then W.fp.host[day] = fpDecode(w, 6); tryCompare(S, day) end
+    if day and W.cfg.fpSkip ~= false and W.fpSkipMine and W.fpSkipMine[day] then bump("w_fpSkipHostDropped")    -- (lane 89, round 13)
+    elseif day then W.fp.host[day] = fpDecode(w, 6); tryCompare(S, day) end
+  elseif sub == "FSKIP" then                                  -- (lane 89, round 13) the host made no fingerprint of that day
+    local day = tonumber(w[5])
+    if day and W.cfg.fpSkip ~= false then
+      W.fpSkipHost = W.fpSkipHost or {}; W.fpSkipHost[day] = true; bump("w_fpSkipHost")
+      for d in pairs(W.fpSkipHost) do if d < day - 10 then W.fpSkipHost[d] = nil end end
+      if W.fpSkipMine then for d in pairs(W.fpSkipMine) do if d < day - 10 then W.fpSkipMine[d] = nil end end end
+      if W.fp.mine[day] then W.fp.mine[day] = nil; if W.fpMineT then W.fpMineT[day] = nil end; bump("w_fpSkipMineDropped"); log("fingerprint day %s: the host made none (W FSKIP): this copy's own is dropped", tostring(day)) end
+    end
   elseif sub == "E" then
     friendEvent(S, w)
   elseif sub == "G" then
@@ -4461,7 +5346,7 @@ function W.friendHold(S)
           if not okC or cur ~= L[3] then Pt.holdRows(r, L[1], L[3]); n = n + 1; parts[#parts + 1] = L[2] end
         end
         -- problems: the host's, with this copy's buildings
-        local want, miss = {}, 0
+        local want, miss, missE = {}, 0, {}
         if pb ~= "-" then
           needIndex()
           local own = {}                                   -- this copy's entries with a unit: type:building address -> unit address
@@ -4486,7 +5371,7 @@ function W.friendHold(S)
                 ba = b and addr(b) or nil
               end
               if ba == nil then
-                miss = miss + 1
+                miss = miss + 1; missE[#missE + 1] = e
                 -- a building the index does not know yet (a pile a demolition just left, a new site): the index is
                 -- built again, at most every 2 s
                 if now - (W.t.holdIdx or 0) >= 2.0 then W.t.holdIdx = now; needIndex(true) end
@@ -4494,7 +5379,7 @@ function W.friendHold(S)
               else
                 local x = unitByKey(r, u, used)             -- a villager by its family, another unit by its role and place
                 local ua = x and addr(x) or own[t .. ":" .. aT(ba)]
-                if ua then used[ua] = true; want[#want + 1] = t .. ":" .. aT(ba) .. ":" .. aT(ua) else miss = miss + 1; bump("w_holdNoUnit") end
+                if ua then used[ua] = true; want[#want + 1] = t .. ":" .. aT(ba) .. ":" .. aT(ua) else miss = miss + 1; missE[#missE + 1] = e; bump("w_holdNoUnit") end
               end
             end
           end
@@ -4505,7 +5390,19 @@ function W.friendHold(S)
         table.sort(have)
         local wantT = #want > 0 and table.concat(want, "/") or "-"
         local haveT = #have > 0 and table.concat(have, "/") or "-"
-        if wantT ~= haveT then Pt.holdProb(r, wantT); n = n + 1; parts[#parts + 1] = "problems (" .. haveT:sub(1, 120) .. " -> " .. wantT:sub(1, 120) .. ")" end
+        -- (lane 89, round 11; l89x day 382, ap zwei problems: the host's list 22/33@88@10000,6520 while that pile was
+        -- not here yet: the list written without it, 1 problem here for 0.5 s, a count the host never had) A HOST LIST
+        -- WITH A PROBLEM NOT FOUND HERE is not written short: this copy's list is kept as it is while the host's names a
+        -- building or unit not here yet, at most cfg.holdMissKeep s (2.5; the index is built again every 2 s), then the
+        -- list as it can be written. Each missing entry has its own time (an entry that stays missing, e.g. a unit not
+        -- found, does not spend the wait of one missing later). Off: Coop.world.cfg.holdMissKeep = 0.
+        W.holdMissT = W.holdMissT or {}
+        local keepFor = tonumber(W.cfg.holdMissKeep) or 2.5
+        local MT = W.holdMissT[k] or {}; local MT2, keepIt = {}, false
+        for _, e in ipairs(missE) do MT2[e] = MT[e] or now; if keepFor > 0 and now - MT2[e] < keepFor then keepIt = true end end
+        W.holdMissT[k] = MT2
+        if wantT ~= haveT and keepIt then bump("w_holdMissKeep")
+        elseif wantT ~= haveT then Pt.holdProb(r, wantT); n = n + 1; parts[#parts + 1] = "problems (" .. haveT:sub(1, 120) .. " -> " .. wantT:sub(1, 120) .. ")" end
         if miss > 0 then bump("w_holdMiss", miss); if (W.holdMissLog or 0) < 10 then W.holdMissLog = (W.holdMissLog or 0) + 1; log("hold %s: %d of the host's problems not found here (%s)", k, miss, pb:sub(1, 200)) end end
         if n > 0 then
           pcall(function() S.p1.shouldUpdateApprovalUI = true end)
@@ -4519,6 +5416,7 @@ end
 
 local function friendTick(S, clock)
   local F = W.fr; local cfg = W.cfg
+  if S.hostPaused then W.pausedT = W.pausedT or os.clock() else W.pausedT = nil end   -- (lane 89, round 13: settlePendingWhat)
   if rawget(C, "hold") then return end   -- a join or repair is loading a save: the host's values are not arriving
   if clock - W.t.poll >= cfg.pollEvery then W.t.poll = clock; try("dayPoll", friendDayPoll, S) end
   local liveWeather = F.wx and F.wx.v[11] ~= nil and exactStock() and clock - F.wx.received <= 3
@@ -4531,6 +5429,38 @@ local function friendTick(S, clock)
   -- every tick: the game writes the months in its own day routine and moves the wealth itself; written back in the
   -- same frame they are not shown
   local Pt = rawget(C, "patch")
+  -- (lane 89, task 89 item 2) A RIVAL'S LIVESTOCK ORDER WAIT (Region.nextLivestockOrderIn), kept at the host's in EVERY
+  -- tick. Each copy's own day routine counts it down (4d775c0); the host's value comes in its region line (nl, on
+  -- change) and the region job wrote it only at its next look, so in every session check (r29final, r29g2s, l89a) a
+  -- friend showed its own count, the host's next value 4 to 9 s early or its old one past 3 s (rw, region zwei). The
+  -- property is BlueprintVisible (the game file's record: flags 0x0010000000000004), so a panel reading it cannot be
+  -- ruled out, and the value is made right instead: a count of this copy's own is put back in the frame it was made
+  -- (as the months and the wealth below), not held natively. Off: Coop.world.on.liveWaitTick = false (the region job's
+  -- look only, as before).
+  -- (lane 89, round 10: lane 82's l82l1, rw hof nextLivestockOrderIn one day behind the host's for 19 days) and THE
+  -- PLAYER'S OWN REGION's: its order sets it to 30 on each copy at that copy's own call, and a friend's call comes after
+  -- the host's line (the host's order line waits up to 2 s for its count, lane 76; this player's own order comes back
+  -- from the host, round 10's block): a day change between the two left the friend's count one day behind for the whole
+  -- wait. The host now sends it for its own regions too (nl in the region line) and it is kept here the same way.
+  -- Off: Coop.world.on.ownLiveWait = false (rivals only, as before).
+  if W.on.liveWaitTick ~= false and exactStock() and Pt and Pt.tOn then
+    for k, R in pairs(F.reg) do
+      if R.nl then
+        local r = W.regionByKey(k)
+        if r and not mine(r.ownerPawn) and W.on.rivals then
+          local okN, v = pcall(function() return r.nextLivestockOrderIn end)
+          if okN and type(v) == "number" and v ~= R.nl and rivalTown(r) then
+            if act(string.format("livestock wait %s %d", k, R.nl), function() r.nextLivestockOrderIn = R.nl end) then bump("w_rivalLiveWaitTick") end
+          end
+        elseif r and mine(r.ownerPawn) and W.on.ownLiveWait ~= false then
+          local okN, v = pcall(function() return r.nextLivestockOrderIn end)
+          if okN and type(v) == "number" and v ~= R.nl then
+            if act(string.format("livestock wait %s %d", k, R.nl), function() r.nextLivestockOrderIn = R.nl end) then bump("w_ownLiveWaitTick") end
+          end
+        end
+      end
+    end
+  end
   if exactStock() and Pt and Pt.tOn then
     for k, R in pairs(F.reg) do
       -- (lane 45) a region the native HOLD holds (its months and wealth routines do not run here: lane 31) is looked
@@ -4571,6 +5501,15 @@ end
 -- ---------------------------------------------------------------- plug-in
 local function tick(S, clock)
   fresh(S)
+  if W.qDue then local why = W.qDue; W.qDue = nil; local okQ, eQ = pcall(W.proofQNow, why); if not okQ then W.lastQErr = tostring(eQ) end end   -- (lane 89, round 13) see W.proofQ
+  -- (lane 89, round 13; the lead's G401: l82p2's un rows, the friend's value inside the host's 357 ms gap; l89y day 429,
+  -- un role5 152 on the friend 257 ms before the host's count) THE HOST'S FRAME. The core takes a frame's clock, reads
+  -- the friends' lines, then runs every module with it; the host's lines of a frame (a unit's new role among them) go out
+  -- early in that frame, its units count (Check.proofTick, in this module's tick) comes late: dated at its read, up to
+  -- the frame's whole Lua time after the send (the host's mod ran 139 ms a frame on average at speed 8 in l89z). The
+  -- state a host read sees is the frame's (nothing of the game moves while the mod runs), so the units count is dated at
+  -- the frame's start. Off: Coop.world.cfg.unAtFrame = false.
+  if S.role == "host" then W.frameWall = A.now() - math.max(0, os.clock() - (tonumber(clock) or os.clock())) end
   W.me = addr(S.p1)
   if not W.me then return end
   -- (lane 76, task 76e) a friend's family marks set back to the host's at this copy's own day change BEFORE this
@@ -4579,6 +5518,7 @@ local function tick(S, clock)
   if S.role == "host" then hostTick(S, clock) elseif S.role == "friend" then friendTick(S, clock) end
   if S.role == "friend" and W.fpLater then pcall(W.fpLaterStep, S) end      -- (lane 71)
   runJobs(W.cfg.budgetMs / 1000)
+  runFpOwn(tonumber(W.cfg.fpMs) or 0)                             -- (lane 89, round 14) the day's fingerprint's own turn
   if W.on.wide and not rawget(C, "hold") then Check.tick(S) end
   -- the wide sample has its own stepper (not the job queue above: it must never delay a push); not while a save loads
   W.wd.tickN = W.wd.tickN + 1
@@ -4589,7 +5529,7 @@ end
 
 local function onMessage(S, from, kind, w, line)
   if kind ~= "W" then return false end
-  if w[4] == "PRE" or w[4] == "WATCH" or w[4] == "OBS" or w[4] == "FPASK" or w[4] == "FPROWS" or w[4] == "STALL" or w[4] == "PROOF" then
+  if w[4] == "PRE" or w[4] == "PREEND" or w[4] == "WATCH" or w[4] == "OBS" or w[4] == "FPASK" or w[4] == "FPROWS" or w[4] == "STALL" or w[4] == "PROOF" then
     if W.on.wide and not C.stale(from, w) and not rawget(C, "hold") then fresh(S); Check.receive(S, from, w) end
     return true
   end
@@ -4644,6 +5584,16 @@ function W.keyframe()
   return "keyframe queued"
 end
 
+-- (lane 89, round 20) host: the timers line now, for the join module right behind its save's mark: a friend that loads
+-- that save reads it first thing after its load (the month count, see monthsWant)
+function W.timersNow()
+  local S = W.S
+  if W.cfg.monthsAtJoin == false or not (S and S.role == "host" and valid(S.eng)) then return false end
+  local ok = pcall(sendTimers, S)
+  if ok then bump("w_timersAtSave") end
+  return ok
+end
+
 -- for self-tests only: they run inside one console call on the game thread and cannot wait for a tick
 function W.prepare(S) fresh(S); W.me = addr(S.p1); return W.me ~= nil end
 function W.flush() runJobs(nil) end
@@ -4683,9 +5633,9 @@ function W.holdsNow(S) W.prepare(S); holds(S) end
 function W.wide()
   local S = W.S; if not S then return "wide: not attached yet" end
   local st = S.stats or {}
-  local t = { string.format("wide: on=%s role=%s compared=%d sent=%s bytes=%s lost=%s nobase=%s skipped=%s ticks=%d ms=%.0f over2ms=%d over5ms=%d maxTick=%.1fms err=%s",
+  local t = { string.format("wide: on=%s role=%s compared=%d sent=%s bytes=%s lost=%s nobase=%s skipped=%s late=%s ticks=%d ms=%.0f over2ms=%d over5ms=%d maxTick=%.1fms err=%s",
     tostring(W.on.wide), tostring(S.role), W.wideStat.compared, tostring(st.w_wideSent or 0), tostring(st.w_wideBytes or 0), tostring(st.w_wideLost or 0),
-    tostring(st.w_wideNoBase or 0), tostring(st.w_wideSkip or 0), W.wideTicks or 0, W.wideMs or 0, W.wideOver2 or 0, W.wideOver5 or 0, W.wideMaxTickMs or 0, tostring(W.lastWideErr)) }
+    tostring(st.w_wideNoBase or 0), tostring(st.w_wideSkip or 0), tostring(st.w_wideLate or 0), W.wideTicks or 0, W.wideMs or 0, W.wideOver2 or 0, W.wideOver5 or 0, W.wideMaxTickMs or 0, tostring(W.lastWideErr)) }
   local L = W.wideStat.lastSend
   if L then t[#t + 1] = string.format("last sent: %s, %d values, %d bytes in %d lines (%s), %.0f ms over %d ticks", tostring(L.tag), L.n, L.bytes, L.lines, L.full and "whole" or "changes", L.ms, L.ticks) end
   t[#t + 1] = "section samples differing differences held largest | on the player's own: samples differing, differences"
@@ -4722,14 +5672,28 @@ function W.settlePendingWhat()
   local D = W.wd
   if not D then return "-1" end
   local hostDays, others = {}, #D.batches + #D.posts + (D.run and 1 or 0)
-  for _, pending in ipairs({ D.details, D.inb, D.mine, W.fp.mine, W.fpLater or {} }) do for _ in pairs(pending) do others = others + 1 end end
+  -- (lane 89, round 12: l89y ended with "others 1" and no word of what) each kind of the others, with its days
+  local kinds = {}
+  if #D.batches > 0 then kinds[#kinds + 1] = "batches " .. #D.batches end
+  if #D.posts > 0 then kinds[#kinds + 1] = "posts " .. #D.posts end
+  if D.run then kinds[#kinds + 1] = "run " .. tostring(D.run.tag) end
+  for _, kv in ipairs({ { "details", D.details }, { "inb", D.inb }, { "mine", D.mine }, { "fpMine", W.fp.mine }, { "fpLater", W.fpLater or {} } }) do
+    local ks = {}; for k, v in pairs(kv[2]) do others = others + 1; ks[#ks + 1] = tostring(type(v) == "table" and v.day or k) end
+    if #ks > 0 then table.sort(ks); kinds[#kinds + 1] = kv[1] .. " " .. table.concat(ks, ",") end
+  end
   for t in pairs(D.host) do hostDays[#hostDays + 1] = "w" .. tostring(t) end
   for d in pairs(W.fp.host) do hostDays[#hostDays + 1] = "f" .. tostring(d) end
   table.sort(hostDays)
   local mine = -1
   for t in pairs(D.mine) do local x = tonumber(t); if x and x > mine then mine = x end end
   for d in pairs(W.fp.mine) do local x = tonumber(d); if x and x > mine then mine = x end end
-  return string.format("%d host:%s | lastDay %d others %d", W.settlePending(), #hostDays > 0 and table.concat(hostDays, ",") or "-", W.lastOwnDay or mine, others)
+  -- (lane 89, round 13; the lead's ruling of 2026-11-27) how long each of this copy's own fingerprints had waited when the
+  -- check stopped (the host's game paused; now when it runs): "fpMineStop <day>:<s>"
+  local stops = {}
+  for d in pairs(W.fp.mine) do local t0 = W.fpMineT and W.fpMineT[d]; stops[#stops + 1] = string.format("%s:%s", tostring(d), t0 and string.format("%.2f", math.max(0, (W.pausedT or os.clock()) - t0)) or "?") end
+  table.sort(stops)
+  if #stops > 0 then kinds[#kinds + 1] = "fpMineStop " .. table.concat(stops, ",") end
+  return string.format("%d host:%s | lastDay %d others %d%s", W.settlePending(), #hostDays > 0 and table.concat(hostDays, ",") or "-", W.lastOwnDay or mine, others, #kinds > 0 and (" (" .. table.concat(kinds, "; ") .. ")") or "")
 end
 function W.wideDetail(tag)
   local L

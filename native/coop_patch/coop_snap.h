@@ -34,6 +34,12 @@
  *                                   q<off>:<off2> a pointer of the object the pointer at off names (proved alive first)
  *                                   e / h / x / r <off>:<off2> an int32 / uint8 / double / pointer at +off2 of the first
  *                                   record of the struct list at off (INT64_MIN when the list is empty)
+ *                                   w<off>:<off2> (lane 87, 0.9.30) a hash of the goods lists of the objects of the
+ *                                   pointer list at off (a building's goods places, Resources): each place proved
+ *                                   alive, its list at +off2 (24-byte records, type +0, amount +4) read count first;
+ *                                   the hash over (place, count, records); a place not alive or a list out of
+ *                                   bounds mixes a mark for that place, a fault a whole-field mark: the record is
+ *                                   never dropped for it (design_goodshash.txt)
  *   SNAP TABLE <id> OFF            the table emptied and stopped
  *   SNAP FULL                      the next answer holds every entry of every table
  *   SNAP GUARD <lord hex> <helper hex|0> <list off hex> | SNAP GUARD OFF     the crash guard (below)
@@ -248,6 +254,7 @@ static int snap_parse_fields(snap_tab *t, char *s)
         case 'a': if (t->fa >= 0 || !f.arg || f.arg > SNAP_AMAX) return 0; t->fa = t->nf; break;
         case 'g': if (t->fg[1] >= 0 || f.arg < 8 || f.arg > 0x100) return 0; t->fg[t->fg[0] >= 0 ? 1 : 0] = t->nf; break;
         case 'd': case 'q': case 'e': case 'h': case 'x': case 'r': if (f.arg > 0x100000) return 0; break;
+        case 'w': if (!f.arg || f.arg > 0x100000) return 0; break;        /* lane 87, 0.9.29 */
         default: return 0;
         }
         t->f[t->nf++] = f;
@@ -321,6 +328,43 @@ static void sn_del(snap_tab *t, int slot)
     if (t->tomb > SNAP_HASH / 4) sn_rehash(t);
 }
 
+/* (lane 87, 0.9.30: design_goodshash.txt) THE GOODS PLACES' HASH of a building: its pointer list at +resoff (the
+ * goods places, Resources +308h), each place's own goods list at +listoff (+3A8h; 24-byte records, type +0, amount +4;
+ * what the goods-shown routine 4d21bf0 distributes the Inventory over and shows). The hash takes the place's index
+ * (a swap of two places' lists changes it), its count and its records. prove = 1: each place proved alive through
+ * the object array before it is read (the table's rule); prove = 0: the caller runs inside the game's own call that
+ * uses these objects (WORKHIT) and checks each place's memory readable. A place not alive or unreadable, or a list
+ * out of bounds, mixes a mark for that place; the building's list out of bounds gives PL_BADLIST. Never INT64_MIN.
+ * The caller is inside __try. */
+#define PL_MAXP    256
+#define PL_MAXR    64
+#define PL_BADLIST ((int64_t)0x7FF0000000000001ll)
+#define PL_FAULT   ((int64_t)0x7FF0000000000002ll)
+static uint64_t pl_mix(uint64_t h, uint64_t v) { h ^= v + 0x9E3779B97F4A7C15ull + (h << 6) + (h >> 2); return h * 0xBF58476D1CE4E5B9ull; }
+static int64_t places_hash(uintptr_t b, uint32_t resoff, uint32_t listoff, int prove)
+{
+    uintptr_t data = 0; int32_t n = 0, j;
+    uint64_t h = 0x84222325CBF29CE4ull;
+    if (!snap_tarr(b + resoff, &data, &n, 4096)) return PL_BADLIST;
+    if (n > PL_MAXP) n = PL_MAXP;
+    h = pl_mix(h, (uint64_t)(uint32_t)n);
+    for (j = 0; j < n; j++) {
+        uintptr_t p = *(const uintptr_t *)(data + (size_t)j * 8), ld = 0; int32_t ln = 0, r, idx; uintptr_t cls;
+        h = pl_mix(h, 0x100000000ull + (uint64_t)j);
+        if (!p) { h = pl_mix(h, 0xDEAD0000ull); continue; }
+        if (prove ? !uoa_prove(p, &idx, &cls) : !range_readable((const void *)(p + listoff), 16)) { h = pl_mix(h, 0xDEAD0001ull); continue; }
+        if (!snap_tarr(p + listoff, &ld, &ln, 4096)) { h = pl_mix(h, 0xDEAD0002ull); continue; }
+        h = pl_mix(h, (uint64_t)(uint32_t)ln);
+        if (ln > PL_MAXR) { h = pl_mix(h, 0xDEAD0003ull); continue; }
+        if (!prove && ln > 0 && !range_readable((const void *)ld, (size_t)ln * 24)) { h = pl_mix(h, 0xDEAD0004ull); continue; }
+        for (r = 0; r < ln; r++) {
+            int32_t ty = *(const int32_t *)(ld + (size_t)r * 24), am = *(const int32_t *)(ld + (size_t)r * 24 + 4);
+            h = pl_mix(h, ((uint64_t)(uint32_t)ty << 32) | (uint32_t)am);
+        }
+    }
+    return (int64_t)(h & 0x7FFFFFFFFFFFFFFFull);
+}
+
 /* the fields of one proved object into tmp; 0 = a fault or a list out of bounds (the entry is dropped this tick) */
 static int sn_read(const snap_tab *t, uintptr_t a, snap_ent *tmp)
 {
@@ -352,6 +396,8 @@ static int sn_read(const snap_tab *t, uintptr_t a, snap_ent *tmp)
                         else if (f->kind == 'h') v = *(const uint8_t *)(d + f->arg);
                         else if (f->kind == 'r') v = (int64_t)*(const uintptr_t *)(d + f->arg);
                         else { double x = *(const double *)(d + f->arg); memcpy(&v, &x, 8); } } break;
+            /* (lane 87, 0.9.30) the goods places' hash: a fault inside it marks the field, the entry stays */
+            case 'w': { int64_t hv; __try { hv = places_hash(a, f->off, f->arg, 1); } __except (EXCEPTION_EXECUTE_HANDLER) { hv = PL_FAULT; } v = hv; } break;
             }
             tmp->v[k] = v;
         }

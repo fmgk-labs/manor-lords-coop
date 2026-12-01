@@ -33,7 +33,16 @@ local MC = rawget(C, "maint") or {}; C.maint = MC
 local valid, log, send, un = A.valid, A.log, A.send, A.un
 
 MC.cfg = MC.cfg or {}
-for k, v in pairs({ readEvery = 1.0, fullEvery = 15.0, indexEvery = 10.0, slice = 40, batch = 40, sliderAfter = 4.0, sayEvery = 60.0, diffAfter = 3.0 }) do
+-- (lane 89, task 89 item 5) A FRESHER READ. Session check l89a: 28 tracker readings proven "stale" (a friend's row 3.0 to
+-- 4.1 s behind the host's), 22 of them at speed 8, where the friend ran 2.4 frames a second. The rows are this module's
+-- reads (MC.trkOf), not the component a panel draws, and both the reads and the host's lines came only as fast as the
+-- frames allowed: a pass every second of 40 components a frame (110 to 118 here: 3 frames), and no read at all while
+-- the index was built again every 10 s (40 buildings a frame over the whole list: 8 frames; at 2.4 frames a second
+-- 3.3 s). Now a pass every 0.5 s of up to 200 components in one frame, reading goes on while the index is built, and
+-- the index is built again as soon as the game's list of buildings changed its length (looked at every 0.25 s; a new
+-- building's maintenance was carried up to 10 s late, on each copy: lane 89's audit), 100 buildings a frame.
+for k, v in pairs({ readEvery = 0.5, fullEvery = 15.0, indexEvery = 10.0, slice = 100, batch = 200, sliderAfter = 4.0, sayEvery = 60.0, diffAfter = 3.0,
+                    countEvery = 0.25, readWhileIndex = true }) do
   if MC.cfg[k] == nil then MC.cfg[k] = v end
 end
 local function stat(S, k, n) S.stats[k] = (S.stats[k] or 0) + (n or 1) end
@@ -44,6 +53,7 @@ local function reset()
   MC.idx = nil; MC.ix = nil; MC.cur = {}; MC.curT = 0; MC.rd = nil
   MC.sent = {}; MC.fullT = -1e9; MC.host = {}; MC.set = {}; MC.missing = {}; MC.slT = {}; MC.diffT = {}; MC.diffSaid = {}
   MC.sayT = MC.sayT or 0; MC.noNative = nil
+  MC.ask = {}; MC.askN = 0
 end
 if not MC.cur then reset() end
 
@@ -132,23 +142,97 @@ local function readStep(S, P)
       stat(S, "mcReads", #hs)
     else stat(S, "mcReadFail") end
   end
-  if R.i >= #R.list then MC.cur = R.cur; MC.curT = os.clock(); MC.rd = nil; return true end
+  if R.i >= #R.list then MC.cur = R.cur; MC.curT = os.clock(); MC.rd = nil; MC.ask = {}; MC.askN = 0; return true end
   return false
 end
 
--- the wide sample's view of this copy (coop_world.lua section "mt"): the trackers last read here, "-" when none
-function MC.trkOf(k) local c = MC.cur and MC.cur[k]; return c and c.trk or "-" end
+-- (lane 89, round 4) A NEW BUILDING'S ROW AT ONCE. A building that came into the index was read only at the next read
+-- pass, and a pass that had begun before the index changed ended without it (its list is the index of its start): l89i
+-- day 330, the friend's row of the new 89@10345,-9038 stayed "2|1|1|-" (its trackers not read yet) for 0.4 s after the
+-- host's "2|1|1|6=0". Now the entries of a new index that this copy has not read are read in that tick (one MAINT READ)
+-- and kept in the pass that is running too. Off: Coop.maint.cfg.readNew = false.
+local function readNew(S, P)
+  local X = MC.idx; if not X then return end
+  local hs, es = {}, {}
+  for _, e in ipairs(X.list) do
+    if not MC.cur[e.k] and #hs < MC.cfg.batch and valid(e.b) then
+      local okc, mc = pcall(function() return e.b.MaintenanceComponent end)
+      if okc and mc and valid(mc) and hexOf(mc) == e.h then hs[#hs + 1] = e.h; es[e.h] = e end
+    end
+  end
+  if #hs == 0 then return end
+  P.send("MAINT READ " .. table.concat(hs, ",")); P.tick()
+  local t = readFile(P)
+  if not t then stat(S, "mcReadFail"); return end
+  for h, st, sl, trk in t:gmatch("(%x+) (%d) (%-?%d+) (%S+)") do
+    local e = es[h]
+    if e then
+      local c = { st = st, sl = sl, trk = norm(trk), h = h }
+      MC.cur[e.k] = c; if MC.rd then MC.rd.cur[e.k] = c end
+    end
+  end
+  stat(S, "mcReadNew", #hs)
+end
+
+-- (lane 89, round 21) A ROW IS NEVER "NOT READ YET". Pinned check l89as, day 326: the friend placed a sawpit 30 ms before
+-- its day turned; the day's sample read the new building's row as "2|1|1|-" for 0.13 to 0.37 s, a value the host never
+-- had: the "-" was this module not having read the building's trackers yet (the list's length is looked at every
+-- cfg.countEvery, 0.25 s; readNew reads a new building only then), not the game's own list. Now the sample hands its
+-- building over (trkOf(k, b)), and a building this module has no reading of is read then and there (one MAINT READ of
+-- its component: the game's own list of this tick). The reading is kept apart from the passes (MC.ask: nothing of
+-- what the host sends or a friend sets changes), for cfg.readEvery at most, and dropped at the end of every pass. When it
+-- cannot be read (no index yet after a load, the component gone, the native read failed, more than cfg.askMax asked
+-- since the last pass) trkOf returns nil and the sample leaves the row out: never "-" for "not read". "-" stays what
+-- the native piece says of a component with no trackers, and the answer of a copy that reads none at all (no native
+-- item, no role). Off: Coop.maint.cfg.readAsked = false (as before: "-" until the module's own read).
+local function askNow(k, b)
+  local S = rawget(C, "s"); if not (S and (S.role == "host" or S.role == "friend")) then return "-" end
+  local P = native(); if not P then return "-" end
+  if not MC.idx then return nil end
+  MC.ask = MC.ask or {}
+  local now = os.clock()
+  local a = MC.ask[k]; if a and now - a.t < MC.cfg.readEvery then return a.trk end
+  if (MC.askN or 0) >= (MC.cfg.askMax or 16) or not valid(b) then return nil end
+  local okc, mc = pcall(function() return b.MaintenanceComponent end)
+  local h = okc and mc and valid(mc) and hexOf(mc); if not h then return nil end
+  MC.askN = (MC.askN or 0) + 1
+  P.send("MAINT READ " .. h); P.tick()
+  local t = readFile(P); if not t then stat(S, "mcReadFail"); return nil end
+  local trk
+  for h2, _, _, tr in t:gmatch("(%x+) (%d) (%-?%d+) (%S+)") do if h2 == h then trk = tr end end
+  if not trk then return nil end
+  MC.ask[k] = { trk = norm(trk), t = now }; stat(S, "mcReadAsked")
+  return MC.ask[k].trk
+end
+-- the wide sample's view of this copy (coop_world.lua section "mt"): the trackers last read here; "-" when the game
+-- holds none (or this copy reads none); nil when they are not read yet and cannot be read now (the row is left out)
+function MC.trkOf(k, b)
+  local c = MC.cur and MC.cur[k]; if c then return c.trk end
+  if b == nil or MC.cfg.readAsked == false then return "-" end
+  return askNow(k, b)
+end
 
 -- ---------------------------------------------------------------- host
 local function hostSend(S, clock)
   local full = clock - MC.fullT >= MC.cfg.fullEvery; if full then MC.fullT = clock end
-  local out = {}
+  local out, changed = {}, {}
   for k, c in pairs(MC.cur) do
     local s = c.st .. "|" .. c.sl .. "|" .. c.trk
+    if MC.sent[k] ~= s then changed[#changed + 1] = k end               -- (lane 89) for the proof's notes below
     if full or MC.sent[k] ~= s then out[#out + 1] = k .. "|" .. s; MC.sent[k] = s end
   end
   for k in pairs(MC.sent) do if not MC.cur[k] then out[#out + 1] = k .. "|!"; MC.sent[k] = nil end end
   if #out == 0 then return end
+  -- (lane 89, round 2, the check) the rows this pass sends, dated to the timing proof at this moment (W.proofNote,
+  -- section mt; a no-op unless the proof is on): the check's own reads of mt were the extra pass's, 0.4 s apart, and a
+  -- friend that wrote the host's value showed it before the host's next read (l89e, l89f: poll limits of 4 and 32 ms)
+  local Wd = rawget(C, "world")
+  if Wd and Wd.cfg and Wd.cfg.proof and Wd.proofNote then
+    for _, k in ipairs(changed) do
+      local e = MC.idx and MC.idx.byKey and MC.idx.byKey[k]
+      if e and valid(e.b) then pcall(Wd.proofNote, e.b, nil, "mt"); stat(S, "mcNoted") end
+    end
+  end
   local part, len = {}, 0
   local function put(f) send("MC " .. f .. " " .. (#part > 0 and table.concat(part, ";") or "-")); stat(S, "mcLines"); part, len = {}, 0 end
   for _, e in ipairs(out) do part[#part + 1] = e; len = len + #e + 1; if len > 3000 then put("0") end end
@@ -230,6 +314,36 @@ local function friendReapply(S)
   if #cmds > 0 then P.send(table.concat(cmds, "\n")) end
 end
 
+-- (lane 89, round 4) the buildings at the end of the game's list that the index lacks (the list grew: new buildings
+-- come at its end), at most cfg.tailMax: indexed in this tick, the host's held values set on them (a friend) and read
+-- (readNew); the whole index is still built again (its order, a building gone). n is the list's length read this tick.
+local function tailAdd(S, P, from, n)
+  local X = MC.idx; local W = rawget(C, "world"); if not (X and W and W.bkey) then return end
+  local arr = S.eng.buildingArr
+  local added = {}
+  for i = from + 1, math.min(n, from + (MC.cfg.tailMax or 8)) do
+    local b = un(arr[i])
+    if valid(b) then
+      local okc, mc = pcall(function() return b.MaintenanceComponent end)
+      if okc and mc and valid(mc) then
+        local okk, k = pcall(W.bkey, b); local h = hexOf(mc)
+        if okk and k and h and not X.byKey[k] and not X.byHex[h] then
+          local e = { k = k, b = b, mc = mc, h = h }
+          X.list[#X.list + 1] = e; X.byKey[k] = e; X.byHex[h] = e; added[#added + 1] = k
+        end
+      end
+    end
+  end
+  if #added == 0 then return end
+  stat(S, "mcTailAdd", #added)
+  if S.role == "friend" then
+    local cmds = {}
+    for _, k in ipairs(added) do local H = MC.host[k]; if H then applyOne(S, P, k, H, cmds, false) end end
+    if #cmds > 0 then P.send(table.concat(cmds, "\n")) end
+  end
+  readNew(S, P)
+end
+
 -- the slider: the host's, when this copy's has differed for cfg.sliderAfter s (an action that was lost)
 local function friendSlider(S, clock)
   local T = rawget(C, "town")
@@ -300,11 +414,24 @@ local function tick(S, clock)
     return
   end
   if MC.noNative then MC.noNative = nil; say("the native item MAINT is available") end
+  -- (lane 89) the list of buildings changed its length: the index is built again now, not at its 10 s turn
+  if MC.idx and not MC.ix and MC.cfg.countEvery and clock - (MC.cntT or -1e9) >= MC.cfg.countEvery then
+    MC.cntT = clock
+    local okN, n = pcall(function() return #S.eng.buildingArr end)
+    if okN and type(n) == "number" and n ~= MC.idxN then
+      MC.idxT = -1e9; stat(S, "mcCountIndex")
+      if MC.cfg.readNew ~= false and MC.idxN and n > MC.idxN then tailAdd(S, P, MC.idxN, n) end   -- (lane 89, round 4)
+    end
+  end
   if MC.ix or not MC.idx or clock - (MC.idxT or -1e9) >= MC.cfg.indexEvery then
     local before = MC.idx
     indexStep(S)
-    if MC.idx ~= before and S.role == "friend" then friendReapply(S) end
-    if MC.ix then return end                              -- one thing a frame
+    if MC.idx ~= before then
+      pcall(function() MC.idxN = #S.eng.buildingArr end)
+      if S.role == "friend" then friendReapply(S) end
+      if MC.cfg.readNew ~= false then readNew(S, P) end                 -- (lane 89, round 4) after the host's values are set
+    end
+    if MC.ix and not (MC.cfg.readWhileIndex and MC.idx) then return end   -- one thing a frame (lane 89: the reads go on)
   end
   if MC.rd or clock - MC.curT >= MC.cfg.readEvery then
     if readStep(S, P) then

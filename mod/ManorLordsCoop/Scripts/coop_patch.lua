@@ -226,6 +226,58 @@ function P.release(h)
   return true, "sent"
 end
 
+-- (lane 82, task 82d) A squad's rally status (Squad.rallyingStatus: 1 rallying, 2 ready) set from -> to here (native
+-- RALLYST, coop_rallyst.h: the game's own squad lookup, one byte; refused unless the byte now is "from"). A friend's
+-- game never takes a unit from rallying to ready when the mod's names step put its last man in (the game's test runs
+-- only in its own kit path), so the mirror writes the host's status. A refusal "unavailable" (no native piece, an
+-- older one without RALLYST, another game build, a fault) switches it off for the session (P.rsOff = why).
+--   P.rallySet(h, from, to) -> true, "was=1 now=2 n=.. eq=.. as=.." | false, why
+--   P.rallyGet(h)           -> { rs, n, eq, as, id } | nil, why
+local function rallyAsk(h, rest)
+  local S = C.s
+  if P.rsOff then return nil, P.rsOff end
+  if not P.fn then return nil, "DLL not loaded" end
+  if not (S and A.valid(S.sc)) then return nil, "no SquadComponent" end
+  h = math.tointeger(tonumber(h)); if not h or h == 0 then return nil, "bad squad number" end
+  local addr = S.sc:GetAddress()
+  if not addr or addr == 0 then return nil, "no SquadComponent address" end
+  local r, why = P.ask("RALLYST", addrText(addr) .. " " .. h .. " " .. rest)
+  if not r then
+    why = tostring(why)
+    -- a DLL that does not know the command (older than 0.9.33) logs "unknown command ignored" and writes no answer:
+    -- off after 3 such asks in a row (one missed answer is not taken as that)
+    if why == "no answer from the DLL" then P.rsNoAns = (P.rsNoAns or 0) + 1 else P.rsNoAns = 0 end
+    if why:find("unavailable", 1, true) or why:find("exception", 1, true) or (P.rsNoAns or 0) >= 3 then P.rsOff = why; log("RALLYST off for this session: %s", why) end
+    return nil, why
+  end
+  P.rsNoAns = 0
+  return r
+end
+function P.rallySet(h, from, to)
+  local r, why = rallyAsk(h, string.format("%d %d", from, to))
+  if not r then return false, why end
+  return true, r
+end
+-- (lane 82, task 82j) A squad's ralliedOnDay (Squad +344h, the day of its last call-up) set from -> to here: RALLYST's
+-- day form (0.9.38; refused unless the stamp now is "from"). A DLL without the form (0.9.33 to 0.9.37) answers "refused
+-- needs <token> ...": the day step is then off for the session (P.rodOff), so it does not ask again every look.
+--   P.rallyDay(h, from, to) -> true, "day was=.. now=.. rs=.." | false, why
+function P.rallyDay(h, from, to)
+  if P.rodOff then return false, P.rodOff end
+  local r, why = rallyAsk(h, string.format("day %d %d", from, to))
+  if not r then
+    why = tostring(why)
+    if why:find("needs <token>", 1, true) then P.rodOff = "no day form in this DLL (older than 0.9.38)"; log("RALLYST day form off for this session: %s (%s)", P.rodOff, why) end
+    return false, why
+  end
+  return true, r
+end
+function P.rallyGet(h)
+  local r, why = rallyAsk(h, "?")
+  if not r then return nil, why end
+  return { rs = tonumber(r:match("rs=(%-?%d+)")), n = tonumber(r:match("n=(%-?%d+)")), eq = tonumber(r:match("eq=(%-?%d+)")), as = tonumber(r:match("as=(%-?%d+)")), id = tonumber(r:match("id=(%-?%d+)")) }
+end
+
 -- Finish a construction site with the game's own finishConstruction (native, RVA 4d0b370 in 0.8.117): the routine the
 -- builder's hammer calls when all goods are delivered and no part needs more work. building = the SMBuildingMaster
 -- object. The routine has no "already built" guard at its start (static read, README): a second call repeats its side
@@ -706,6 +758,41 @@ function P.keepCart(mode)
   if mode == "off" then P.send("KEEPCART OFF")
   else P.send("KEEPCART ON"); P.send(mode == "skip" and "KEEPCART SKIP ON" or "KEEPCART SKIP OFF") end
   P.tick()
+  return true
+end
+-- (lane 88, round 16) RETKEEP (coop_patch 0.9.31): a friend's ox keeps its timber cart at its own newTask_returnCart
+-- with no owner building. P.retKeep(mode) "off" | "count" | "skip"; P.retKeepSet(units) the listed oxen.
+local rkChk, rkOk = -100, false
+local function rkAvail()
+  local t = os.clock()
+  if t - rkChk > 10.0 then rkChk = t; local it = P.status().items.RETKEEP; rkOk = it ~= nil and it.state ~= "unavailable" end
+  return rkOk
+end
+function P.retKeep(mode)
+  if not (P.fn and rkAvail()) then return false end
+  if mode == "off" then P.send("RETKEEP OFF")
+  else P.send("RETKEEP ON"); P.send(mode == "skip" and "RETKEEP SKIP ON" or "RETKEEP SKIP OFF") end
+  P.tick()
+  return true
+end
+-- (lane 88, round 18) P.retKeep2(on): RETKEEP SKIP2 (coop_patch 0.9.32): a listed hand-cart carrier keeps its cart
+-- when Region::assignFamily (a family move) calls newTask_returnCart. A 0.9.31 DLL has no skip2 (its status line names
+-- no "skip2="): nothing is sent. The list (P.retKeepSet) carries oxen and carriers alike (each rule takes its own good).
+function P.retKeep2Avail()
+  if not (P.fn and rkAvail()) then return false end
+  local it = P.status().items.RETKEEP
+  return it ~= nil and tostring(it.why or ""):find("skip2=", 1, true) ~= nil and tostring(it.why or ""):find("site2=found", 1, true) ~= nil
+end
+function P.retKeep2(on)
+  if not P.retKeep2Avail() then return false end
+  P.send(on and "RETKEEP SKIP2 ON" or "RETKEEP SKIP2 OFF"); P.tick()
+  return true
+end
+function P.retKeepSet(units)
+  if not (P.fn and rkAvail()) then return false end
+  local s = {}
+  for i = 1, math.min(#units, 256) do s[#s + 1] = string.format("%X", units[i]) end   -- (0.9.32: 256; a 0.9.31 DLL refuses more than 64)
+  P.send("RETKEEP SET " .. (#s > 0 and table.concat(s, ",") or "-")); P.tick()
   return true
 end
 function P.keepCartSet(units)

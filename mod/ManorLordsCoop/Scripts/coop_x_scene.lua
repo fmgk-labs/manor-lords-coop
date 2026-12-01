@@ -60,6 +60,7 @@ Q.S = nil
 local cfg = {
   budget = 0.30,       -- milliseconds a frame for pieces while nothing waits (the look-up pass)
   budgetFirst = 3.0,   -- ... at least, until every building was read once after a world was loaded
+  slotTypes = { [119] = true },   -- (lane 89, round 11) building types whose slots are logged once per pause (Q.pauseSlots)
   -- (lane 87, round 2: design_upgrades.txt 7) ... while any read, hot read or action waits. This replaces three tiers
   -- (1.0 ms after work had waited a second, 2.5 ms over 16 reads waiting or for a hot building's actions): in u87j
   -- the reads waited in the priority set for most of the friend's picture-off time (192.5 of 256 s in the legs over
@@ -68,6 +69,29 @@ local cfg = {
   budgetWork = 8.0,
   lenEvery = 3.0,      -- seconds: every building's look-up number this often
   goodsEvery = 1.5,    -- seconds: a building's shown goods read again at most this often
+  -- (lane 87, round 3: report 31) THE GOODS IN THE FRAME OF A STOCK CHANGE. The game redraws a building's goods in the
+  -- frame its stock changes (g87a: host 250 of 275 redraws, friend 166 of 168 in the frame of its own write); the
+  -- reads on the stock hints came 0.29 s (host) and 0.24 s (friend) after, at the median, up to 1.7 s
+  goodsLaterTicks = 10, -- a second whole goods read this many frames after a stock change (g87a: two type-18
+                        --   buildings swap their shown goods 2 to 9 frames after an output, 18 of the 25 untied)
+  goodsLater2 = 2.5,    -- (lane 87, round 6: report 36 B) seconds after a stock change: a third whole goods read (0:
+                        --   off). The game redraws a building's goods again up to about 2.2 s after a write (c87cb,
+                        --   g87p: 0.30 to 2.21 s), past the second read; by seconds, not frames (the rig ran 5 to 9
+                        --   frames a second, a player's game 30 to 60). The places count calls a move "late" within it
+  goodsNowMax = 12,     -- whole goods reads a frame for stock changes (the rest the next frame)
+  goodsNowOn = true,    -- (lane 87, round 3) the switch of every path of the goods change (G1, G2, G3, the site
+                        --   watch, F3): false is the code before them (a block run switches it on and off)
+  placesOn = false,     -- (lane 87, round 4: report 34 G, H) OFF: built, not proven in a game (the block pair g87n +
+                        --   g87o had no own-game redraw outside the bar in its on blocks). When on: a native record
+                        --   whose goods places' hash (pl, coop_patch
+                        --   0.9.30 on; coop_snap.lua asks for it while this and goodsNowOn are on) moved with its stock
+                        --   the same: read whole in that frame and again goodsLaterTicks frames later, as G2. A copy's
+                        --   own game shows another set of goods pieces when a place's own list changes (a villager's
+                        --   take or put) though the building's stock does not (c87pa to c87pc: 5 of 5 such redraws
+                        --   on the friend moved the hash; g87l 18@9400,7460 1.15 s outside from one)
+  siteWatch = 2.0,      -- (the site watch) seconds a friend's building being built or upgraded is read whole every
+                        --   frame after a make there, renewed at each read while its made actors stand (g87e
+                        --   118@9820,6620: its own part came 0.93 s after the make; g87h 25@9120,7100: 8 s after)
   roundEvery = 30.0,   -- seconds: every building read once in a round this often
   spawnPerFrame = 2,   -- new actors a frame (friend) (lane 87, round 3: no longer a limit: a building's plan is carried
                        --   out whole in one frame, see actsWhole)
@@ -76,6 +100,7 @@ local cfg = {
   keyBurst = 4,        -- buildings sent a frame when everything is sent again (host)
   maxLine = 2500,      -- characters of pieces in one line
   cartEvery = 0.4,     -- seconds between two looks at the carts (host)
+  finishLook = true,   -- (lane 89, round 17) host: a cart look before its own "built" line (Q.cartsNow); false: at the next look
   cartEveryF = 0.2,    -- ... on a friend (its own cart that starts to move is hidden within this time)
   cartFind = 30.0,     -- seconds between two searches of every handcart object (a safety net besides NotifyOnNewObject)
   cartGlide = 0.4,     -- seconds a drawn cart takes to move to the host's next place
@@ -166,6 +191,7 @@ local function resolve(S, key)
     b, l = resolveAt(arr, r.pos + 1, key)
     if b and addrOf(b) == a then Q.hint[key] = r.pos + 1; bump("hintMoved"); return b, l end
   end
+  local why = "its address is not in the list (gone)"
   for j = 1, #arr do
     local okX, x = pcall(atIndex, arr, j)
     if okX and valid(x) then
@@ -173,11 +199,20 @@ local function resolve(S, key)
       if okA and xa == a then
         b, l = resolveAt(arr, j, key)
         if b then Q.hint[key] = j; bump("hintFound"); return b, l end
+        -- (lane 87, round 3: the coordinator's item 3) the same building under another key: its type changed in place
+        -- (72@ to 99@ at an upgrade's start, 3@ to 8@): the old key was read again and again by its hot reads (every
+        -- 0.5 s for 10 s: the 18 to 21 lost a run). Its hot reads and marks stop here; the new key has its own.
+        local okK, nk = pcall(keyOf, x)
+        why = "its building is now " .. tostring(okK and nk or "?")
+        Q.hot[key] = nil; Q.hotAt[key] = nil; Q.hotFast[key] = nil; Q.pri[key] = nil
+        for i = #Q.hotQ, 1, -1 do if Q.hotQ[i] == key then table.remove(Q.hotQ, i) end end; Q.hotQd[key] = nil
+        Q.keyAddr[key] = nil; bump("resolveRenamed")
         break
       end
     end
   end
   bump("resolveLost")
+  local lk = Q.lostKeys; if lk then lk[key] = (lk[key] or 0) + 1; if lk[key] == 1 then log("a key not found: %s (%s)", key, why) end end
   return nil
 end
 
@@ -281,12 +316,17 @@ local function readRec(x, c, B)
   local mo = c.StaticMesh; if not valid(mo) then return nil end
   local m = meshPath(mo); if not m then return nil end
   if Q.matsOf[m] == nil then Q.matsOf[m] = matsOf(c) end
-  local tail = tailOf(x:K2_GetActorLocation(), x:K2_GetActorRotation(), x:GetActorScale3D(), B)
+  local L = x:K2_GetActorLocation()
+  local Rr = x:K2_GetActorRotation()
+  local tail = tailOf(L, Rr, x:GetActorScale3D(), B)
   local s = m .. ":" .. tail
   local okX, xs, nx = pcall(extrasOf, x, c, B)                         -- (lane 87, the cottage pieces)
   if not okX then xs, nx = nil, 0; bump("extraReadErr") end
   if xs then for _, e in ipairs(xs) do s = s .. "|" .. e.s end; bump("extraRead", #xs) end   -- (e.s: the match form)
-  return { m = m, t = tail, s = s, h = strHash(s), x = xs, nx = nx }
+  local bx, by, bz = pieceOrigin(B)
+  -- px, py: the place in whole cm from the building's origin, as in the tail (lane 89, round 15: see readSlot); pz, pw:
+  -- its height and turn, as in the tail too (round 16, item 5)
+  return { m = m, t = tail, s = s, h = strHash(s), x = xs, nx = nx, px = rnd(L.X) - bx, py = rnd(L.Y) - by, pz = rnd(L.Z) - bz, pw = rnd(Rr.Yaw) % 360 }
 end
 
 -- read list place j of the building (x the actor there now): visibility only when the same actor stands there
@@ -301,6 +341,31 @@ local function fullOf(x, B)
   local c = x.StaticMeshComponent
   return (not x.bHidden) and c:IsVisible(), readRec(x, c, B)
 end
+-- (lane 89, round 15, item 3: l89ae s8, and l89f, l89i, l89s s8: the rival's construction yard 119@10400,6880 drawn
+-- with one log (mega_log_straightend) at another place on each copy at a pause) A GOODS PIECE THE GAME MOVED IN PLACE.
+-- The game shows a building's goods by placing its goods actors (the Resources list) and, as the stock changes, it puts
+-- the same actors at other places: at l89ae's s8 pause this copy (a friend) had place 183 recorded at the host's log's
+-- place (67:-160, turn 116: shown, so nothing to correct) while the actor stood at 25:-145 (turn 65), and place 184
+-- recorded at 25:-145 stood at -12:-125 (turn -46): the pause's slot log, "moved 2" (31 friend-side pauses of 11 runs
+-- logged, this the only one with a move, and the only one whose drawn parts differed). A known actor's visibility alone was read
+-- (three of four goods reads do not even read its address), so the record kept the old place for good. Now a goods
+-- place whose game mesh is shown has its actor's place read too (one call), and when it is not the recorded one the
+-- piece is read in full (as a new actor would be): the host sends the new place, a friend's plan hides or shows by the
+-- piece's place of now. A piece this module hid (a friend's own) keeps that mark. Off: Coop.scene.cfg.goodsMoveCheck =
+-- false (as before). The parts list (the yard's stools, fences, sheds: built once) is not checked.
+-- (lane 89, round 16, item 5) the check compared x and y only: a piece the game put at the same spot at another height (a
+-- stack) or turn was missed. Now the height (from the same location read) and the turn (one more call,
+-- K2_GetActorRotation, the tail's own rnd(Yaw) % 360) are compared too; a record from before (no pz / pw) by x and y.
+-- Off: Coop.scene.cfg.goodsTurnCheck = false (x, y and height only, no extra call).
+-- (item 4) THE COST: every place read is counted (placeReads) with its time (msPlace, os.clock steps in ms: summed over
+-- many calls); cfg.goodsMoveEvery = n checks each shown piece at every n-th goods read of its building (a slice in turn,
+-- 1 = every read); the counts go to the log once a minute (cost line).
+local function placeOf(x, B, turn)
+  local L = x:K2_GetActorLocation()
+  local bx, by, bz = pieceOrigin(B)
+  local w; if turn then w = rnd(x:K2_GetActorRotation().Yaw) % 360 end
+  return rnd(L.X) - bx, rnd(L.Y) - by, rnd(L.Z) - bz, w
+end
 local function readSlot(Bd, j, x, B, trust)
   local slot = Bd.slots[j]
   -- trust: the building's lists kept their lengths since its last read and this read is one of three of four goods
@@ -308,26 +373,45 @@ local function readSlot(Bd, j, x, B, trust)
   local a
   if trust and slot and slot.rec ~= nil then a = slot.a
   else local okA, aa = pcall(addrOf, x); if not okA or not aa then Bd.slots[j] = nil; return end; a = aa end
+  local moved, wasMine, gameVis = false, false, nil
   if slot and slot.rec ~= nil and (slot.a == a) then
     if slot.rec then
       local okV, v = pcall(visOf, x)
       local on = okV and v == true
-      slot.vis = on                                                   -- (lane 87, round 3: V) the game's own mesh visibility
-      if on and slot.mine then local okH, h = pcall(hiddenOf, x); on = okH and h == false end
-      slot.on = on
-      -- (lane 87, the cottage pieces) a piece with other mesh components is read again in full (the game may show or
-      -- hide one of them; its text then changes)
-      if (slot.rec.nx or 0) > 0 and not trust then
-        local okF, _, rec2 = pcall(fullOf, x, B)
-        if okF and rec2 and rec2.s ~= slot.rec.s then slot.rec = rec2; bump("extraChanged") end
+      -- (lane 89, round 15, item 3) a shown goods piece: is it where it was read?
+      local every = tonumber(cfg.goodsMoveEvery) or 1
+      if on and slot.rec.px and Bd.n1 and j > Bd.n1 and cfg.goodsMoveCheck ~= false and (every <= 1 or (j + (Bd.gr or 0)) % every == 0) then
+        local turn = cfg.goodsTurnCheck ~= false and slot.rec.pw ~= nil
+        local tp = os.clock()
+        local okL, lx, ly, lz, lw = pcall(placeOf, x, B, turn)
+        Q.placeReads = (Q.placeReads or 0) + 1; Q.msPlace = (Q.msPlace or 0) + (os.clock() - tp) * 1000   -- (round 16, item 4)
+        if okL and lx and (lx ~= slot.rec.px or ly ~= slot.rec.py or (slot.rec.pz ~= nil and lz ~= slot.rec.pz) or (turn and lw ~= slot.rec.pw)) then
+          moved, wasMine, gameVis = true, slot.mine == true, on
+          bump("goodsMoved")
+          if lx == slot.rec.px and ly == slot.rec.py then bump("goodsMovedTurnOrHeight") end
+          if (Q.stats.goodsMoved or 0) <= 20 then log("a goods piece moved in place: %s place %d, %s now at %d:%d:%d:%s (read %s)", tostring(Bd.key), j, tostring(slot.rec.m and slot.rec.m:match("([^/%.]+)%.[^/%.]+$")), lx, ly, lz, tostring(lw), tostring(slot.rec.t)) end
+        end
+      end
+      if not moved then
+        slot.vis = on                                                 -- (lane 87, round 3: V) the game's own mesh visibility
+        if on and slot.mine then local okH, h = pcall(hiddenOf, x); on = okH and h == false end
+        slot.on = on
+        -- (lane 87, the cottage pieces) a piece with other mesh components is read again in full (the game may show or
+        -- hide one of them; its text then changes)
+        if (slot.rec.nx or 0) > 0 and not trust then
+          local okF, _, rec2 = pcall(fullOf, x, B)
+          if okF and rec2 and rec2.s ~= slot.rec.s then slot.rec = rec2; bump("extraChanged") end
+        end
       end
     end
-    Q.nFast = Q.nFast + 1; return
+    if not moved then Q.nFast = Q.nFast + 1; return end
   end
   local okF, on, rec = pcall(fullOf, x, B)
   if not okF then on, rec = false, nil end
   if rec == nil then rec = false end                                   -- not readable as a piece: not counted
   Bd.slots[j] = { a = a, rec = rec, on = on and rec and true or false, vis = on and true or false }
+  -- (lane 89, round 15, item 3) the same actor, hidden by this module: still hidden, its game mesh shown
+  if moved and wasMine then local ns = Bd.slots[j]; ns.mine = true; ns.on = false; ns.vis = gameVis end
   bump("readFull")
 end
 
@@ -341,7 +425,7 @@ local function drawnSum(key, Bd)
 end
 
 local setHost, stalls                                                  -- defined further down
-local function bld(key) local Bd = Q.B[key]; if not Bd then Bd = { slots = {}, n = 0 }; Q.B[key] = Bd end; return Bd end
+local function bld(key) local Bd = Q.B[key]; if not Bd then Bd = { slots = {}, n = 0, key = key }; Q.B[key] = Bd end; return Bd end
 
 -- ================================================================ host: sending
 local function numbered(m)
@@ -600,7 +684,34 @@ local function doAct(S, act, spawns)
   return true
 end
 
+-- (lane 87, round 3: the coordinator's item 1, F3) g87e 4@10880,6860: at this copy's own finish its game showed the
+-- finished building's pieces while the host's picture of the site was held (flipHold), and its own actors made for the
+-- site's pieces stood beside the same pieces of its own game (0.45 s). Now, while a host picture is held so, the made
+-- actors whose piece this copy's game draws itself are removed (those of the plan's removals only; no hide, show or
+-- make: the held picture is of the other state)
+local function flipRemove(S, key, Bd)
+  if not cfg.goodsNowOn then return end
+  local md = Q.made[key]; if not md or #md == 0 or not Q.hostCnt[key] then return end
+  local acts = plan(key, Bd); if not acts then return end
+  local drawn = {}
+  for j = 1, Bd.n do local s = Bd.slots[j]; if s and s.on and s.rec then drawn[s.rec.s] = true end end
+  local n = 0
+  for _, a in ipairs(acts) do                                         -- removals first, by falling index
+    if a[1] == "remove" then local e = md[a[3]]; if e and drawn[e.s] then doAct(S, a, 0); n = n + 1 end end
+  end
+  if n > 0 then bump("flipRemoved", n) end
+end
+
 local function friendFinish(S, key, Bd, ownSt)
+  -- (lane 87, round 3: the site watch, see below) renewed at every read of a building being built or upgraded while
+  -- this copy's made actors stand there (g87h 25@9120,7100: its own part came 8 s after the actor was made)
+  if cfg.goodsNowOn and ownSt and ownSt ~= 0 then
+    local md = Q.made[key]
+    if md and #md > 0 then
+      if not Q.siteWatch[key] then bump("siteWatches") end
+      Q.siteWatch[key] = os.clock() + cfg.siteWatch
+    end
+  end
   local want = Q.hostCnt[key]; if not want then return end
   -- (lane 87) this copy's building changed its state a moment ago (an upgrade's start or finish, a site's finish): a
   -- host picture of the state before is not acted on (a finish: both games reveal the pieces; the picture of before
@@ -614,11 +725,13 @@ local function friendFinish(S, key, Bd, ownSt)
   if hs ~= nil and ownSt ~= nil then
     local hsAt = Q.hostStAt and Q.hostStAt[key]
     if hs ~= ownSt and ((fa and now - fa < cfg.flipHold) or (hsAt and now - hsAt < cfg.flipHold)) then
-      Bd.ok = false; bump("flipHeld"); Q.holdSince = Q.holdSince or {}; Q.holdSince[key] = Q.holdSince[key] or now; return
+      Bd.ok = false; bump("flipHeld"); Q.holdSince = Q.holdSince or {}; Q.holdSince[key] = Q.holdSince[key] or now
+      flipRemove(S, key, Bd); return
     end
     if fa and now - fa < cfg.flipHold and hs == ownSt then bump("flipSame") end
   elseif fa and now - fa < cfg.flipHold and ((Q.hostAt and Q.hostAt[key]) or -1e9) < fa then
-    Bd.ok = false; bump("flipHeld"); Q.holdSince = Q.holdSince or {}; Q.holdSince[key] = Q.holdSince[key] or now; return
+    Bd.ok = false; bump("flipHeld"); Q.holdSince = Q.holdSince or {}; Q.holdSince[key] = Q.holdSince[key] or now
+    flipRemove(S, key, Bd); return
   end
   if Q.holdSince and Q.holdSince[key] then                           -- (lane 87, round 3) how long a hold lasted
     local d = (now - Q.holdSince[key]) * 1000; Q.holdSince[key] = nil
@@ -630,10 +743,60 @@ local function friendFinish(S, key, Bd, ownSt)
   -- a new plan for this building replaces the actions of an older one still waiting
   local keep = {}; for _, a in ipairs(Q.acts) do if a[2] ~= key then keep[#keep + 1] = a end end; Q.acts = keep
   local acts = plan(key, Bd)
+  -- (lane 87, round 3: the coordinator's item 1, THE SITE WATCH) g87e 118@9820,6620: the host's picture of a site
+  -- showed a part its builders had just reached and this copy drew it at once with its own actor; its own game showed
+  -- a part of its own 0.93 s later (another record than the host's piece: g87f 715.911, it hid its own and kept the
+  -- actor), and both stood until its next read of the site (0.70 s one over). A building being built or upgraded is
+  -- now read whole every frame for siteWatch s after any make there, and on while its made actors stand (goodsStep;
+  -- renewed at the head of this function), so its own part, when it comes, is acted on in the frame this module
+  -- sees it
+  if acts and cfg.goodsNowOn and ownSt and ownSt ~= 0 then
+    for _, a in ipairs(acts) do if a[1] == "make" then Q.siteWatch[key] = now + cfg.siteWatch; bump("siteWatches"); break end end
+  end
   if acts and #acts > 0 then
     for _, a in ipairs(acts) do Q.acts[#Q.acts + 1] = a end; bump("fixes")
     Q.planNew = Q.planNew or {}; Q.planNew[key] = true                  -- (lane 87, round 3) carried out in this frame
   end
+end
+-- (lane 87, round 5: report 35 B) THE PLACES COUNT, passive. A friend's record whose goods places' hash moved with its
+-- stock the same (hotStep notes it in Q.plEv, only while the record carries the field) is settled at that building's
+-- next read, whatever asked for it: the frames and seconds it waited, whether that read made a plan (the friend's own
+-- redraw put right) and whether the host's picture changed meanwhile, by kind: "own" (no stock change in the
+-- goodsLaterTicks frames before: the friend's own game) or "late" (a write's late redraw, which goodsLater's second read
+-- waits for). A read that finds lists of other lengths leaves it out. No read and no act of its own: with cfg.placesOn
+-- the read is the places read itself, in that frame.
+local function plSettle(S, key, Bd, ev, planMade)
+  if not Bd or Bd.n ~= ev.n or Bd.n1 ~= ev.n1 then
+    bump("placesLen")
+    log("places %s at %s: lists of another length at its read (parts %s of %s, places %s of %s): left out", ev.kind, key,
+      tostring(Bd and Bd.n1), tostring(Bd and Bd.n), tostring(ev.n1), tostring(ev.n))
+    return
+  end
+  local tag = ev.kind == "own" and "Own" or "Late"
+  local hostMoved = Q.hostSum[key] ~= ev.hs or Q.hostN[key] ~= ev.hn
+  local fr, secs = (S.ticks or 0) - ev.tk, os.clock() - ev.t
+  bump("placesRead" .. tag)
+  if planMade then bump("placesPlan" .. tag) end
+  if hostMoved then bump("placesHost" .. tag) end
+  if planMade and not hostMoved then
+    bump("placesCaught" .. tag); bump("placesWaitFr" .. tag, fr); bump("placesWaitMs" .. tag, secs * 1000)
+    Q.stats["placesWaitMaxMs" .. tag] = math.max(Q.stats["placesWaitMaxMs" .. tag] or 0, secs * 1000)
+  end
+  if ev.kind == "own" or planMade then
+    log("places %s at %s (stock the same for %s frames): read after %d frames (%.2f s), plan %s, host's picture %s, %s", ev.kind,
+      key, ev.since > 1e8 and "all" or tostring(ev.since), fr, secs, planMade and "made" or "none",
+      hostMoved and "changed" or "the same", cfg.placesOn and "the places read on" or "count only")
+  end
+end
+local friendFinishRead = friendFinish
+friendFinish = function(S, key, Bd, ownSt)
+  local ev = Q.plEv and Q.plEv[key]
+  if not ev then return friendFinishRead(S, key, Bd, ownSt) end
+  Q.plEv[key] = nil
+  local f0 = Q.stats.fixes or 0
+  local r = friendFinishRead(S, key, Bd, ownSt)
+  pcall(plSettle, S, key, Bd, ev, (Q.stats.fixes or 0) > f0)
+  return r
 end
 
 -- (lane 87, round 3: the lead's item 2) ONE BUILDING'S PLAN WHOLE IN ONE FRAME. A plan was carried out a few actions a
@@ -706,12 +869,19 @@ local function actsWhole(S, t0, budget, only)
   Q.acts = rest
 end
 
+local readGoodsNow                                                  -- (lane 87, round 3: defined with the goods reads)
 -- (lane 87, round 3) THIS COPY'S OWN CALL CHANGED A BUILDING'S STATE: a site finished on the host's word
 -- (coop_sites.lua finishHere), an upgrade, an extension or an artisan change begun (coop_x_people.lua doUpgrade,
 -- coop_town.lua's UPGRADE order). The native table shows the change up to 0.1 s later; now the building is read first
 -- in the next frame (after the game's own change of its pieces), and the plan that read makes is carried out in that
 -- same frame (actsWhole). Counter changedHere.
-function Q.changedHere(b)
+-- (lane 87, round 3: the coordinator's item 1, THE FINISH READ) now = true (coop_sites.lua's finish: the game's own
+-- finishConstruction ran inside the call and showed the finished building's pieces at once): a friend reads it whole
+-- in this call too, after the marks above (its flip time: a host picture of the site is then held, F3 takes its made
+-- actors that double its own pieces away; a picture of the finished building is acted on). g87f and g87g:
+-- 4@10880,6860's actors for the site stood one tick beside its own finished pieces (0.20 and 0.15 s), in both kinds of
+-- block, until the read of the next frame (the native records show the state a frame late). Counter changedNow.
+function Q.changedHere(b, now_)
   if not (Q.S and valid(b) and Q.hot) then return end
   local okK, key = pcall(keyOf, b); if not okK or not key then return end
   local now = os.clock()
@@ -721,6 +891,11 @@ function Q.changedHere(b)
   Q.hotAt[key] = now                                                -- (the hot loop would read it in this very tick)
   if Q.S.role == "friend" and Q.acts and #Q.acts > 0 then
     local keep = {}; for _, a in ipairs(Q.acts) do if a[2] ~= key then keep[#keep + 1] = a end end; Q.acts = keep
+  end
+  local S = C.s
+  if now_ and cfg.goodsNowOn and S and S.role == "friend" and Q.S == S and Q.world == S.worlds and S.eng then
+    local ok = pcall(readGoodsNow, S, key, true)
+    bump(ok and "changedNow" or "changedNowErr")
   end
 end
 
@@ -779,6 +954,115 @@ local function noteState(key, a, st, clock)
     if flip or st % 2 == 1 then Q.hotFast[key] = clock + cfg.hotAfter end     -- being upgraded, or a change: hotEvery
   end
 end
+-- (lane 87, round 3: report 31 B, G1 to G3) A WHOLE GOODS READ NOW: a building's goods places read in this frame
+-- (its parts stay: read before, the lists of the same lengths), its picture sent (host) or its plan carried out
+-- (friend) in this frame. A hot building (a site, an upgrade) and a full read (the site watch) read its parts too; one
+-- not read whole before, or whose lists changed, is marked for the usual read. Returns whether its shown goods changed.
+local function goodsSig(Bd)
+  local s = 0
+  for j = (Bd.n1 or 0) + 1, Bd.n do local x = Bd.slots[j]; if x and x.on and x.rec then s = (s + x.rec.h * (j + 7)) % 9007199254740881 end end
+  return s
+end
+readGoodsNow = function(S, key, full)
+  -- (lane 87, round 3: the coordinator's item 1) a hot building (a site, an upgrade) is read whole, its parts too, in
+  -- the call: g87e 99@9200,7300, its own write's redraw answered a tick late when it went to the hot queue
+  if Q.hot and Q.hot[key] then full = true; bump("goodsHot") end
+  local b, B = resolve(S, key)
+  if not b then return nil end
+  local Bd = Q.B[key]
+  local P, R, n1, n2
+  pcall(function() P = b.buildings; R = b.Resources; n1 = #P; n2 = #R end)
+  local same = n1 and Bd and Bd.n1 == n1 and Bd.n == n1 + n2
+  if not same then
+    -- (lane 87, round 3: the finish read) a full read of a building whose lists changed length (a finish, an
+    -- upgrade's start) reads it whole now, as a new read over frames would (every place's actor checked again)
+    if not (full and n1) then
+      if not Q.pri[key] then Q.pri[key] = true end
+      bump("goodsQueued"); return nil
+    end
+    Bd = bld(key); Bd.n1 = n1; bump("goodsRelen")
+  end
+  if Q.job and Q.job.key == key then Q.job = nil end                  -- a read of it going on: this one instead
+  local okS0, s0 = pcall(stateOf, b)
+  local before = goodsSig(Bd)
+  Bd.gr = (Bd.gr or 0) + 1
+  local trust = same and Bd.gr % 4 ~= 0
+  for j = (full and 1 or n1 + 1), n1 + n2 do
+    local x; pcall(function() if j <= n1 then x = P[j] else x = R[j - n1] end end)
+    if x then readSlot(Bd, j, x, B, trust and j > n1) end
+  end
+  if not same then for j = n1 + n2 + 1, Bd.n do Bd.slots[j] = nil end; Bd.n = n1 + n2 end
+  bump("reads"); bump("goodsWhole"); Q.lastWhat = "goods " .. key
+  local changed = goodsSig(Bd) ~= before
+  local okS1, s1 = pcall(stateOf, b)
+  local st = (okS0 and okS1 and s1 == s0) and s1 or -1
+  if S.role == "host" then hostFinish(key, Bd, B, st)
+  else
+    friendFinish(S, key, Bd, st >= 0 and st or nil)
+    if Q.planNew and Q.planNew[key] then actsWhole(S, os.clock(), math.huge, { [key] = true }); Q.planNew[key] = nil end
+  end
+  return changed
+end
+-- (G1) a friend's facts module has just written this building's stock (exact mode, coop_facts.lua doOp): the game
+-- redrew its goods in the write itself, so they are read now, inside that module's tick, whatever order the modules
+-- tick in (pairs over the modules: it differs from one start of the game to the next)
+function Q.goodsNow(key)
+  local S = C.s
+  if not (cfg.goodsNowOn and S and S.role == "friend" and Q.S == S and Q.world == S.worlds and S.eng and Q.goodsDue) then return end
+  bump("goodsNow")
+  local ok, changed = pcall(readGoodsNow, S, key)
+  if ok then Q.g1[key] = { t = S.ticks or 0, changed = changed } else bump("goodsNowErr") end
+end
+-- (G2) this frame's stock changes from the native records (hotStep), and the second read goodsLaterTicks frames later
+local function goodsStep(S)
+  if not cfg.goodsNowOn then Q.goodsDue = {}; Q.goodsLater = {}; Q.goodsLater2 = {}; Q.siteWatch = {}; Q.placesDue = {}; return end
+  local n, tk = 0, S.ticks or 0
+  -- (the site watch) a building being built or upgraded, siteWatch s after a make there or after its last read with
+  -- made actors standing, read whole every frame; a read whose plan changed something is counted (siteWatchFixed:
+  -- the watch at work). A building not found is not renewed, so it leaves the watch siteWatch s on
+  local now, keys = os.clock(), {}
+  for key in pairs(Q.siteWatch) do keys[#keys + 1] = key end
+  for _, key in ipairs(keys) do
+    if now >= Q.siteWatch[key] then Q.siteWatch[key] = nil
+    else
+      local f0 = Q.stats.fixes or 0
+      local ok = pcall(readGoodsNow, S, key, true)
+      if ok then bump("siteRead"); if (Q.stats.fixes or 0) > f0 then bump("siteWatchFixed") end end
+    end
+  end
+  for key in pairs(Q.goodsDue) do
+    if n >= cfg.goodsNowMax then break end
+    Q.goodsDue[key] = nil; n = n + 1
+    local pd = Q.placesDue[key]; Q.placesDue[key] = nil; local f0 = Q.stats.fixes or 0
+    local ok, changed = pcall(readGoodsNow, S, key)
+    if ok then
+      bump("goodsStock")
+      -- (lane 87, round 4) a read the places' hash asked for: did the shown goods change, was a plan made
+      if pd then bump("placesRead"); if changed then bump("placesChanged") end; if (Q.stats.fixes or 0) > f0 then bump("placesFixed") end end
+      -- a friend: a change found here right after its write's own read found none would mean that read came early
+      local g1 = Q.g1[key]
+      if S.role == "friend" and changed and g1 and g1.changed == false and tk - g1.t <= 2 then bump("goodsG2Late") end
+    end
+  end
+  for key, at in pairs(Q.goodsLater) do
+    if n >= cfg.goodsNowMax then break end
+    if tk >= at then
+      Q.goodsLater[key] = nil; n = n + 1
+      local ok, changed = pcall(readGoodsNow, S, key)
+      if ok then bump("goodsLater"); if changed then bump("goodsLaterChanged") end end
+    end
+  end
+  -- (lane 87, round 6) the third read, cfg.goodsLater2 s after the stock change
+  local now2 = os.clock()
+  for key, at in pairs(Q.goodsLater2) do
+    if n >= cfg.goodsNowMax then break end
+    if now2 >= at then
+      Q.goodsLater2[key] = nil; n = n + 1
+      local ok, changed = pcall(readGoodsNow, S, key)
+      if ok then bump("goodsLater2"); if changed then bump("goodsLater2Changed") end end
+    end
+  end
+end
 local function lensOf(b)
   local n1, n2, st = -1, -1, 0
   pcall(function() n1 = #b.buildings end)
@@ -835,7 +1119,51 @@ local function hotStep(S, clock)
   local N = rawget(C, "snap"); local recs = N and N.buildings and N.buildings()
   Q.hotNative = recs ~= nil
   if recs then
+    local tk = S.ticks or 0
     for _, r in ipairs(recs) do
+      -- (lane 87, round 3: G2) a record whose stock changed (its version first, then its goods): that building's goods
+      -- read whole in this frame and again goodsLaterTicks frames later (goodsStep); the table is read at a frame's
+      -- start, so this is the frame after the game's own redraw
+      if cfg.goodsNowOn and r.ver ~= Q.recVer[r.a] then
+        Q.recVer[r.a] = r.ver
+        local t = {}; for gd, am in pairs(r.inv or {}) do t[#t + 1] = gd .. ":" .. am end
+        table.sort(t); local s = table.concat(t, ",")
+        local was0 = Q.recInv[r.a]; Q.recInv[r.a] = s
+        -- (lane 87, round 4) the goods places' hash moved with the stock the same (first sight and a record without
+        -- the field: nothing)
+        local pl0 = Q.recPl[r.a]; Q.recPl[r.a] = r.pl
+        local stock = was0 ~= nil and was0 ~= s
+        if stock then Q.recStockTk[r.a] = tk; Q.recStockT[r.a] = os.clock() end
+        local moved = not stock and r.pl ~= nil and pl0 ~= nil and pl0 ~= r.pl
+        local places = moved and cfg.placesOn
+        if places then bump("placesMoved") end
+        local kk
+        if stock or moved then
+          -- (R) the key by the record's address: the list place's cached key is stale for seconds after the list moved
+          kk = Q.addrKey[r.a]
+          if not kk then local kc = Q.keyAt[r.pos + 1]; if kc and kc[1] == r.a then kk = kc[2] end end
+        end
+        -- (lane 87, round 5) the places count (plSettle): noted for that building's next read, on a friend
+        if moved then
+          local since = tk - (Q.recStockTk[r.a] or -1e9)
+          -- (round 6) "late" within the last of the stock change's reads: cfg.goodsLater2 s (or goodsLaterTicks frames)
+          local kind = since <= cfg.goodsLaterTicks and "late" or "own"
+          if (cfg.goodsLater2 or 0) > 0 and os.clock() - (Q.recStockT[r.a] or -1e9) <= cfg.goodsLater2 then kind = "late" end
+          bump("placesSeen"); bump(kind == "own" and "placesSeenOwn" or "placesSeenLate")
+          if kk and S.role == "friend" and not Q.plEv[kk] then
+            local Bd0 = Q.B[kk]
+            Q.plEv[kk] = { tk = tk, t = os.clock(), kind = kind, since = since, hs = Q.hostSum[kk], hn = Q.hostN[kk],
+                           n = Bd0 and Bd0.n, n1 = Bd0 and Bd0.n1 }
+          end
+        end
+        if stock or places then
+          if kk then
+            Q.goodsDue[kk] = true; Q.goodsLater[kk] = tk + cfg.goodsLaterTicks
+            if stock and (cfg.goodsLater2 or 0) > 0 then Q.goodsLater2[kk] = os.clock() + cfg.goodsLater2 end
+            if places then bump("goodsPlaces"); Q.placesDue[kk] = true else Q.placesDue[kk] = nil end
+          else bump("goodsNoKey") end
+        end
+      end
       local st = ((r.upg and 1) or 0) + ((r.cons and 0) or 2)
       local was = Q.flags[r.a]
       if st ~= 0 or (was ~= nil and was ~= st) then
@@ -991,7 +1319,13 @@ local function work(S, clock)
   if K and lastAt and lastAt <= N then K.note(Q.walk, arr, lastAt, un(arr[lastAt])) end
   stockDueStep(clock)
   pcall(hotStep, S, clock)                                            -- (lane 87) hot buildings
+  local tg = os.clock()
+  pcall(goodsStep, S)                                                 -- (lane 87, round 3: G2) this frame's stock changes
   local t1 = os.clock(); Q.stats.msLens = (Q.stats.msLens or 0) + (t1 - t0) * 1000
+  -- (lane 87, round 3) the goods change's own reads of this frame (the site watch, the stock reads) are timed apart and
+  -- not taken out of the budget the other reads of the frame have (the priority set, the hot queue, the round)
+  Q.stats.msGoods = (Q.stats.msGoods or 0) + (t1 - tg) * 1000
+  if cfg.goodsNowOn then t0 = t0 + (t1 - tg) end
   -- 2. the round: one building every roundEvery / N seconds
   if #Q.order > 0 and clock - Q.tRound >= cfg.roundEvery / #Q.order then
     Q.tRound = clock; Q.roundI = Q.roundI % #Q.order + 1
@@ -1023,7 +1357,9 @@ local function work(S, clock)
           J.trust = Bd.n == n1 + n2 and Bd.gr % 4 ~= 0
         end
         Bd.n1 = n1
-        while J.j <= n1 + n2 and ms(t0) < budget do
+        -- (lane 87, round 3: G3) once in its goods places a read goes on to their end in this frame, whatever the
+        -- budget: a read over frames across a redraw counted a piece of a swap twice or not at all (g87a: host 1, friend 9)
+        while J.j <= n1 + n2 and (ms(t0) < budget or (cfg.goodsNowOn and J.j > n1)) do
           local j = J.j
           local x; pcall(function() if j <= n1 then x = P[j] else x = R[j - n1] end end)
           if x then readSlot(Bd, j, x, B, J.trust) end
@@ -1289,7 +1625,38 @@ local function hostCarts(S, clock)
   end
   Q.standsSaid = roots
   Q.cartSaid = now
+  -- (lane 89, round 16, item 3: l89ah day 385, an 68@9460,7300 Carts, a poll limit) THE STORAGES' CART LISTS DATED AT THE
+  -- HOST'S WORD. A villager's returned cart joins a storage's list with no change of the cart objects' count, so the
+  -- proof dated the list only at its next pass (445.808) while this look had already sent the return (Q CR 445.632) and
+  -- the snapshot with both carts at 68 (445.634), and the friend parked it at 445.733 on that word and read 2 at 445.776.
+  -- Every look that sends a change now lets the world module date each storage whose list length differs from its last
+  -- dated row (W.proofCartsMoved: only while the check's proof is on). Off: Coop.scene.cfg.cartsDate = false.
+  if (changed or #ch > 0 or #gone > 0) and cfg.cartsDate ~= false then
+    local Wm = rawget(C, "world")
+    if Wm and Wm.proofCartsMoved then local okM, nM = pcall(Wm.proofCartsMoved); if okM and (nM or 0) > 0 then bump("cartListDated", nM) end end
+  end
   local t = ms(t0); bump("msC", t); if t > (Q.stats.maxMsC or 0) then Q.stats.maxMsC = t end
+end
+
+-- (lane 89, round 17, item 2: l89ae day 345 and l89v day 342, rr Resource_Handcart_C) THE HOST'S CART LOOK BEFORE ITS OWN
+-- "BUILT". A friend finishes a building on the host's stock line (F B <key>|...,cn=1; or B IS <key>=b) and its game
+-- makes that building's hand carts in the finish itself. The host's snapshot with its new stands went out at its next
+-- cart look, up to cartEvery (0.4 s) after the finish: l89ae: cn=1 at 357.348, the snapshot with stands 78 to 81 at
+-- 357.675. The friend's scan then met its own four new carts with the snapshot from before the host's finish, the
+-- no-grace rule (the snapshot names the building, by its old carts) retired all four, and four were minted 1.5 s later.
+-- The facts module and the sites module call this right before they send "built": the look is made now and the
+-- snapshot goes out BEFORE their line, so a friend that finishes on that line has the host's new stands first (the
+-- stream is read in order). The no-grace rule is untouched (a cart too many at a building the host's snapshot names is
+-- retired at once, sitting word_t1). One more cart look per finish. Off: Coop.scene.cfg.finishLook = false.
+function Q.cartsNow(why)
+  local S = Q.S
+  if cfg.finishLook == false or not (S and S == C.s and S.role == "host") or Q.world ~= S.worlds or rawget(C, "hold") then return false end
+  Q.tCart = -1e9                                   -- the look is made now, whatever its interval
+  local ok, e = pcall(hostCarts, S, os.clock())
+  if not ok then bump("cartsNowErr"); if not Q.cartsNowSaid then Q.cartsNowSaid = true; log("cart look before a built word failed: %s", tostring(e)) end; return false end
+  bump("cartsNow")
+  if (Q.stats.cartsNow or 0) <= 20 then log("cart look now, before %s (%d)", tostring(why), Q.stats.cartsNow) end
+  return true
 end
 
 local function parseCart(s)
@@ -1538,6 +1905,11 @@ local function fresh(S)
   Q.listNames = {}
   Q.hot = {}; Q.hotAt = {}; Q.flags = {}; Q.flipAt = {}; Q.hostAt = {}       -- (lane 87) hot buildings, see hotStep
   Q.keyAddr = {}; Q.addrKey = {}                                        -- (lane 87, round 3: R) key <-> its building's address
+  Q.recVer = {}; Q.recInv = {}; Q.goodsDue = {}; Q.goodsLater = {}; Q.g1 = {}   -- (lane 87, round 3: G1, G2) the goods now
+  Q.recPl = {}; Q.placesDue = {}                                               -- (lane 87, round 4) the places' hash per record
+  Q.recStockTk = {}; Q.plEv = {}                                               -- (lane 87, round 5) the places count
+  Q.goodsLater2 = {}; Q.recStockT = {}                                         -- (lane 87, round 6) the third read
+  Q.siteWatch = {}; Q.lostKeys = {}                                    -- (lane 87, round 3: the site watch; lost keys)
   Q.hostSt = {}; Q.hostStAt = {}                                        -- (lane 87, round 2) the host's state per picture
   Q.holdSince = {}                                                      -- (lane 87, round 3) a hold's start per building
   Q.hotFast = {}; Q.hotQ = {}; Q.hotQd = {}; Q.turn = false; Q.priT = {}
@@ -1547,9 +1919,66 @@ local function fresh(S)
   log("reset for world %d (%s)", S.worlds or 0, tostring(S.role))
 end
 
+-- (lane 89, round 11, the brief's item 4; l89s s8, l89f, l89i: the rival's construction yard 119@10400,6880 drawn
+-- differently at a pause) THE SLOTS OF THE YARDS AT A PAUSE. The session check pauses the game at each phase's end and
+-- reads the drawn parts in it. Once per pause, 1.5 s into it, every building of cfg.slotTypes this module reads: each
+-- place of its two lists (parts, goods), the piece recorded there (mesh, tail: place from the building's origin, turn,
+-- scale), the live tail of the actor at that place now (read in this tick), whether its address is the recorded one,
+-- and shown or not; "MOVED" where the live tail is not the recorded one (readSlot reads a known actor's visibility only:
+-- a piece the game moved keeps its old place in this copy's sum). Lines "scene: SLOTS <key> ...", 12 places a line.
+-- Reading only. Off: Coop.scene.cfg.slotTypes = {}.
+local function shortMesh(m) return tostring(m or "-"):match("([^/%.]+)%.[^/%.]+$") or tostring(m or "-") end
+function Q.pauseSlots(S, clock)
+  local types = cfg.slotTypes; if type(types) ~= "table" or next(types) == nil then return end
+  local okP, paused = pcall(function() return A.isPaused and A.isPaused() end)
+  if not (okP and paused) then Q.pauseT = nil; Q.pauseDone = nil; return end
+  Q.pauseT = Q.pauseT or clock
+  if Q.pauseDone or clock - Q.pauseT < 1.5 then return end
+  Q.pauseDone = true; bump("pauseSlots")
+  for key, Bd in pairs(Q.B or {}) do
+    local t = tonumber(tostring(key):match("^(%d+)@"))
+    if t and types[t] then
+      local b, B = resolve(S, key)
+      if not b then log("SLOTS %s: not found", key)
+      else
+        local P, R, n1, n2
+        pcall(function() P = b.buildings; R = b.Resources; n1 = #P; n2 = #R end)
+        local out, moved, sum, shown = {}, 0, 0, 0
+        for j = 1, (Bd.n or 0) do
+          local s = Bd.slots[j]
+          local x; if n1 and j <= n1 then pcall(function() x = P[j] end) elseif n1 and n2 and j <= n1 + n2 then pcall(function() x = R[j - n1] end) end
+          local live, same = nil, nil
+          if x then
+            local okA, a = pcall(addrOf, x); same = okA and s and s.a == a
+            local okT, tl = pcall(function() return tailOf(x:K2_GetActorLocation(), x:K2_GetActorRotation(), x:GetActorScale3D(), B) end)
+            if okT then live = tl end
+          end
+          local rec = s and s.rec
+          local w
+          if not s then w = string.format("%d:none", j)
+          elseif rec == false then w = string.format("%d:(not a piece)", j)
+          else
+            local mv = rec and live and live ~= rec.t
+            if mv then moved = moved + 1 end
+            if s.on then shown = shown + 1 end
+            w = string.format("%d:%s:%s%s%s%s", j, shortMesh(rec and rec.m), rec and rec.t or "?", mv and (" MOVED live " .. live) or "", same == false and " ADDR" or (x and "" or " NOACTOR"), s.on and "" or " off")
+          end
+          out[#out + 1] = w
+        end
+        local okD, ds, dn = pcall(drawnSum, key, Bd)
+        log("SLOTS %s: lists %s + %s, places %d, shown %d, moved %d, drawn sum %s of %s", key, tostring(n1), tostring(n2), Bd.n or 0, shown, moved, okD and tostring(ds) or "?", okD and tostring(dn) or "?")
+        for i = 1, #out, 12 do
+          local part = {}; for j = i, math.min(#out, i + 11) do part[#part + 1] = out[j] end
+          log("SLOTS %s %d-%d: %s", key, i, math.min(#out, i + 11), table.concat(part, " "))
+        end
+      end
+    end
+  end
+end
 local function tick(S, clock)
   if not (S and S.eng and S.p1) then return end
   fresh(S)
+  pcall(Q.pauseSlots, S, clock)
   if C.cartStands and S.role == "friend" then C.cartStands.tick(S,clock)
   elseif C.cartStands and C.cartStands.keepcartStep then C.cartStands.keepcartStep(S,clock) end   -- (lane 88, round 13) the host counts KEEPCART's calls
   if rawget(C, "hold") then return end
@@ -1563,6 +1992,21 @@ local function tick(S, clock)
   st.ticks = (st.ticks or 0) + 1
   if gc then st.gcTicks = (st.gcTicks or 0) + 1; if t > (st.maxTickGC or 0) then st.maxTickGC = t end; if t > 8 then st.over8GC = (st.over8GC or 0) + 1 end
   else if t > (st.maxTickOwn or 0) then st.maxTickOwn = t end; if t > 8 then st.over8Own = (st.over8Own or 0) + 1 end end
+  Q.msOwn = (Q.msOwn or 0) + t
+  -- (lane 89, round 16, item 4) the cost line, once a minute: the goods place reads (item 3's check) against the
+  -- module's own time
+  local now = os.clock()
+  if now - (Q.costT or -1e9) >= 60.0 then
+    local c0 = Q.cost0
+    local function d(v, k) return (v or 0) - ((c0 and c0[k]) or 0) end
+    if c0 then
+      local pr, pm = d(Q.placeReads, "pr"), d(Q.msPlace, "pm")
+      log("cost: %d place reads in %.0f s (%.1f ms, %.1f us each), goods reads %d, moved %d (turn or height only %d), read in full %d, fast %d; the module's own %.0f ms over %d ticks", pr, now - Q.costT, pm,
+        pr > 0 and pm * 1000 / pr or 0, d(st.reads, "rd"), d(st.goodsMoved, "gm"), d(st.goodsMovedTurnOrHeight, "gt"), d(st.readFull, "rf"), d(Q.nFast, "nf"), d(Q.msOwn, "mo"), d(st.ticks, "tk"))
+    end
+    Q.costT = now
+    Q.cost0 = { pr = Q.placeReads or 0, pm = Q.msPlace or 0, rd = st.reads or 0, gm = st.goodsMoved or 0, gt = st.goodsMovedTurnOrHeight or 0, rf = st.readFull or 0, nf = Q.nFast or 0, mo = Q.msOwn or 0, tk = st.ticks or 0 }
+  end
 end
 
 function Q.status()

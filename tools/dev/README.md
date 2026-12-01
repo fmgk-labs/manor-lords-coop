@@ -71,6 +71,11 @@ PowerShell 5 or newer, MSVC (see `docs/BUILDING.md`), Manor Lords 0.8.117, and a
    ```
    More lanes: `LANE=1 sh tools/dev/lane_setup.sh` copies `_ml_test` to `_ml_test_1` (without the loader) and the
    test saves to `Saved_CoopL1`; then `LANE=1 sh tools/dev/up.sh`.
+   A friend's own settings folder: `start.ps1` runs friend n with `-saveddirsuffix=<suffix>f<n>` (`Saved_CoopL1f1`, ...;
+   `fsaves n` in `env.sh`). Only its `Config` is its own; its `SaveGames` and `Crashes` are links (junctions) to the
+   host's folder, so it loads the host's saves and its crash records lie where the checks count them. **Never remove a
+   friend folder with `rm -rf` or `Remove-Item -Recurse`: through its links that empties the host's saves and crash
+   records.** To start over, delete only its `Config`. `ML_SHARED_PROFILE=1`: friends share the host's folder (the old way).
 
 Good to know: the game windows open at x = 1920 and right of it (a second monitor right of a 1920-pixel main screen;
 `wx`/`wy` in `env.sh`). The slot limit is the number in `$ML_SLOTS/count` (default 4). A run's pid files, start token,

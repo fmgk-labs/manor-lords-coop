@@ -265,9 +265,12 @@ local function hostTick(S, clock)
       if b and ty and ty > 0 and ty ~= 75 then
         ok, k = pcall(function() local l = b:K2_GetActorLocation(); return string.format("%d@%d,%d", ty, math.floor(l.X / 10 + 0.5), math.floor(l.Y / 10 + 0.5)) end)
       elseif b then ok, k = pcall(bkey, b) end
-      if ok and k then send("HW C " .. k); bump("collapsesSent"); log("%s collapsed on the host: sent", k)
+      -- (lane 83, round 14, the lead's call) a bandit camp (type 100) has one owner, the events module (its removal on
+      -- a friend waits for no squad holding it): its collapse is not sent (l87s: both removed it, a resync followed)
+      if ok and k and k:match("^100@") then ok = false; bump("collapseCampLeft"); log("%s collapsed on the host: a bandit camp, left to the events module", k)
+      elseif ok and k then send("HW C " .. k); bump("collapsesSent"); log("%s collapsed on the host: sent", k)
         V.cf[#V.cf + 1] = { k = k, a = a, t = clock }
-      else bump("collapseUnnamed"); log("a collapse of the host's building %s that is no longer in the list: not sent", tostring(h)) end
+      elseif not (k and k:match("^100@")) then bump("collapseUnnamed"); log("a collapse of the host's building %s that is no longer in the list: not sent", tostring(h)) end
     end
   end
   -- (3.) the host's work accidents: an injury is sent (a death goes by the events module's death line)
@@ -671,6 +674,8 @@ local function friendTick(S, clock)
     for _, c in ipairs(V.q) do
       local b = byKey(c.k)
       local done = false
+      -- (lane 83, round 14) a bandit camp is the events module's (an older host may still send it): left alone here
+      if c.k:match("^100@") then b = nil; done = true; bump("collapseCampLeft") end
       if b and valid(b) then
         local okT, raw = pcall(function() return b:GetType() end)
         local okF, fire = pcall(function() return b.onFire and true or false end)

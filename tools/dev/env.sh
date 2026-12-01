@@ -14,6 +14,9 @@ if [ "$LANE" = "0" ]; then TROOT="$(cygpath -u "$ML_TEST_ROOT")/_ml_test"; SUFFI
 else TROOT="$(cygpath -u "$ML_TEST_ROOT")/_ml_test_$LANE"; SUFFIX="CoopL$LANE"; RESX=640; RESY=360; fi
 TG="$TROOT/ManorLords/Binaries/Win64"                                          # this lane's test copy
 SAVES="$(cygpath -u "$LOCALAPPDATA")/ManorLords/Saved_$SUFFIX"       # this lane's save profile (never the real "Saved")
+# (lane 86, round 9) friend n's own settings folder (start.ps1: -saveddirsuffix=<SUFFIX>f<n>); its SaveGames and
+# Crashes are links to $SAVES's, so saves and crash records are read under $SAVES as before; only Config is its own
+fsaves() { echo "$(cygpath -u "$LOCALAPPDATA")/ManorLords/Saved_${SUFFIX}f${1:-1}"; }
 LK="$TG/ue4ss/Mods/ManorLordsCoop/link"
 PROBE="$TG/ue4ss/Mods/CoopProbe"
 # this lane's run folder: pid files, the start token "gen" and scratch Lua (git-ignored). One per lane, so two runs
@@ -35,16 +38,38 @@ HP=$(pid host); FP=$(pid friend)
 SLOTS="$(cygpath -u "$ML_SLOTS")"; mkdir -p "$SLOTS/q"                          # shared by every checkout on this PC
 nslot() { cat "$SLOTS/count" 2>/dev/null || echo 4; }
 myslots() { grep -lF "|$RUN|" "$SLOTS"/s*/who 2>/dev/null; }
-freeslots() { for w in $(myslots); do rm -rf "$(dirname "$w")"; done; }
+# rmslot <folder>: the ONLY way a slot folder is deleted. It deletes one folder named s<number> directly inside $SLOTS, and
+# only while $SLOTS is a folder named *_ml_slots* without a space. Every loop over slot paths reads whole lines.
+# (2026-11-28: a helper's desk test set SLOTS to a folder under the user's profile, whose name has spaces. The old
+# "for w in $(myslots)" split the path at the first space, "rm -rf $(dirname ...)" became "rm -rf /c/Users", and files of
+# the owner were lost. NEVER test these helpers with SLOTS outside the playground's own _ml_slots* folders.)
+rmslot() { local d="${1%/}" b; b="${d##*/}"
+  case "$SLOTS" in *[[:space:]]*|'') echo "rmslot: REFUSED, SLOTS is empty or has a space: '$SLOTS'" >&2; return 1;; esac
+  case "${SLOTS##*/}" in *_ml_slots*) ;; *) echo "rmslot: REFUSED, SLOTS is not an _ml_slots folder: '$SLOTS'" >&2; return 1;; esac
+  case "$b" in s[0-9]|s[0-9][0-9]|s[0-9][0-9][0-9]) ;; *) echo "rmslot: REFUSED, not a slot name: '$d'" >&2; return 1;; esac
+  [ "$d" = "$SLOTS/$b" ] || { echo "rmslot: REFUSED, not directly inside $SLOTS: '$d'" >&2; return 1; }
+  [ -d "$d" ] && [ ! -L "$d" ] || return 0
+  rm -rf -- "$d"; }
+freeslots() { local w; myslots | while IFS= read -r w; do [ -n "$w" ] && rmslot "$(dirname "$w")"; done; }
 alive() { tasklist //FI "PID eq $1" //NH 2>/dev/null | grep -q " $1 "; }
 # a slot whose lane has no living copy for 8 minutes is given back (a helper that stopped without "down")
+# (lane 89, round 18: only a SLOT's who. The session check's lock is a folder with a who of its own, $SLOTS/check; taken for a
+# slot it was removed 8 minutes after it was made)
 reclaim() { local w l r p ok d
-  for w in $(find "$SLOTS" -maxdepth 2 -name who -mmin +8 2>/dev/null); do
+  find "$SLOTS" -maxdepth 2 -path "$SLOTS/s[0-9]*/who" -mmin +8 2>/dev/null | while IFS= read -r w; do
     IFS='|' read -r l r _ < "$w"; ok=0
     for p in $(cat "$r"/*.pid 2>/dev/null | tr -d '\r'); do alive "$p" && ok=1; done
-    [ $ok -eq 0 ] && rm -rf "$(dirname "$w")"
+    [ $ok -eq 0 ] && rmslot "$(dirname "$w")"
   done
-  for d in $(find "$SLOTS" -mindepth 1 -maxdepth 1 -name 's[0-9]*' -type d -mmin +8 2>/dev/null); do [ -f "$d/who" ] || rm -rf "$d"; done; }
+  find "$SLOTS" -mindepth 1 -maxdepth 1 -name 's[0-9]*' -type d -mmin +8 2>/dev/null | while IFS= read -r d; do [ -f "$d/who" ] || rmslot "$d"; done; }
+# (lane 89, round 18) A PINNED SESSION CHECK RUNS ALONE (rules.md, 2026-11-28): its lock is the folder $SLOTS/check, made with a
+# plain mkdir; check/who names the lane ("lane89", or "lane89|<its run folder>|"). True while a check of ANOTHER lane stands
+# (mine: the lane is this checkout's folder name, or the run folder is this lane's, or ML_CHECK_MINE=1). take: no slot while
+# one stands, and the lock is looked at again AFTER the slots are taken: if it is there they are given back at once.
+checkheld() { local c; [ -e "$SLOTS/check" ] || return 1; [ "${ML_CHECK_MINE:-}" = 1 ] && return 1
+  if [ -d "$SLOTS/check" ]; then c=$(cat "$SLOTS/check/who" 2>/dev/null); else c=$(cat "$SLOTS/check" 2>/dev/null); fi
+  case "$c" in "$(basename "$REPO")"|"$(basename "$REPO")|"*|*"|$RUN|"*) return 1;; esac
+  return 0; }
 # take <copies>: waits up to $WAIT seconds (default 240) for that many slots; returns 3 when the PC stays busy
 take() { local want=$1 t0=$(date +%s) tk c got i
   tk="$SLOTS/q/$(date +%s)_$LANE"; [ "$LANE" = "0" ] && tk="$SLOTS/q/0000000000_0"; : > "$tk"      # the lead (lane 0) goes first: the user's live session depends on it
@@ -52,14 +77,14 @@ take() { local want=$1 t0=$(date +%s) tk c got i
     touch "$tk"; find "$SLOTS/q" -type f -mmin +2 -delete 2>/dev/null; reclaim
     # (2026-11-13, the owner: at most two tests, 4 game copies, at once) every held slot counts, also one with a number
     # above the limit that was taken before the limit went down: a start waits until held + wanted fits
-    if [ "$(ls "$SLOTS/q" | sort | head -1)" = "$(basename "$tk")" ] && [ $(( $(ls -d "$SLOTS"/s*/ 2>/dev/null | wc -l) + want )) -le $(nslot) ]; then
+    if ! checkheld && [ "$(ls "$SLOTS/q" | sort | head -1)" = "$(basename "$tk")" ] && [ $(( $(ls -d "$SLOTS"/s*/ 2>/dev/null | wc -l) + want )) -le $(nslot) ]; then
       got=""; c=0
       for i in $(seq 1 $(nslot)); do
         [ $c -ge $want ] && break
         if mkdir "$SLOTS/s$i" 2>/dev/null; then printf '%s|%s|\n' "$LANE" "$RUN" > "$SLOTS/s$i/who"; got="$got $i"; c=$((c+1)); fi
       done
-      [ $c -ge $want ] && { rm -f "$tk"; return 0; }
-      for i in $got; do rm -rf "$SLOTS/s$i"; done
+      [ $c -ge $want ] && ! checkheld && { rm -f "$tk"; return 0; }
+      for i in $got; do rmslot "$SLOTS/s$i"; done
     fi
     if [ $(( $(date +%s) - t0 )) -ge ${WAIT:-240} ]; then
       rm -f "$tk"; echo "BUSY: no free game slot after ${WAIT:-240} s (held by lanes: $(cat "$SLOTS"/s*/who 2>/dev/null | cut -d'|' -f1 | tr '\n' ' ')). Do desk work and try again, or start up.sh in the background with WAIT=3600"; return 3

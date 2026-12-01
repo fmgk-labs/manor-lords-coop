@@ -534,8 +534,19 @@ static void noroll_cmd(int argc, char **argv)
  *                 itself works out G (its goods routine reads the real lists through the copied headers) and the work
  *                 half is 0. Nothing of the game's object is written. Every other call runs the original (the trampoline).
  *   BARNAN OFF    the entry as it was. The host never switches it on: its own first frames stay the game's.
+ * (lane 89, round 5; 0.9.36) A BAR THAT IS NOT A NUMBER WITH PARTS. l89j day 410: the people module's BeginUpgrade(2) of a
+ * rival's house gave this copy's upgrade site 17 parts whose max hp was still 0 in its first frames: the work half was
+ * 0/0 and the bar "not a number" for 0.33 s (the host's site read 0 from its first read: its POLL gave the work fraction
+ * 0.0, held here as x0 at 715.987; SITEHP HOLDX leaves a part with max <= 0 alone, and the list was not empty, so the
+ * cure above did not answer). Now with BARNAN on, when the list has parts and the game's own function returns a bar
+ * that is not a finite number, the same copy with one made-up part answers. And for both cases the made-up part's hp is
+ * the work fraction SITEHP holds for this site (HOLD or HOLDX: the host's, from its POLL; the same object by number and
+ * name), else 0, with max 1: the bar is (the host's work + this copy's goods half, the host's in exact mode) x 0.5, a
+ * value the host showed (l89j: 0, as the host's; l87c's kind, an upgrade that starts at its old parts' 0.976744 on the
+ * host, reads the host's 0.488 instead of 0.0 + goods). Counted: nan (bars answered for a list with parts), held (made-up
+ * parts that took a held fraction).
  * Signature SITEPROG (4d3d940, the entry up to "add rcx,448h"). Known build only. Status:
- * "BARNAN off|on zeroed= faults= bad=" or "BARNAN unavailable <why>". */
+ * "BARNAN off|on zeroed= faults= bad= nan= held=" or "BARNAN unavailable <why>". */
 #define BN_LEN         7
 #define BN_COPY        0x500
 static const uint8_t BN_ORIG[BN_LEN] = { 0x48, 0x8B, 0xC4, 0x48, 0x89, 0x58, 0x08 };
@@ -544,7 +555,7 @@ static struct {
     int avail; char why[160];
     uint8_t *entry, *stub, *tramp; uint8_t jmp[BN_LEN];
     volatile LONG on;
-    unsigned zeroed, faults, bad;
+    unsigned zeroed, faults, bad, nan, held;     /* (lane 89, round 5) nan, held */
 } BN;
 static __declspec(align(16)) uint8_t BN_PART[0x320];      /* the made-up part: hp 0.0 at +314h, max 1.0 at +318h */
 static uint8_t *BN_LIST[1];
@@ -553,7 +564,7 @@ static int barnan_status(char *buf, size_t len)
 {
     if (g_off) return _snprintf(buf, len, "BARNAN unavailable dll is off\r\n");
     if (!BN.avail) return _snprintf(buf, len, "BARNAN unavailable %s\r\n", BN.why);
-    return _snprintf(buf, len, "BARNAN %s zeroed=%u faults=%u bad=%u\r\n", BN.on ? "on" : "off", BN.zeroed, BN.faults, BN.bad);
+    return _snprintf(buf, len, "BARNAN %s zeroed=%u faults=%u bad=%u nan=%u held=%u\r\n", BN.on ? "on" : "off", BN.zeroed, BN.faults, BN.bad, BN.nan, BN.held);
 }
 
 static int barnan_scan(void)
@@ -579,21 +590,43 @@ static int barnan_scan(void)
     return BN.avail;
 }
 
+/* (lane 89, round 5) the work fraction SITEHP holds for this site (HOLD or HOLDX; the same object by the number and name
+ * in the copy of its first bytes): 1 and the fraction, else 0. Defined in SITEHP's part below. */
+static int sitehp_held_frac(const uint8_t *b, const uint8_t *copy, float *out);
+/* a bar that is not a finite number (not a number, or infinite): its exponent bits all set */
+static int bn_bad(float r) { uint32_t u; memcpy(&u, &r, 4); return (u & 0x7F800000u) == 0x7F800000u; }
+/* the game's own function on a COPY of the building's first bytes whose part list is one made-up part: hp the held
+ * fraction (else 0), max 1. 1 and the bar in *out; 0 when the building's bytes could not be read (nothing answered). */
+static int bn_made(uint8_t *b, float *out)
+{
+    __declspec(align(16)) uint8_t copy[BN_COPY];
+    __declspec(align(16)) uint8_t part[sizeof(BN_PART)];
+    uint8_t *list[1];
+    float hp = 0.0f;
+    int ok = 0;
+    __try { memcpy(copy, b, BN_COPY); ok = 1; } __except (EXCEPTION_EXECUTE_HANDLER) { BN.faults++; }
+    if (!ok) return 0;
+    memcpy(part, BN_PART, sizeof(part));                    /* hp 0.0 at +314h, max 1.0 at +318h */
+    if (sitehp_held_frac(b, copy, &hp)) { memcpy(part + 0x314, &hp, 4); BN.held++; }
+    list[0] = part;
+    *(uint8_t ***)(copy + 0x2F8) = list; *(int32_t *)(copy + 0x300) = 1;
+    *out = ((bn_fn)(void *)BN.tramp)(copy);
+    return 1;
+}
+
 /* every call of the progress function while the stub is in */
 static float barnan_wrap(uint8_t *b)
 {
     if (BN.on && b) {
         int32_t n = -1;
+        float r;
         __try { n = *(volatile int32_t *)(b + 0x300); } __except (EXCEPTION_EXECUTE_HANDLER) { n = -1; BN.faults++; }
         if (n == 0) {
-            __declspec(align(16)) uint8_t copy[BN_COPY];
-            int ok = 0;
-            __try { memcpy(copy, b, BN_COPY); ok = 1; } __except (EXCEPTION_EXECUTE_HANDLER) { BN.faults++; }
-            if (ok) {
-                *(uint8_t ***)(copy + 0x2F8) = BN_LIST; *(int32_t *)(copy + 0x300) = 1;
-                BN.zeroed++; g_dirty = 1;
-                return ((bn_fn)(void *)BN.tramp)(copy);
-            }
+            if (bn_made(b, &r)) { BN.zeroed++; g_dirty = 1; return r; }
+        } else if (n > 0) {
+            r = ((bn_fn)(void *)BN.tramp)(b);              /* (lane 89, round 5) the game's own bar first */
+            if (bn_bad(r) && bn_made(b, &r)) { BN.nan++; g_dirty = 1; }
+            return r;
         }
     }
     return ((bn_fn)(void *)BN.tramp)(b);
@@ -867,6 +900,17 @@ static int sh_hold_exact(sh_ent *e)
 }
 
 static sh_ent *sh_find(const uint8_t *b) { int i; for (i = 0; i < SH.n; i++) if (SH.e[i].b == b) return &SH.e[i]; return NULL; }
+/* (lane 89, round 5) for BARNAN's made-up part (see BARNAN): a held site's wanted fraction, when the copy of its first
+ * bytes still names the object that was held */
+static int sitehp_held_frac(const uint8_t *b, const uint8_t *copy, float *out)
+{
+    const sh_ent *e = SH.avail ? sh_find(b) : NULL;
+    if (!e || !(e->mode == 1 || e->mode == 3)) return 0;
+    if (*(const uint32_t *)(copy + OBJ_INDEX_OFF) != e->idx || *(const uint64_t *)(copy + OBJ_NAME_OFF) != e->name) return 0;
+    if (!(e->want >= 0.0f && e->want <= 1.0f)) return 0;
+    *out = e->want;
+    return 1;
+}
 static void sh_remove(sh_ent *e) { *e = SH.e[--SH.n]; memset(&SH.e[SH.n], 0, sizeof(sh_ent)); }
 
 /* every tick (friend): each held site's hp as the host's fraction */

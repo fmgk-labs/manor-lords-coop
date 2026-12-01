@@ -553,7 +553,9 @@ do
   check(press("J") == true and press("J", { LeftControl = true }) == true, "J (no modifier) walks, also with Ctrl held (as the engine's own actions)")
   check(V.keyFrom == "Ctrl+K, J", "the key setting read as \"Ctrl+K, J\" (" .. tostring(V.keyFrom) .. ")")
   V.game.profileText = function() return nil end
-  check(press("K") == true, "the profile file not readable: no modifiers known, K walks")
+  check(press("K") == false, "(round 8) the file is not read again on the clock: Ctrl+K stays known, K alone does not walk")
+  V.ovNeed = true; V.ovWhy = "a settings screen closed"           -- (a settings screen left the screen: the screen watch sets this)
+  check(press("K") == true, "after a settings screen closed the file is read: not readable, no modifiers known, K walks")
   answers = { [0] = "M", [1] = "J" }
   V.game.profileText = function() return A end
   check(press("M") == true, "the file names K for group 0 but the plugin says M: the file's Ctrl is not taken for M")
@@ -816,5 +818,401 @@ do
   _G.FindAllOf = saveFAO; os.clock = saveClock
 end
 
+print("== 18. (round 8) no profile read and no screen scan on the clock (lane 82's l82off: a 4.12 s frame in this step); no hook on the plugin")
+do
+  local logs = {}
+  local C = { s = { name = "host", role = "host", on = true, stats = {} }, register = function() end,
+    api = { valid = function(o) return type(o) == "table" and (o.IsValid == nil or o:IsValid()) end, un = function(o) return o end, now = function() return T end,
+            log = function(fmt, ...) logs[#logs + 1] = string.format(fmt, ...) end, send = function() end } }
+  _G.Coop = C
+  C.visit = { wanted = true, key = "B" }
+  local saveSFO, saveFAO, saveRH, saveClock = _G.StaticFindObject, _G.FindAllOf, _G.RegisterHook, os.clock
+  os.clock = function() return T end
+  local hooked = {}
+  _G.RegisterHook = function(path, fn) hooked[path] = fn; return 1, 2 end
+  local IS = { IsValid = function() return true end, ActionMappings = { { ActionName = { ToString = function() return "CoopVisit" end } } }, AddActionMapping = function() end }
+  local ans = { [0] = { key = "K", mod = true }, [1] = { key = "None", mod = false } }
+  local IMM = { IsValid = function() return true end, GetPlayerActionMappingStatic = function(_, pc, action, grp)
+    local a = ans[grp]; return { Key = { KeyName = { ToString = function() return a.key end } }, bShift = a.mod, bCtrl = a.mod, bAlt = a.mod, bCmd = a.mod } end }
+  local UW = { IsValid = function() return true end, name = "UserWidget" }
+  local reg = {}                                                  -- the objects by path name (the engine's hash)
+  _G.StaticFindObject = function(p)
+    if p == "/Script/Engine.Default__InputSettings" then return IS elseif p == "/Script/AutoSettingsInput.Default__InputMappingManager" then return IMM
+    elseif p == "/Script/UMG.UserWidget" then return UW end
+    return reg[p]
+  end
+  _G.FName = function(s) return { name = s, ToString = function() return s end } end
+  assert(loadfile(FILE))()
+  local V = C.visit
+  local function said(pat) for _, l in ipairs(logs) do if l:find(pat, 1, true) then return l end end; return nil end
+  local function ov(mods, key) return "PlayerInputOverrides=(PlayerId=\"0\",MappingOverrides=(MappingGroups=((ActionMappings=((ActionName=\"CoopVisit\"" .. mods .. ",Key=" .. key .. "))))))\n" end
+  local file = ov(",bCtrl=True", "K")
+  local reads = 0
+  local pc = { WasInputKeyJustPressed = function() return false end, IsInputKeyDown = function() return false end }
+  V.game = { pc = function() return pc end, profileText = function() reads = reads + 1; return file end }
+  local function poll() V.akT = nil; V.keyFn(C.s) end
+  poll()
+  check(reads == 1 and V.keyFrom == "Ctrl+K" and C.s.stats.visit_profileReads == 1, "the first answer: the file read once (" .. tostring(V.keyFrom) .. ")")
+  for _ = 1, 20 do T = T + 2.1; poll() end
+  check(reads == 1 and C.s.stats.visit_profileReads == 1, "20 more polls with nothing changed: no read on the clock")
+  check(next(hooked) == nil, "the module hooks no function of the plugin (RegisterHook never called)")
+  -- (second form) a settings screen on screen, then off: one read, at that tick's key step
+  local scrOn = false
+  V.game.anyScreenOn = function() return scrOn end
+  local function watch() V.screenWatchFn(C.s) end
+  watch()
+  scrOn = true; T = T + 0.25; watch()
+  file = ov(",bShift=True", "K")                                 -- Shift+K set in our row's key box: the plugin's answer is K with "a modifier", as before
+  T = T + 0.25; watch(); poll()
+  check(reads == 1 and V.keyFrom == "Ctrl+K", "the modifier alone changed while the screen is open: not read yet, Ctrl+K stays (the key is refused while it is open)")
+  scrOn = false; T = T + 0.25; watch()
+  check(V.ovNeed == true and V.akT == nil and C.s.stats.visit_screenCloses == 1, "the screen off: a read is due at this tick's key step (its 2 s wait cleared)")
+  V.keyFn(C.s)
+  check(reads == 2 and V.keyFrom == "Shift+K", "after the close: one read, Shift+K (" .. tostring(V.keyFrom) .. ")")
+  for _ = 1, 8 do T = T + 0.25; watch() end; poll()
+  check(reads == 2 and C.s.stats.visit_screenCloses == 1, "the screen staying off: no more reads")
+  ans[0] = { key = "N", mod = false }; file = ov("", "N")
+  poll(); check(reads == 3 and V.keyFrom == "N", "the plugin's key changed (any way): one read, N")
+  ans[0] = { key = "N", mod = true }; file = ov(",bAlt=True", "N")
+  poll(); check(reads == 4 and V.keyFrom == "Alt+N", "a modifier set on the same key (the plugin's flag): one read, Alt+N")
+  file = ov(",bCtrl=True", "N")
+  poll(); check(reads == 4 and V.keyFrom == "Alt+N", "THE HOLE: the same key, another modifier, no settings screen seen (an edit of the file in play): not read, Alt+N stays")
+  T = T + 0.25; watch(); poll()
+  check(reads == 4 and V.keyFrom == "Alt+N", "THE SECOND HOLE: a screen open and closed between two looks (under 0.25 s; a rebind takes a click, a key and a close): not seen")
+  V.worldFn(C.s)
+  poll(); check(reads == 5 and V.keyFrom == "Ctrl+N", "a world load: one read, Ctrl+N")
+  ans[0] = { key = "None", mod = false }; ans[1] = { key = "None", mod = false }
+  poll(); check(reads == 5, "no key bound: no read")
+  -- the settings screens: one scan, then their path names; a screen gone: a scan; a new world: a scan; the burst: a scan
+  local scans = 0
+  local function obj(cls, t) t = t or {}; t.IsValid = function(self) return not self.dead end; t.GetClass = function() return { GetFName = function() return { ToString = function() return cls end } end } end; return t end
+  local owner = obj("MainUICPP_C", { IsA = function(_, c) return c == UW end })
+  local tree = obj("WidgetTree", { GetOuter = function() return owner end })
+  local live = obj("quickSettings_C", { GetOuter = function() return tree end, GetAddress = function() return 101 end,
+    GetFullName = function() return "quickSettings_C /Engine/Transient.GameEngine_1:MainUICPP_C_2.WidgetTree_3.quickSettings" end })
+  local tmpl = obj("quickSettings_C", { GetOuter = function() return obj("WidgetTree", { GetOuter = function() return obj("WidgetBlueprintGeneratedClass") end }) end, GetAddress = function() return 102 end,
+    GetFullName = function() return "quickSettings_C /Game/UI/HUD/MainUICPP.MainUICPP_C:WidgetTree.quickSettings" end })
+  reg["/Engine/Transient.GameEngine_1:MainUICPP_C_2.WidgetTree_3.quickSettings"] = live
+  _G.FindAllOf = function(cls) if cls == "quickSettings_C" then scans = scans + 1; return { tmpl, live } end; return {} end
+  local G = V.realGame
+  local s1 = G.screens(C.s, false)
+  check(scans == 1 and #s1 == 1 and s1[1] == live and C.s.stats.visit_screenScans == 1, "the first look: one scan, the live screen only (not the class's template)")
+  for _ = 1, 30 do G.screens(C.s, false) end
+  check(scans == 1 and C.s.stats.visit_screenScans == 1, "30 more looks: no scan (the screen found by its path name)")
+  live.dead = true
+  local s2 = G.screens(C.s, false)
+  check(scans == 2 and #s2 == 0, "the screen gone: one scan")
+  live.dead = false
+  G.screens(C.s, false); local n3 = scans
+  V.worldFn(C.s); G.screens(C.s, false)
+  check(scans == n3 + 1, "a new world: one scan")
+  G.screens(C.s, true)
+  check(scans == n3 + 2, "the 3 s after the pause menu opened (the burst): a scan each look")
+  -- (second form) the screen watch on the real lookups (G.anyScreenOn): by path name only, never a scan
+  V.game.anyScreenOn = nil
+  G.screens(C.s, false); local n4 = scans
+  local onScr, saveOn = true, G.onScreen
+  G.onScreen = function() return onScr end
+  V.setOn = nil; V.ovNeed = false
+  V.screenWatchFn(C.s); check(V.setOn == true, "the real lookup: the kept screen on screen")
+  live.dead = true; V.screenWatchFn(C.s)
+  check(V.setOn == false and V.ovNeed == true, "the kept screen gone while on screen: counted as closed, a read is due")
+  live.dead = false; V.ovNeed = false
+  onScr = nil; live.IsVisible = function() return true end
+  V.screenWatchFn(C.s); check(V.setOn == true, "the on-screen walk undecided: IsVisible decides (on)")
+  live.IsVisible = function() return false end
+  V.screenWatchFn(C.s); check(V.setOn == false and V.ovNeed == true, "then not visible: closed, a read is due")
+  V.rowPaths = nil; V.screenWatchFn(C.s)
+  check(V.setOn == nil and scans == n4, "no kept screen (no path names): nothing looked at; the watch never scanned")
+  G.onScreen = saveOn
+  -- a step over cfg.slowStep s says which, at most once in 10 s, every one counted
+  V.slowStepFn(C.s, "the rows in the settings screens", T - 0.25)
+  V.slowStepFn(C.s, "the bodies", T - 0.3)
+  check(said("a slow step of this module: the rows in the settings screens took 250 ms") ~= nil and not said("the bodies took") and C.s.stats.visit_slowSteps == 2,
+    "a step of 250 ms: one line naming it; another within 10 s: counted, no line")
+  V.slowStepFn(C.s, "the key", T - 0.05)
+  check(C.s.stats.visit_slowSteps == 2, "a step of 50 ms: nothing")
+  _G.StaticFindObject = saveSFO; _G.FindAllOf = saveFAO; _G.RegisterHook = saveRH; os.clock = saveClock
+end
+
+print("== 19. (round 9) new settings screens told by the engine (NotifyOnNewObject): no scan for them after the pause menu opens or in the idle step")
+do
+  local logs = {}
+  local C = { s = { name = "host", role = "host", on = true, stats = {} }, register = function() end,
+    api = { valid = function(o) return type(o) == "table" and (o.IsValid == nil or o:IsValid()) end, un = function(o) return o end, now = function() return T end,
+            log = function(fmt, ...) logs[#logs + 1] = string.format(fmt, ...) end, send = function() end } }
+  _G.Coop = C
+  C.visit = { wanted = true, key = "B" }
+  local saveSFO, saveFAO, saveNO, saveClock = _G.StaticFindObject, _G.FindAllOf, _G.NotifyOnNewObject, os.clock
+  os.clock = function() return T end
+  _G.__coop_visit_told = nil
+  local notices, cb = {}, nil
+  _G.NotifyOnNewObject = function(cls, fn) notices[#notices + 1] = cls; cb = fn end
+  local UW = { IsValid = function() return true end, name = "UserWidget" }
+  local reg = {}
+  _G.StaticFindObject = function(p) if p == "/Script/UMG.UserWidget" then return UW end; return reg[p] end
+  _G.FName = function(s) return { name = s, ToString = function() return s end } end
+  local CLS = "/Game/UI/HUD/quickSettings.quickSettings_C"
+  local function obj(cls, t) t = t or {}; t.IsValid = function(self) return not self.dead end
+    t.GetClass = function() return { GetFName = function() return { ToString = function() return cls end } end, GetFullName = function() return "WidgetBlueprintGeneratedClass " .. CLS end } end; return t end
+  local function screen(ownerCls, name)
+    local owner = obj(ownerCls, { IsA = function(_, c) return c == UW end })
+    local tree = obj("WidgetTree", { GetOuter = function() return owner end })
+    local path = "/Engine/Transient.GameEngine_1:BP_MLGameInstance_C_2." .. name .. ".WidgetTree_3.quickSettings"
+    local q = obj("quickSettings_C", { GetOuter = function() return tree end, GetAddress = function() return #path end,
+      GetFullName = function() return "quickSettings_C " .. path end })
+    reg[path] = q
+    return q, path
+  end
+  local hud = screen("MainUICPP_C", "MainUICPP_C_4")
+  local scans = 0
+  local all = { hud }
+  _G.FindAllOf = function(cls) if cls == "quickSettings_C" then scans = scans + 1; return all end; return {} end
+  assert(loadfile(FILE))()
+  local V = C.visit
+  local G = V.realGame
+  local function said(pat) for _, l in ipairs(logs) do if l:find(pat, 1, true) then return l end end; return nil end
+  local s1 = G.screens(C.s, nil)
+  check(scans == 1 and #s1 == 1 and #notices == 1 and notices[1] == CLS and V.toldOn(), "the first look: one scan; the notice registered on the class read from the live screen (" .. tostring(notices[1]) .. ")")
+  check(said("told by the engine as they are made") ~= nil, "a line says the screens are told from now on")
+  for _ = 1, 30 do G.screens(C.s, nil) end
+  check(scans == 1, "30 more looks: no scan")
+  local menu, mpath = screen("menu_settingsWrapper_C", "mainMenu_widget_C_5.WidgetTree_6.menu_settingsWrapper_fullscreen")
+  V.rowT = 123
+  cb(menu)
+  check(V.rowT == nil and #(V.newPaths or {}) == 1 and V.newPaths[1] == mpath, "the engine tells a new screen: its path name kept, a look due at once (no handle kept)")
+  local s2 = G.screens(C.s, nil)
+  check(scans == 1 and #s2 == 2 and C.s.stats.visit_screensTold == 1, "the next look: the told screen among the live ones, no scan")
+  G.screens(C.s, true)
+  check(scans == 1, "the 3 s after the pause menu opened (a scan in the round 8 way): no scan when told")
+  local tmpl = obj("quickSettings_C", { GetOuter = function() return obj("WidgetTree", { GetOuter = function() return obj("WidgetBlueprintGeneratedClass") end }) end,
+    GetFullName = function() return "quickSettings_C /Game/UI/HUD/MainUICPP.MainUICPP_C:WidgetTree.quickSettings" end })
+  reg["/Game/UI/HUD/MainUICPP.MainUICPP_C:WidgetTree.quickSettings"] = tmpl
+  cb(tmpl)
+  local s3 = G.screens(C.s, nil)
+  check(scans == 1 and #s3 == 2 and #V.rowPaths == 2, "a class's template told: dropped at the look (no owner), no scan")
+  menu.dead = true
+  local s4 = G.screens(C.s, nil)
+  check(scans == 1 and #s4 == 1 and #V.rowPaths == 1, "a kept screen gone: dropped, no scan")
+  menu.dead = false
+  V.worldFn(C.s)
+  check(V.rowPaths ~= nil and #V.rowPaths == 1, "a new world when told: the kept paths stay (gone ones drop, new ones are told)")
+  G.screens(C.s, nil)
+  check(scans == 1, "the first look in the new world: no scan")
+  G.screens(C.s, "force")
+  check(scans == 2, "the net (\"force\"): one scan")
+  -- the net in the idle step: the pause menu opened, 2 s later fewer than two kept screens: one scan; with two: none
+  C.focus = { last = {} }
+  V.rowPaths = { (hud:GetFullName()):match("^%S+%s+(.+)$") }
+  local n0 = scans
+  C.focus.last.openMenu = T; V.idleFn(C.s, T)
+  T = T + 2.1; V.rowT = nil; V.idleFn(C.s, T)
+  check(scans == n0 + 1 and C.s.stats.visit_netScans == 1, "the pause menu opened and its screen not kept 2 s on: one scan (the net)")
+  V.rowPaths = { (hud:GetFullName()):match("^%S+%s+(.+)$"), mpath }
+  n0 = scans
+  T = T + 1; C.focus.last.openMenu = T; V.idleFn(C.s, T)
+  T = T + 2.1; V.rowT = nil; V.idleFn(C.s, T)
+  for _ = 1, 40 do T = T + 2.1; V.rowT = nil; V.idleFn(C.s, T) end
+  check(scans == n0 and C.s.stats.visit_netScans == 1, "the menu's screen kept: no scan at the opening, the net quiet, and none in 84 s of the idle step (was every 60 s)")
+  local hud2 = screen("MainUICPP_C", "MainUICPP_C_7")
+  V.rowPaths = { (hud:GetFullName()):match("^%S+%s+(.+)$"), (hud2:GetFullName()):match("^%S+%s+(.+)$") }
+  n0 = scans
+  T = T + 1; C.focus.last.openMenu = T; V.idleFn(C.s, T)
+  T = T + 2.1; V.rowT = nil; V.idleFn(C.s, T)
+  check(scans == n0 + 1 and C.s.stats.visit_netScans == 2, "two HUD screens kept and none of a menu (r9b's state after a reload): the net still makes its one scan")
+  -- the notice refused: the round 8 way, said in the log
+  _G.__coop_visit_told = nil
+  _G.NotifyOnNewObject = function() error("no such class") end
+  V.rowPaths = nil
+  G.screens(C.s, nil)
+  check(not V.toldOn() and said("could not be registered") ~= nil, "the notice refused: said in the log, not told")
+  local n1 = scans
+  G.screens(C.s, true)
+  check(scans == n1 + 1, "not told: the round 8 way (a scan in the 3 s after the pause menu opened)")
+  -- cfg.screensTold = false: no notice at all
+  _G.__coop_visit_told = nil
+  local called = 0
+  _G.NotifyOnNewObject = function() called = called + 1 end
+  V.cfg.screensTold = false; V.rowPaths = nil
+  G.screens(C.s, nil)
+  check(called == 0 and not V.toldOn(), "cfg.screensTold = false: the engine's notice never registered")
+  V.cfg.screensTold = true
+  _G.StaticFindObject = saveSFO; _G.FindAllOf = saveFAO; _G.NotifyOnNewObject = saveNO; os.clock = saveClock
+  _G.__coop_visit_told = nil
+end
+-- visit = off (coop.cfg): nothing of this module runs, the engine's notice among it
+do
+  _G.__coop_visit_told = nil
+  local called = 0
+  local saveNO = _G.NotifyOnNewObject
+  _G.NotifyOnNewObject = function() called = called + 1 end
+  local regd = {}
+  local C = { s = { name = "host", role = "host", on = true, stats = {} }, register = function(n) regd[#regd + 1] = n end,
+    api = { valid = function() return true end, un = function(o) return o end, now = function() return T end, log = function() end, send = function() end } }
+  _G.Coop = C
+  C.visit = { wanted = false, key = "B" }
+  assert(loadfile(FILE))()
+  check(called == 0 and #regd == 0 and rawget(_G, "__coop_visit_told") == nil, "visit = off: the module registers nothing, the engine's notice not either")
+  _G.NotifyOnNewObject = saveNO
+end
+
+print("== 20. (round 10) a body at the game's frame times: direct (one hop) and through the host (two hops)")
+do
+  -- each copy ticks at its own frame time (15 a second, the test copies' cap, with a phase of its own and some jitter);
+  -- a line is read by the other copy at its next tick, as the link file is; each walker goes round a 5 m square at
+  -- 115 cm/s in real time (as dev3.sh's walkers). Bodies: KINEMATIC STAND-INS steered by the module's own G.steer: a
+  -- body goes at the input's scale times its gait's top speed (walk 115, run 350, sprint 600, the game's ALS gaits;
+  -- no acceleration), so this shows the mechanism, not the game's numbers (the game's run with real bodies is the proof)
+  local GAIT = { [0] = 115, [1] = 350, [2] = 600 }
+  local function scene(opts)
+    copies = {}
+    T = 2000.0
+    local HH = makeCopy("host", "host", 0, { "friend1", "friend2" })
+    local A1 = makeCopy("friend1", "friend", 0.0, {})
+    local A2 = makeCopy("friend2", "friend", 0.0, {})
+    for _, cp in pairs(copies) do
+      for k, v in pairs(opts.cfg or {}) do cp.V.cfg[k] = v end
+      cp.V.game.steer = cp.V.realGame.steer
+      local sp0 = cp.V.game.spawnBody
+      cp.V.game.spawnBody = function(...)
+        local ad, e = sp0(...)
+        local b = cp.g.bodies[ad]
+        if b then
+          b.CharacterMovement = { MaxWalkSpeed = GAIT[0] }; b.DesiredGait = 0
+          b.K2_GetActorLocation = function(self) return { X = self.x, Y = self.y, Z = self.z } end
+          b.K2_SetActorLocation = function(self, L) self.x, self.y, self.z = L.X, L.Y, L.Z; self.snaps = (self.snaps or 0) + 1 end
+          b.K2_SetActorRotation = function() end
+          b.AddMovementInput = function(self, dir, scale) self.inX, self.inY, self.inS = dir.X, dir.Y, scale end
+        end
+        return ad, e
+      end
+    end
+    local frame = 1 / 15
+    local nextT = { host = T + 0.011, friend1 = T + 0.037, friend2 = T + 0.059 }
+    local lastT = { host = T, friend1 = T, friend2 = T }
+    local readIdx = {}
+    local function deliverTo(dst)
+      readIdx[dst.name] = readIdx[dst.name] or {}
+      for _, src in pairs(copies) do
+        if src ~= dst and ((src.S.role == "host") ~= (dst.S.role == "host")) then
+          local i0 = readIdx[dst.name][src.name] or 0
+          for i = i0 + 1, #src.out do
+            local line = src.out[i]; local w = words(line)
+            if tonumber(w[2]) <= T then
+              _G.Coop = dst.C
+              local from = src.S.role == "host" and "host" or src.name
+              if dst.S.role == "host" then dst.S.heard[from] = os.clock() end
+              dst.mod.onMessage(dst.S, from, w[3], w, line)
+              readIdx[dst.name][src.name] = i
+            else break end
+          end
+        end
+      end
+    end
+    local function pos(t, x0, y0)
+      local side, v = 500, 115; local per = 4 * side / v
+      local u = (t % per) * v
+      if u < side then return x0 + u, y0, 0 elseif u < 2 * side then return x0 + side, y0 + u - side, 90
+      elseif u < 3 * side then return x0 + 3 * side - u, y0 + side, 180 else return x0, y0 + 4 * side - u, 270 end
+    end
+    local start = { host = { 0, 0 }, friend1 = { 2000, 0 }, friend2 = { 4000, 0 } }
+    for _, cp in pairs(copies) do cp.g.keyDown = true end
+    local dist, flips, snaps = {}, 0, 0
+    local function walkersAt(t) for name, cp in pairs(copies) do local x, y, yaw = pos(t - 2000, start[name][1], start[name][2]); cp.g.x, cp.g.y, cp.g.yaw, cp.g.v = x, y, yaw, 115 end end
+    local stepT = 0.005
+    for k = 1, math.floor((opts.secs or 60) / stepT) do
+      T = T + stepT
+      for name, cp in pairs(copies) do
+        if T >= nextT[name] then
+          local dt = T - lastT[name]; lastT[name] = T
+          nextT[name] = nextT[name] + frame * (1 + ((k * 7 + #name) % 5 - 2) * 0.1)
+          walkersAt(T)
+          -- the bodies move by their last input over the frame that passed, then the module looks again
+          for _, b in pairs(cp.g.bodies) do
+            if not b.dead and b.inS then
+              local g = b.DesiredGait or 0
+              local spd = b.inS * GAIT[g]
+              b.x = b.x + b.inX * spd * dt; b.y = b.y + b.inY * spd * dt
+              b.inS = nil
+              if b.lastGait and b.lastGait ~= g then flips = flips + 1 end
+              b.lastGait = g
+              b.CharacterMovement.MaxWalkSpeed = GAIT[g]
+            end
+          end
+          deliverTo(cp); tick(cp)
+          if T > 2010 then
+            for _, b in pairs(cp.g.bodies) do
+              if not b.dead then
+                local x, y = pos(T - 2000, start[b.who][1], start[b.who][2])
+                local key = b.who .. "->" .. name
+                dist[key] = dist[key] or { s = 0, n = 0, max = 0 }
+                local d = math.sqrt((b.x - x) ^ 2 + (b.y - y) ^ 2)
+                dist[key].s = dist[key].s + d; dist[key].n = dist[key].n + 1; if d > dist[key].max then dist[key].max = d end
+              end
+            end
+          end
+        end
+      end
+    end
+    for _, cp in pairs(copies) do for _, b in pairs(cp.g.bodies) do snaps = snaps + (b.snaps or 0) end end
+    local m = {}
+    for k, e in pairs(dist) do m[k] = { mean = e.s / math.max(1, e.n), max = e.max } end
+    return m, flips, snaps
+  end
+  local function show(label, m, flips, snaps)
+    local keys = {}; for k in pairs(m) do keys[#keys + 1] = k end; table.sort(keys)
+    local t = {}; for _, k in ipairs(keys) do t[#t + 1] = string.format("%s %.0f/%.0f", k, m[k].mean, m[k].max) end
+    print(string.format("        %s: body to walker, mean/max cm: %s; gait changes %d, snaps %d", label, table.concat(t, ", "), flips, snaps))
+  end
+  local m0, f0, s0 = scene({ cfg = { catchUp = 0, relayOnSend = false } })
+  show("round 9 (no catching up, the old relay window)", m0, f0, s0)
+  local m1, f1, s1 = scene({ cfg = { catchUp = 45 } })
+  show("round 10 (catching up, the relay's gap from its last line)", m1, f1, s1)
+  check(s0 == 0 and s1 == 0, "the stand-ins at 15 frames a second: no snap either way (the numbers above show the mechanism only)")
+end
+print("== 21. (round 10) catching up: the gait G.steer asks for (walk 0, run 1, sprint 2)")
+do
+  local C = { s = { name = "friend1", role = "friend", on = true, stats = {} }, register = function() end,
+    api = { valid = function(o) return type(o) == "table" end, un = function(o) return o end, now = function() return T end, log = function() end, send = function() end } }
+  _G.Coop = C
+  C.visit = { wanted = true, key = "B" }
+  assert(loadfile(FILE))()
+  local V = C.visit; local G = V.realGame
+  local a = { x = 0, y = 0, z = 0, DesiredGait = 0, CharacterMovement = { MaxWalkSpeed = 115 }, changes = 0 }
+  a.K2_GetActorLocation = function(self) return { X = self.x, Y = self.y, Z = self.z } end
+  a.K2_SetActorLocation = function(self, L) self.x, self.y = L.X, L.Y; self.snapped = true end
+  a.K2_SetActorRotation = function() end
+  a.AddMovementInput = function(self, dir, scale) self.scale = scale end
+  local B = {}
+  check(V.cfg.catchUp == 0, "cfg.catchUp is 0 by default (the catching up is off: ab10a's stop and go)")
+  V.cfg.catchUp = 45
+  local function at(d, sp) a.x, a.y, a.snapped = 0, 0, nil; local g0 = a.DesiredGait; local r = G.steer(a, d, 0, 0, sp, 0, B); if a.DesiredGait ~= g0 then a.changes = a.changes + 1 end; return r end
+  at(50, 115); check(a.DesiredGait == 1 and B.catching and B.catches == 1, "the walker walks, the body 50 cm behind: it may run (catching up)")
+  at(35, 115); check(a.DesiredGait == 1, "35 cm behind: still running until within 30 cm")
+  at(25, 115); check(a.DesiredGait == 0 and not B.catching, "25 cm: walks again (above the 20 cm without input: no stop)")
+  at(40, 115); check(a.DesiredGait == 0, "40 cm (under 45, not catching): walks")
+  local c0 = a.changes
+  for i = 1, 10 do at(i % 2 == 0 and 44 or 46, 115) end
+  check(a.changes - c0 == 1 and a.DesiredGait == 1, "44 and 46 cm in turn: one change to running, no flip back and forth")
+  check(V.cfg.catchDone > 20, "cfg.catchDone above the 20 cm under which G.steer gives no input")
+  -- (second form) gently: in the run gait (its top speed 350 here) the body goes at most cfg.catchMore cm/s faster than its walker
+  a.CharacterMovement.MaxWalkSpeed = 350
+  at(46, 115); local v1 = a.scale * 350
+  check(B.catching and a.DesiredGait == 1 and math.abs(v1 - 131) < 1, string.format("catching up 46 cm behind: %.0f cm/s (the walker's 115 + 1 cm/s for each cm past 30)", v1))
+  at(90, 115); local v2 = a.scale * 350
+  check(math.abs(v2 - 135) < 1, string.format("90 cm behind: %.0f cm/s, never more than the walker's 115 + cfg.catchMore 20", v2))
+  check((v2 - 115) * 0.3 < V.cfg.catchDone - 20, "its closing speed over a 0.3 s frame stays under the 10 cm between cfg.catchDone and the 20 cm without input")
+  at(10, 115); a.CharacterMovement.MaxWalkSpeed = 115
+  at(10, 115)
+  at(50, 0); check(a.DesiredGait == 0 and not B.catching, "the walker stands, the body 50 cm off: it walks there (no catching up)")
+  at(30, 3); check(a.DesiredGait == 0 and a.scale and a.scale < 1, "the walker stands, 30 cm off: walks there slower")
+  at(10, 500); check(a.DesiredGait == 2, "the walker sprints: the body sprints")
+  at(10, 200); check(a.DesiredGait == 1 and not B.catching, "the walker runs: the body runs (not as a catching up)")
+  local r = at(400, 115); check(r == "snap" and a.snapped, "400 cm off: put there (a snap), as before")
+  V.cfg.catchUp = 0
+  at(10, 115); at(80, 115); check(a.DesiredGait == 0, "cfg.catchUp = 0: 80 cm behind, the walk gait (the old way)")
+  at(160, 115); check(a.DesiredGait == 1, "cfg.catchUp = 0: over 150 cm the old run, as before")
+  V.cfg.catchUp = 45
+end
 print(string.format("== %d passed, %d failed", pass, fail))
 if fail > 0 then error("desk test failed") end

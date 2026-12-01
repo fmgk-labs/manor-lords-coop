@@ -109,6 +109,12 @@ local STALL_KEEP = 60.0     -- s: a stall the host lost less than this long ago 
 --   * a stall here where the host has none for STALL_WAIT s is removed (as one the host lost within STALL_KEEP).
 -- Each is a job of the usual kind: three tries, 20 s apart, then given up (no loop with this copy's own families).
 local STALL_WAIT = 10.0
+-- (lane 89, round 3, item 1) a stall HERE where the host has none (one this copy's own families put up) is removed after
+-- STALL_FOREIGN s, not STALL_WAIT: the host looks at the rival lords' buildings every RIVAL_EVERY (0.5 s) and sends on
+-- change, so a stall it has is in its list within about a second. l89h days 431-433: the rival site 91@9265,7493 the
+-- host never had stood on the friend about 10 s (16 readings in nine sections). The make of a host's stall missing here
+-- keeps STALL_WAIT. Coop.people.cfg.stallForeign (seconds; 10 = as before).
+local STALL_FOREIGN = 3.0
 -- (lane 82, the lead's item of 2026-11-21; session l82o, runs st82a and st82b) A STALL MADE HERE IS A WHOLE STALL.
 -- l82o: the rule above took down the friend's two stalls of the other type, made the host's 11.5 s later and the
 -- sites module finished them (18.6 and 38.7 s after the host's line); but a stall made like any other building is
@@ -201,6 +207,36 @@ local ZT = "0.00000,0.00000,0.00000,1.00000,0.00,0.00,0.00,1.000,1.000,1.000"
 local function log(fmt, ...) A.log("people: " .. fmt, ...) end
 local function bump(k) P.stats[k] = (P.stats[k] or 0) + 1 end
 local function addr(o) local ok, a = pcall(function() return o:GetAddress() end); if ok then return a end end
+-- (lane 82, task 82f) a person's name in a growth line (the events module's encoding: every other sign as %XX)
+local function nameEnc(s) return (tostring(s or ""):gsub("[^%w]", function(c) return string.format("%%%02X", c:byte()) end)) end
+local function nameDec(s) return (tostring(s or ""):gsub("%%(%x%x)", function(h) return string.char(tonumber(h, 16)) end)) end
+-- does this stored object pointer look like one? (its number only; the object is not touched: the events module's rule
+-- for a family that is just changing, after two host crashes in the script layer reading address -1)
+local function ptrOk(o)
+  local ok, a = pcall(function() return o:GetAddress() end)
+  return ok and type(a) == "number" and a > 0x10000 and a < 0x7FFFFFFFFFFF
+end
+-- the host: "<role>~<name>" of person j of the family at <place> (1-based), "" when it cannot be read with that care
+local function personTag(reg, place, j)
+  local tag = ""
+  pcall(function()
+    local m = reg.workerFamilies[place].familyMembers
+    if j < 1 or j > #m then return end
+    local raw = m[j]
+    if not ptrOk(raw) then return end
+    local u = un(raw)
+    if not valid(u) then return end
+    local n = u.DisplayName:ToString()
+    if type(n) == "string" and n ~= "" then tag = string.format("%d~%s", math.floor(tonumber(u.assignedUnitRole) or -1), nameEnc(n)) end
+  end)
+  return tag
+end
+local function tagParse(t)
+  if type(t) ~= "string" then return nil end
+  local r, n = t:match("^(%-?%d+)~(.+)$")
+  if not r then return nil end
+  return tonumber(r), nameDec(n)
+end
 local function rkey(r)
   local ok, k = pcall(function() return r.regionUniqueTag:ToString() end)
   if not ok or type(k) ~= "string" or k == "" or k == "None" then return nil end
@@ -262,7 +298,7 @@ local function fresh(S)
   P.hostB = {}; P.since = {}; P.tries = {}; P.jobs = {}; P.queued = {}; P.cur = nil; P.lots = {}; P.lotAsked = {}; P.said = {}; P.asked = false
   P.gLast = nil; P.gq = {}; P.gDay = nil; P.gDayT = nil; P.tGrow = 0; P.leaving = {}
   P.stallCleared = {}; P.stallFam = {}; P.stallPlaceT = {}; P.stallGame = {}; P.stallMis = {}; P.stallGiveLogs = {}   -- (lane 82) A STALL MADE HERE
-  P.pGame = {}; P.pMis = {}; P.pPlace = {}; P.ownTry = {}; P.heldMk = {}                                 -- (lane 82) THE PLAYER'S TOWN
+  P.pGame = {}; P.pMis = {}; P.pPlace = {}; P.ownTry = {}; P.heldMk = {}; P.passiveRa = nil                               -- (lane 82) THE PLAYER'S TOWN
   P.sentD = nil; P.tKeyD = nil; P.hostD = nil; P.curD = nil; P.sinceD = {}; P.triesD = {}; P.tRoad = 0; P.roadC = {}; P.tFullD = nil; P.hostK = nil; P.sentK = nil; P.tLinks = nil; P.tLinksF = nil; P.hostT = nil; P.logSig = nil; P.tKeyT = nil   -- lane 42: rival roads, links, trade log
   log("reset for world %d (%s)", S.worlds, tostring(S.role))
 end
@@ -316,12 +352,13 @@ local function spawnPlace(reg, home)
 end
 
 -- the host's family at <place> (home <homeKey>) is made here; true when this copy's list has it afterwards
-local function makeFamily(S, clock, rk, reg, place, homeKey)
+local function makeFamily(S, clock, rk, reg, place, homeKey, tag)
   local n0 = #reg.workerFamilies
   if n0 ~= place - 1 then return false, "this copy's list is not one short of that place" end
   local home = (homeKey ~= "-") and findBuilding(S, homeKey) or nil
   local name
   local hm = hostPeople(rk, place, place); if hm and hm[1] and hm[1].role == 0 then name = hm[1].n end
+  local tr, tn = tagParse(tag); if tr == 0 and tn and tn ~= "" then name = tn end      -- (task 82f) the growth line's name of the head
   local u, why = makeVillager(S, reg, 0, spawnPlace(reg, home), name)
   if not u then return false, why end
   local id = reg:AddNewFamily({ u })
@@ -495,11 +532,31 @@ hostGrowBody = function(S, clock)
         A.send(string.format("V G %s %d X %d %s", rk, day, gone, old[gone].h)); bump("g_sentX")
         table.remove(old, gone)
       end
+      -- (lane 82, task 82f) THE HOST'S NAMES WITH ITS GROWTH. A friend made the person with a name of its own game and
+      -- the events module's names rule gave him the host's 10 to 25 s later (lst82d: 18.Heintz made here at .405,
+      -- named in the host's militia lists at .410, renamed at .419; the friend's lists of that unit off for 9.8 s). The
+      -- F and M lines now end with "<role>~<name>" of the head or of the new person (read with the pointer check of
+      -- the events module's scan), and a friend gives that name at once. Off (host): Coop.people.on.growNames = false.
+      local names = P.on.growNames ~= false
       for i = 1, #now do
         local a, b = old[i], now[i]
-        if not a then A.send(string.format("V G %s %d F %d %s", rk, day, i, b.h)); bump("g_sentF")
-          if b.n > 1 then A.send(string.format("V G %s %d M %d %d %s", rk, day, i, b.n, b.h)) end
-        elseif a.n ~= b.n or a.h ~= b.h then A.send(string.format("V G %s %d M %d %d %s", rk, day, i, b.n, b.h)); bump("g_sentM") end
+        if not a then
+          local t1 = names and personTag(reg, i, 1) or ""
+          A.send(string.format("V G %s %d F %d %s%s", rk, day, i, b.h, t1 ~= "" and (" " .. t1) or "")); bump("g_sentF")
+          if b.n > 1 then local tn = names and personTag(reg, i, b.n) or ""; A.send(string.format("V G %s %d M %d %d %s%s", rk, day, i, b.n, b.h, tn ~= "" and (" " .. tn) or "")) end
+        elseif a.n ~= b.n or a.h ~= b.h then
+          local tn = (names and b.n > a.n) and personTag(reg, i, b.n) or ""
+          A.send(string.format("V G %s %d M %d %d %s%s", rk, day, i, b.n, b.h, tn ~= "" and (" " .. tn) or "")); bump("g_sentM")
+          if tn ~= "" then bump("g_sentName") end
+          -- (lane 83, round 13, diagnostic) a person more: who he is, and whether he was in the unit list before (the frame
+          -- ledger's last look): l83r32a, the host's family grew while its unit list kept its length
+          if b.n == a.n + 1 then pcall(function()
+            local m = reg.workerFamilies[i].familyMembers; local u = un(m[#m]); local ad = u:GetAddress()
+            local Fr = rawget(C, "frames"); local was = Fr and Fr.hBase and Fr.hBase[ad]
+            log("growth: %s family %d person %d: unit %X role %s (assigned %s, squad %s), in the unit list before: %s",
+                rk, i, b.n, ad, tostring(u.currentUnitRole), tostring(u.assignedUnitRole), tostring(u.assignedSquadID and u.assignedSquadID.Value), was ~= nil and ("yes, role then " .. tostring(was)) or "no")
+          end) end
+        end
       end
       if #now < #old then for i = #now + 1, #old do A.send(string.format("V G %s %d X %d %s", rk, day, i, old[i].h)); bump("g_sentX") end end
     end
@@ -533,6 +590,39 @@ local function growRole(F)
   if hus >= 1 and wife < 1 then return 1 end
   return 2
 end
+-- (lane 83, round 12) the unit a growth line will make here now, as { [role] = 1 }; nil when it makes none (a new home)
+local function growMakes(S, ev)
+  local ok, r = pcall(function()
+    local reg = growRegions(S)[ev.rk]; if not reg then return nil end
+    local fams = reg.workerFamilies; local n = #fams
+    if ev.kind == "F" then if ev.place == n + 1 then return { [0] = 1 } end; return nil end
+    if ev.kind == "M" and ev.place <= n then
+      local F = fams[ev.place]; local have = #F.familyMembers
+      if have >= 1 and have + 1 == ev.n then return { [growRole(F)] = 1 } end
+    end
+  end)
+  if ok then return r end
+end
+-- (task 82f) person j of family F here takes the host's name from a growth line's tag, when this copy's person there
+-- has the host's role (a person this copy's own game made, or one made here before the name came); a word for the log
+local function nameFromTag(F, j, tag)
+  local tr, tn = tagParse(tag)
+  if not (tr and tn and tn ~= "") or P.on.growNames == false then return nil end
+  local said
+  pcall(function()
+    local m = F.familyMembers
+    if j < 1 or j > #m then return end
+    local raw = m[j]; if not ptrOk(raw) then return end
+    local u = un(raw); if not valid(u) then return end
+    local role = math.floor(tonumber(u.assignedUnitRole) or -1)
+    if role ~= tr then said = string.format("person %d is role %d here, %d on the host: not renamed", j, role, tr); bump("g_nameRole"); return end
+    local was = u.DisplayName:ToString()
+    if was == tn then bump("g_nameSame"); return end
+    u.DisplayName = tn
+    if u.DisplayName:ToString() == tn then said = string.format("person %d named %s as on the host (was %s here)", j, tn, was); bump("g_named") end
+  end)
+  return said
+end
 local function friendGrowOne(S, clock, ev)
   local reg = growRegions(S)[ev.rk]; if not reg then return true, "no such region of the player or a rival's town here" end
   local fams = reg.workerFamilies; local n = #fams
@@ -540,7 +630,7 @@ local function friendGrowOne(S, clock, ev)
     if ev.place > n then
       if ev.kind == "M" then return nil end                      -- the family is not here yet: the F line comes first
       if ev.place ~= n + 1 then return nil end
-      local ok, res, how = pcall(makeFamily, S, clock, ev.rk, reg, ev.place, ev.home)
+      local ok, res, how = pcall(makeFamily, S, clock, ev.rk, reg, ev.place, ev.home, ev.tag)
       bump(ok and res and "g_madeF" or "g_failF")
       return true, (ok and res) and ("family made here: " .. tostring(how)) or ("family NOT made: " .. tostring(ok and how or res))
     end
@@ -560,12 +650,18 @@ local function friendGrowOne(S, clock, ev)
         else
           local role = growRole(F)
           local home = F.familyHome
-          local u, why = makeVillager(S, reg, role, spawnPlace(reg, valid(home) and home or nil), nil)
-          if u then reg:AddNewFamilyMember(ev.place - 1, u); bump("g_madeM") else bump("g_failM") end
-          said[#said + 1] = u and string.format("person %d (role %d) made here", ev.n, role) or ("person NOT made: " .. tostring(why))
+          -- (task 82f) with the host's name when the host's person has the role this copy's rule makes
+          local tr, tn = tagParse(ev.tag); local nm = (P.on.growNames ~= false and tr == role and tn ~= "") and tn or nil
+          local u, why = makeVillager(S, reg, role, spawnPlace(reg, valid(home) and home or nil), nm)
+          if u then reg:AddNewFamilyMember(ev.place - 1, u); bump("g_madeM"); if nm then bump("g_madeNamed") end else bump("g_failM") end
+          said[#said + 1] = u and string.format("person %d (role %d) made here%s", ev.n, role, nm and (" as " .. nm .. ", the host's name") or (tr and tr ~= role and string.format(" (the host's is role %d: its name not given)", tr) or "")) or ("person NOT made: " .. tostring(why))
         end
       elseif have > ev.n then said[#said + 1] = string.format("%d people here, %d on the host", have, ev.n); bump("g_more")
       else bump("g_same") end
+      -- (task 82f) this copy's own game made him first (or he was made before): the host's name now
+      if have >= ev.n and ev.tag then local w2 = nameFromTag(F, ev.n, ev.tag); if w2 then said[#said + 1] = w2 end end
+    elseif ev.kind == "F" and ev.tag then
+      local w2 = nameFromTag(F, 1, ev.tag); if w2 then said[#said + 1] = w2 end    -- the head of a family this copy's own game brought
     end
     return true, #said > 0 and table.concat(said, "; ") or nil
   elseif ev.kind == "X" then
@@ -587,8 +683,12 @@ local function friendGrowOne(S, clock, ev)
     -- people are not destroyed there but handed to the engine's leaving list. A villager destroyed while he works
     -- crashed a friend (lane 36, fin: a work hit of the event wheel on the destroyed unit, 4dc5270 -> 4db43c0): so the
     -- family is first taken off its work the game's way, and its people are removed only GROW_LEAVE s later
+    -- (lane 89, round 5) the move named for the log (coop_town.lua T.famMove): its workplace before the call
+    local wasAt; pcall(function() wasAt = fams[ev.place].assignedTo end)
+    local Tm = rawget(C, "town")
     local ok, e = pcall(function()
       pcall(function() reg:unassignFamily(ev.place - 1) end)
+      if Tm and Tm.famMove and valid(wasAt) then pcall(Tm.famMove, "people departure", "unassign", ev.place - 1, wasAt) end
       pcall(function() reg:SetFamilyHome(ev.place - 1, nil, false) end)
       reg:removeWorkerFamilyAt(ev.place - 1)
     end)
@@ -634,11 +734,24 @@ local function friendGrow(S, clock)
     if clock - ev.t >= GROW_PAUSED and select(2, pcall(C.api.isPaused)) == true then bump("g_paused"); return false end
     return not (day >= ev.day and clock - (P.gDayT or 0) >= GROW_GRACE)
   end
-  local i = 1
+  local i, heldAny = 1, false
   while i <= #q do
     local ev = q[i]
     local ready = not waits(ev) or clock - ev.t >= GROW_GIVEUP
-    if not ready then break
+    -- (lane 83, round 12) a family or person the host made in a frame the frame ledger has open (coop_frames.lua) is
+    -- held for that frame and made in one tick with the rest of it; the next lines are held too when they can be (two
+    -- births of one day change), and a line after a held one that cannot be held waits behind it, in order
+    local Fr = rawget(C, "frames")
+    if ready and not ev.fr and Fr and Fr.hold and C.m83frames ~= false then
+      local r = growMakes(S, ev)
+      if r and Fr.open(r) then
+        local evq = ev
+        if Fr.hold(r, nil, function(c2) evq.frReady = true; if P.growNow then P.growNow(S, c2) end end, "growth " .. tostring(ev.rk)) then ev.fr = clock; bump("g_frameHeld") end
+      end
+    end
+    local heldNow = ev.fr and not ev.frReady and clock - ev.fr < 2.0
+    if heldNow then heldAny = true; i = i + 1
+    elseif heldAny or not ready then break
     else
       local ok, done, what = pcall(friendGrowOne, S, clock, ev)
       if not ok then table.remove(q, i); log("growth: %s %s %d failed: %s", ev.rk, ev.kind, ev.place, tostring(done)); bump("err")
@@ -651,6 +764,7 @@ local function friendGrow(S, clock)
   end
 end
 
+P.growNow = function(S, clock) friendGrow(S, clock) end     -- (round 12) the frame ledger's release of a held growth line
 -- ================================================================ 2. the other lords' towns
 local function upgIds(b)
   local t = {}; local a = b.upgradesDone
@@ -772,6 +886,7 @@ local function hostRival(S, clock, per)
       if sig ~= P.sentB[code] then
         bump("b_sent")
         local old = P.keysB[code]
+        P.keysB0 = P.keysB0 or {}; P.keysB0[code] = old                 -- (lane 82) the keys of before, for the push below
         if old then                                      -- say what changed (the first look in a world says nothing)
           local d = {}
           for k, us in pairs(keys) do if old[k] == nil then d[#d + 1] = "+" .. k elseif old[k] ~= us then d[#d + 1] = k .. " upgrades " .. (us ~= "" and us or "-") end end
@@ -787,12 +902,30 @@ local function hostRival(S, clock, per)
         end
       end
       P.sentB[code] = sig; P.keysB[code] = keys
+      -- (lane 82, l82i30) a new stall's family's workplace: its worker line goes right after this V B line
+      local push = {}
+      if P.keysB0 and P.keysB0[code] then
+        for _, e in ipairs(list) do
+          if P.keysB0[code][e.key] == nil and e.fn == STALL_FN and valid(e.b) then
+            pcall(function()
+              local fid = math.tointeger(tonumber(e.b:getStallOwnerFamilyID()))
+              if fid and fid >= 0 then
+                local fams = e.b:getRegion().workerFamilies
+                if fid < #fams then local w = fams[fid + 1].assignedTo; if valid(w) then push[#push + 1] = w end end
+              end
+            end)
+          end
+        end
+        P.keysB0[code] = nil
+      end
       local i = 1
       repeat                                             -- lines under 3000 characters
         local buf, len, first = {}, 0, i
         while i <= #parts and (len == 0 or len + #parts[i] + 1 <= 3000) do buf[#buf + 1] = parts[i]; len = len + #parts[i] + 1; i = i + 1 end
         A.send(string.format("V B %s %d %d %s", code, #parts, first, #buf > 0 and table.concat(buf, ";") or "-"))
       until i > #parts
+      local Fm = rawget(C, "facts")
+      if #push > 0 and Fm and Fm.pushWorkers then for _, w in ipairs(push) do if pcall(Fm.pushWorkers, w) then bump("b_workersPushed") end end end
     end
   end
 end
@@ -858,6 +991,13 @@ local function want(clock, seen, kind, code, key, job)
   if not stallCode(code) then bump("wantRefused"); return end      -- (lane 82) never a job for the player's buildings
   local id = kind .. ":" .. code .. ":" .. key
   seen[id] = true
+  -- (lane 89, task 89 item 5) a removal waits RIVAL_AFTER from its first sight, and the friend's next look comes then,
+  -- not at its next turn a second later: l89a day 368, the rival's 42@10000,6520 (gone on the host by an upgrade of
+  -- 3@9634,6919) was removed here 1.8 s after the difference was seen and its pile came with it, 3.4 s after the host
+  -- (r29g2s 1.2 s, r29final 1.4 s; makes 0.1-0.3 s). Off: Coop.people.on.removeSoon = false.
+  if not P.since[id] and (kind == "remove" or kind == "drop") and P.on.removeSoon ~= false and P.S and P.S.role == "friend" then
+    P.tRival = math.min(P.tRival or 0, clock - RIVAL_EVERY_F + RIVAL_AFTER); bump("removeSoon")
+  end
   P.since[id] = P.since[id] or clock
   if clock - P.since[id] < ((kind == "remove" or kind == "drop") and RIVAL_AFTER or 0) or P.queued[id] then return end   -- lane 42: making and upgrading at the first look (the host's list is complete or not taken)
   local tr = P.tries[id]
@@ -884,12 +1024,16 @@ end
 -- back), or nil when there is nothing to hold
 local function trCopy(tr) return { Rotation = { X = tr.Rotation.X, Y = tr.Rotation.Y, Z = tr.Rotation.Z, W = tr.Rotation.W },
   Translation = { X = tr.Translation.X, Y = tr.Translation.Y, Z = tr.Translation.Z }, Scale3D = { X = tr.Scale3D.X, Y = tr.Scale3D.Y, Z = tr.Scale3D.Z } } end
-function P.stallHold(S, b, want)
+function P.stallHold(S, b, want, passive)
   if P.on.stallBlock == false or not (S and S.role == "friend") then return nil end
   -- (lane 82, advisor) a marketplace already held (an outer hold: a worker apply, a click, a reassign) is left to it:
   -- an inner hold is a no-op for that marketplace only (P.heldMk); other marketplaces are held as usual
   local r = b:getRegion(); local ra = valid(r) and addr(r)
   if not ra then return nil end
+  -- (lane 82, int29 item 2) a PASSIVE hold (passive = true: the reassign's, kept while the game's mode is armed, with
+  -- no end of its own) gives way to any other hold in its region: put back first, so this one holds as usual and
+  -- leaves the host's places free; the town tick takes the passive hold again on its next tick
+  if not passive and P.passiveRa == ra and P.onPassiveRelease then pcall(P.onPassiveRelease); bump("stallPassiveYield") end
   -- the host's stalls of these families (in want's order)
   local hostSt = {}
   if P.on.stallHost ~= false and want then
@@ -917,9 +1061,12 @@ function P.stallHold(S, b, want)
   end
   local held = {}
   P.heldMk = P.heldMk or {}
+  -- (lane 88, round 18; an address is not a name) P.heldMk[address] = the held marketplace's engine name: another
+  -- marketplace in a freed one's memory is not "held", and the put-back writes only into the held one itself
+  local function mkName(m) local ok, n = pcall(function() return m:GetFName():ToString() end); return ok and n or true end
   for _, m in ipairs(mks) do
-    local ma = addr(m)
-    if ma and P.heldMk[ma] then bump("stallHoldNested")
+    local ma = addr(m); local mn = mkName(m)
+    if ma and P.heldMk[ma] and (P.heldMk[ma] == true or mn == true or P.heldMk[ma] == mn) then bump("stallHoldNested")
     else
       local a = m.freeStallTransforms; local na = #a
       local old = {}; for j = 1, na do old[j] = trCopy(a[j]) end
@@ -933,24 +1080,29 @@ function P.stallHold(S, b, want)
       end
       if na > 0 then
         a:Empty(); for k, e in ipairs(keep) do a[k] = old[e.j] end
-        held[#held + 1] = { m = m, old = old, keep = keep, ma = ma }
-        if ma then P.heldMk[ma] = true end
+        held[#held + 1] = { m = m, old = old, keep = keep, ma = ma, mn = mn }
+        if ma then P.heldMk[ma] = mn end
       end
     end
   end
   if #held == 0 then return nil end
   bump("stallHeld")
+  if passive then P.passiveRa = ra end
   P.holdT = os.clock()
   local done = false
   local world = S.loads                                               -- (advisor) the world the hold was made in
   return function()
     if done then return end; done = true
-    for _, h in ipairs(held) do if h.ma then P.heldMk[h.ma] = nil end end
+    if passive and P.passiveRa == ra then P.passiveRa = nil end
+    for _, h in ipairs(held) do if h.ma and P.heldMk[h.ma] == h.mn then P.heldMk[h.ma] = nil end end
     -- a hold that outlived its world (a repair or a leave inside a reassign's 90 s): dropped untouched (lane 59's rule:
     -- no write through a handle of an earlier world)
     local Sn = C.s
     if Sn and world ~= nil and Sn.loads ~= world then bump("stallHoldStale"); return end
-    for i = #held, 1, -1 do if not valid(held[i].m) then bump("stallHoldStale"); table.remove(held, i) end end
+    for i = #held, 1, -1 do
+      local h = held[i]
+      if not valid(h.m) or (h.mn ~= true and mkName(h.m) ~= h.mn) then bump("stallHoldStale"); table.remove(held, i) end
+    end
     for _, h in ipairs(held) do
       -- the places the game took: those of ours no longer in the list
       local took = {}
@@ -960,10 +1112,23 @@ function P.stallHold(S, b, want)
         for _, e in ipairs(h.keep) do
           local tr = h.old[e.j]; local still = false
           for _, c in ipairs(cur) do if (c[1] - tr.Translation.X) ^ 2 + (c[2] - tr.Translation.Y) ^ 2 < 1 then still = true end end
-          if not still then took[e.j] = true; bump("stallHostSetUp"); log("rival: the host's stall %s set up here by this copy's game at the host's place (family %d)", e.h.key, e.h.sf) end
+          if not still then
+            took[e.j] = true; bump("stallHostSetUp"); log("rival: the host's stall %s set up here by this copy's game at the host's place (family %d)", e.h.key, e.h.sf)
+            if P.stallAtF and P.newHereNow then local okA, b = pcall(P.stallAtF, S, e.h); if okA and b then P.newHereNow(b) end end   -- (lane 89, round 14)
+          end
         end
       end
       local back = {}; for j, tr in ipairs(h.old) do if not took[j] then back[#back + 1] = tr end end
+      -- (lane 82, int29 item 2) places that came into the list while it was held (a stall gone, the game's own add:
+      -- likely in a passive hold that lasts while a reassign is armed) are kept: not dropped by the put-back
+      pcall(function()
+        local a = h.m.freeStallTransforms
+        for j = 1, #a do
+          local x, y = a[j].Translation.X, a[j].Translation.Y; local known = false
+          for _, tr in ipairs(h.old) do if (tr.Translation.X - x) ^ 2 + (tr.Translation.Y - y) ^ 2 < 1 then known = true; break end end
+          if not known then back[#back + 1] = trCopy(a[j]); bump("stallHoldNewPlace") end
+        end
+      end)
       local ok = false
       for _ = 1, 2 do
         pcall(function() local a = h.m.freeStallTransforms; a:Empty(); for j, tr in ipairs(back) do a[j] = tr end end)
@@ -972,13 +1137,19 @@ function P.stallHold(S, b, want)
       end
       if not ok then bump("stallHoldBackFailed"); log("a rival's marketplace free list could not be put back after a worker call (%d places): %s", #back, tostring(pcall(function() return #h.m.freeStallTransforms end))) end
     end
+    -- (lane 82, int2 item 3) a passive hold that gave way to this one is taken again now, in the same frame (it used to
+    -- wait for the town tick's next look, up to 0.5 s, and a move in that time ran unheld)
+    if not passive and P.onPassiveRetake then pcall(P.onPassiveRetake) end
   end
 end
 
 -- (lane 82) is a marketplace of workplace b's region held by a hold now (the game's call then waits: no try counted)
 function P.regionHeld(S, b)
-  if not (P.heldMk and next(P.heldMk)) then return false end
   local r = b:getRegion(); local ra = valid(r) and addr(r); if not ra then return false end
+  -- (lane 82, int29 item 2) a PASSIVE hold (a reassign's, open while the game's mode is armed) gives way: the rule's
+  -- call goes ahead under its own hold; the town tick takes the passive hold again after
+  if P.passiveRa == ra and P.onPassiveRelease then pcall(P.onPassiveRelease); bump("stallPassiveYield") end
+  if not (P.heldMk and next(P.heldMk)) then return false end
   local arr = S.eng.buildingArr; local n = #arr
   for i = 1, n do
     local m = un(arr[i])
@@ -1023,6 +1194,17 @@ local function stallPlace(b)
   return false, string.format("the list could not be written (%s; it read %s): the old one put back: %s, it reads %s", tostring(e), tostring(now), okP and "yes" or "no", tostring(after))
 end
 
+-- (lane 89, round 14, item 2: l89ab day 324, bw 93@9260,7421: rival A2's new stall at the game's own priority 4 on the
+-- friend for its first frame, the host's 1, written 0.2 s later by the facts module's next tick: a value the host never
+-- had) EVERY STALL THIS COPY'S GAME SETS UP AT THE HOST'S PLACE takes the host's values in the tick it appears: the
+-- facts module's F.newHere (lane 64: the make path's finishJob already calls it) puts it into its list and writes the
+-- host's line that came first (priority and the rival's other settings, the stock, the market goods). Called after
+-- the game's call (rival and player stalls) and where a held place was taken by the game. Off: P.on.stallNewHere = false.
+local function newHereNow(b)
+  if P.on.stallNewHere == false or not b then return end
+  local Fm = rawget(C, "facts"); if Fm and Fm.newHere then local okN, r = pcall(Fm.newHere, b); if okN and r then bump("stallNewHere") end end
+end
+P.newHereNow = newHereNow
 -- (lane 82) THE GAME'S CALL AND THE OWNERS (see there)
 local stallAt, stallWorkplace, stallClear
 function stallAt(S, h)                    -- this copy's building of the host stall's type at its place
@@ -1032,6 +1214,7 @@ function stallAt(S, h)                    -- this copy's building of the host st
     if valid(b) and A.btype(b) == h.t then local okL, l = pcall(function() return b:K2_GetActorLocation() end); if okL and posKey(l.X, l.Y) == h.pos then return b end end
   end
 end
+P.stallAtF = stallAt                      -- (lane 89, round 14) for the hold's release above
 function stallWorkplace(S, h)                    -- the host stall's family's workplace here, when it sets stalls up
   local r = S.eng:getRegionByPos({ X = h.x + 0.0, Y = h.y + 0.0, Z = (h.z or 0) + 0.0 }, false)
   if not valid(r) then return nil, "no region at the stall's place" end
@@ -1119,7 +1302,7 @@ function friendPlayerStalls(S, clock, mine, list)
             local okC, eC = pcall(function() wp:takeOverOrAddMarketStalls() end)
             if okH and back then pcall(back) end
             local okA, b = pcall(stallAt, S, h)
-            if okA and b then bump("pGameCall"); log("player's stall %s set up here by this copy's game at the host's place (the rule's call on family %d's workplace, try %d)", h.key, h.sf, gs.n)
+            if okA and b then bump("pGameCall"); log("player's stall %s set up here by this copy's game at the host's place (the rule's call on family %d's workplace, try %d)", h.key, h.sf, gs.n); newHereNow(b)
             else
               -- (a takeover instead: the family's stall is not the host's: cleared again)
               local r = S.eng:getRegionByPos({ X = h.x + 0.0, Y = h.y + 0.0, Z = (h.z or 0) + 0.0 }, false)
@@ -1182,7 +1365,7 @@ local function friendRival(S, clock, per)
                 if okH and back then pcall(back) end
                 local okA, b = pcall(stallAt, S, h)
                 if okA and b then
-                  bump("stallGameCall")
+                  bump("stallGameCall"); newHereNow(b)              -- (lane 89, round 14) the host's values in this tick
                   local okO2, own2 = pcall(function() return math.tointeger(tonumber(b:getStallOwnerFamilyID())) end)
                   log("rival %s: the host's stall %s set up here by this copy's game at the host's place (the rule's call on family %d's workplace, try %d; its family here now %s)", code, h.key, h.sf, gs.n, okO2 and tostring(own2) or "?")
                 else log("rival %s: the host's stall %s: the game's call on family %d's workplace set nothing up at the host's place (%s; try %d)", code, h.key, h.sf, okC and "called" or tostring(eC), gs.n) end
@@ -1276,7 +1459,7 @@ local function friendRival(S, clock, per)
               local had = P.stallHad[code .. "|" .. m.pos]       --   that place for STALL_WAIT s (while it lists stalls)
               local oid = code .. "|" .. m.key
               local first = P.stallOnly[oid] or clock; P.stallOnly[oid] = first; seen["stallonly:" .. oid] = true
-              if (had and clock - had < STALL_KEEP) or (hostStalls and clock - first >= STALL_WAIT) then gone[#gone + 1] = m end
+              if (had and clock - had < STALL_KEEP) or (hostStalls and clock - first >= (tonumber(P.cfg and P.cfg.stallForeign) or STALL_FOREIGN)) then gone[#gone + 1] = m end
             end
           end
         end
@@ -1298,10 +1481,10 @@ end
 
 local function tried(job, clock) local tr = P.tries[job.id]; if not tr then tr = { n = 0 }; P.tries[job.id] = tr end; tr.n = tr.n + 1; tr.t = clock end
 -- (lane 64, task 64d3) the family ids a building has at work (assignedFamilyIDs), rising; read in the tick of use
-local function familiesOf(b)
+local function familiesOf(b, list)
   local t = {}
   pcall(function()
-    local a = b.assignedFamilyIDs
+    local a = b[list or "assignedFamilyIDs"]
     for j = 1, #a do local v = a[j]; if type(v) ~= "number" then v = un(v) end; v = math.tointeger(tonumber(v)); if v then t[#t + 1] = v end end
   end)
   table.sort(t)
@@ -1331,13 +1514,23 @@ local function doUpgrade(S, job)
         -- The families are read before the call and given back right after it, in the same tick (the facts module's
         -- worker line of the host then keeps them as the host has them)
         local before = familiesOf(b)
+        -- (lane 64, the lead's call on rel-0.2.9-int20, the advisor: log only) the game's own call moves families: it
+        -- reassigns every family of the house's occupantFamilyIDs (+1038h) to the house (4d2c9dc, reassignFamily) and
+        -- runs the region's job pass (4c6ed30), both in the call; assignFamily drops a carrier's module-given cart there
+        -- (lane 88's l88S17: 4C5B377 in the same frame). The line names the occupants and the families after the call
+        local occ = familiesOf(b, "occupantFamilyIDs")
         b:changeArtisanType(id - 100)
+        -- (lane 64, the lead's call on rel-0.2.9-int6, item 1; sitting l64yr1) what the call met: l64pin32's house had no
+        -- worker family here at the call (the host's AI put its family to work with the change itself)
+        local fa = familiesOf(b)
+        note = "; families before: " .. (#before > 0 and table.concat(before, ",") or "none") .. ", occupants: " .. (#occ > 0 and table.concat(occ, ",") or "none")
+          .. ", families after: " .. (#fa > 0 and table.concat(fa, ",") or "none")
         if #before > 0 and T.fixFamilies then
           local after = familiesOf(b)
           if table.concat(after, ",") ~= table.concat(before, ",") then
             -- (lane 82, the whole class) an artisan's workshop sets stalls up: the same hold as the facts module's
             local okH, back = pcall(P.stallHold, C.s, b, before)
-            local okF, r = pcall(T.fixFamilies, b, before)
+            local okF, r = pcall(T.fixFamilies, b, before, "people artisan")
             if okH and back then pcall(back) end
             note = "; its family " .. table.concat(before, ",") .. " given back: " .. tostring(okF and r or ("error " .. tostring(r)))
             bump(okF and r == "ok" and "b_artisanKept" or "b_artisanKeptFailed")
@@ -1349,6 +1542,9 @@ local function doUpgrade(S, job)
   if not ok then return false, how .. "(" .. id .. ") failed: " .. tostring(e) end
   -- (lane 87, round 3) the scene module reads this building first in the next frame (the upgrade's pieces)
   local Qs = rawget(C, "scene"); if Qs and Qs.changedHere then pcall(Qs.changedHere, b) end
+  -- (lane 64, item 1's diagnostics) when this copy upgraded the building: the facts module's worker rule logs every
+  -- step for it in the 90 s after (F.upgAgo)
+  P.upgT = P.upgT or {}; P.upgT[tostring(job.key)] = os.clock()
   return true, how .. "(" .. id .. ")" .. note
 end
 
@@ -1858,17 +2054,20 @@ function M.tick(S, clock)
     -- the role of each unit added or gone (the en unitArr readings: two units the host made in one frame)
     if P.cfg and P.cfg.unitTrace then pcall(function()
       local arr = S.eng.unitArr; local n = #arr
-      if P.uaLen == n and (P.uaT and clock - P.uaT < 1.0) then return end
+      -- (round 13) also when the engine's last unique id moved: a frame with one unit in and one out keeps the length
+      local uid = -1; pcall(function() uid = tonumber(S.eng.lastUniqueID) or -1 end)
+      if P.uaLen == n and P.uaId == uid and (P.uaT and clock - P.uaT < 1.0) then return end
+      P.uaId = uid
       P.uaT = clock
       local now = {}
       for i = 1, n do local u = arr[i]; local okA, ad = pcall(function() return u:GetAddress() end); if okA then now[ad] = u end end
       local old = P.uaSet
-      if old and n ~= P.uaLen then
+      if old then
         local add, gone = {}, {}
         for ad, u in pairs(now) do if not old[ad] then local okR, r = pcall(function() return tonumber(u.currentUnitRole) end); add[#add + 1] = tostring(okR and r or "?") end end
         for ad, r in pairs(old) do if not now[ad] then gone[#gone + 1] = tostring(r) end end
         table.sort(add); table.sort(gone)
-        log("trace UA %d -> %d +[%s] -[%s]", P.uaLen or -1, n, table.concat(add, ","), table.concat(gone, ","))
+        if #add > 0 or #gone > 0 then log("trace UA %d -> %d +[%s] -[%s]", P.uaLen or -1, n, table.concat(add, ","), table.concat(gone, ",")) end
       end
       local keep = {}
       for ad, u in pairs(now) do local r = old and old[ad]; if r == nil then local okR, rr = pcall(function() return tonumber(u.currentUnitRole) end); r = okR and rr or "?" end; keep[ad] = r end
@@ -1918,7 +2117,7 @@ function M.onMessage(S, from, kind, w, line)
       if place and place < 1 then place = nil end        -- (lane 55) a place in the game's family list: 1 or more, whole
       if rk and day and place and (kind == "F" or kind == "M" or kind == "X") and P.on.grow then
         local ev = { rk = rk, day = day, kind = kind, place = place, t = os.clock(), replayed = S.replay ~= nil }
-        if kind == "M" then ev.n = tonumber(w[9]) or 0; ev.home = w[10] or "-" else ev.home = w[9] or "-" end
+        if kind == "M" then ev.n = tonumber(w[9]) or 0; ev.home = w[10] or "-"; ev.tag = w[11] else ev.home = w[9] or "-"; ev.tag = w[10] end   -- (task 82f) tag: "<role>~<name>"
         P.gq = P.gq or {}; P.gq[#P.gq + 1] = ev; bump("g_got")
         -- (lane 64) the events module keeps the host's homes, the newest word first: this line is one
         local Ev = rawget(C, "events"); if Ev and Ev.noteGrow then pcall(Ev.noteGrow, rk, kind, place, ev.home) end

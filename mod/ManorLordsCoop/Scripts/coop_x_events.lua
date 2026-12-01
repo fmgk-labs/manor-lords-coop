@@ -30,7 +30,7 @@ local A = C.api
 local un, valid = A.un, A.valid
 local E = C.events or {}
 C.events = E
-E.version = "0.31"
+E.version = "0.33"
 E.on = E.on or {}
 local DEFAULT_ON = {
   quests = true,       -- the host's quest lists are pushed and compared
@@ -42,7 +42,11 @@ local DEFAULT_ON = {
   campRemove = true,   -- a camp gone on the host is removed here: the town module's DEMOLISH through the helper lord (lane 12)
   campMake = true,     -- a camp the friend lacks is made here: the engine's own spawnBanditCamp, then moved to the host's place (5 of 5 in sessions 4 to 7)
   campRepair = true,   -- ... and when making or removing fails (or removing is switched off) the friend asks for a resync
+  campLate = true,     -- (lane 89, round 2) a camp the game's spawn did not show in the list in its frame is looked for in
+                       --   the next ticks (cfg CAMP_LATE s) and taken then, by campAt and by campMake (see THE LATE CAMP)
   campLeftover = true, -- (lane 90) E.campAt found no camp after the game's spawn: the one squad that spawn made is asked away at once
+  campKeepSquad = true, -- (lane 89, round 5) ... unless the core gave the host's line: that squad is kept as the host's while its
+                       --   late camp comes (see THE TRY'S SQUAD KEPT); off: asked away at once, as before
   owners = true,       -- the host's region owners are pushed and compared
   ownerSet = true,     -- a region whose owner differs is given to the host's owner here (PawnCPP:finalizeClaim)
   people = true,       -- the host's villagers (name, role, age per family) are pushed and compared
@@ -57,6 +61,8 @@ local DEFAULT_ON = {
   corpseElsewhere = true, -- (lane 64, task 64d) ... but not one the host has unpaired in another region (the same person lying elsewhere)
   corpseAgePlace = true,  -- (lane 64) a nameless body paired with the host's (by id, else clearly by place) takes the host's age
   corpseIds = true,       -- (lane 64) the host's corpse lines name the bodies' unit ids ("i:", the last field)
+  corpseGone = true,      -- (lane 64, task 64e) a body whose paired host body the host's list lost goes at once (see friendCorpses)
+  corpseQuick = true,     -- (lane 64, task 64e) the host looks at its corpse lists in the tick one of them or the unit list changed
   census = true,       -- lane 64: a friend counts its units nobody knows once a minute (logged when the count changes)
   thefts = true,       -- (lane 66) the host's bandit thefts are told (E T); a friend watches its camps' loot for a theft of its own
   animalGone = true,   -- (lane 64, task 64d) an animal of a town gone from the host without a body is told (E AG) and taken out here
@@ -173,6 +179,7 @@ local function fresh(S)
   E.sentQ = nil; E.tKey = -1e9; E.tPoll = 0; E.hostQ = nil; E.hostQline = nil; E.quiet = 0; E.lastDiff = nil; E.tried = {}; E.rows = nil
   E.offerSince = {}; E.extraSince = {}; E.extraDone = {}; E.extraShut = {}; E.extraBase = nil
   E.sentK = nil; E.tKeyK = -1e9; E.tCamp = 0; E.scan = nil; E.hostK = nil; E.campSince = {}; E.campAsked = {}
+  E.lateCamps = {}; E.lateTaken = {}                       -- (lane 89, round 2) the late camps of the world before
   E.campGone = {}; E.hostKline = nil; E.listSig = nil; E.tQuick = 0
   E.sentO = nil; E.tKeyO = -1e9; E.tOwner = 0; E.hostO = nil; E.ownSince = {}; E.ownTried = {}
   E.pscan = nil; E.sentP = {}; E.tKeyP = -1e9; E.tPeople = 0; E.hostP = {}; E.lastKind = nil; E.peopleNow = nil
@@ -180,9 +187,10 @@ local function fresh(S)
   E.hh = {}; E.hhDirty = {}; E.homeM = {}; E.homeTry = {};E.homeBusyT = {}; E.homeSaid = {}; E.tHomes = 0   -- lane 64: where a family lives
   E.vill = nil; E.tVill = 0; E.pdQ = {}; E.pdMiss = {}; E.keptSaid = {}
   E.vSeen = {}; E.sentC = {}; E.tKeyC = -1e9; E.tCorpse = 0; E.tCorpseF = 0; E.hostC = {}; E.cState = {}; E.askedCorpses = false; E.tCensus = os.clock(); E.censusSig = nil; E.censusOdd = nil   -- lane 64: corpses, census
+  E.qSig = nil; E.qRegs = nil; E.qRegsT = nil; E.qT = nil                                      -- (task 64e) the host's quick look
   E.vill = nil; E.tVill = 0; E.pdQ = {}
   E.animalBodies = {}; E.lastAnimalDeath = 0
-  E.animalLive = {}; E.lastAnimalGone = 0; E.animalTot = {}; E.animalScanT = {}            -- (task 64d) animals gone without a body
+  E.animalLive = {}; E.lastAnimalGone = 0; E.animalTot = {}; E.animalScanT = {}; E.animalDay = {}   -- (task 64d) animals gone without a body
   E.campMap = nil; E.loot = {}; E.tTheft = 0; E.theftN = 0; E.theftSeen = {}; E.theftWant = {}; E.theftDay = nil; E.ownGrow = {}
   log("reset for world %d", S.worlds)
 end
@@ -552,7 +560,24 @@ local function campScan(S, done)
   end
 end
 
-local function hostCamps(S, clock, map)
+-- (lane 83, round 15) the host, when its building list changed: a camp of its last map whose address is no longer in the
+-- list is left out of a K line sent at once (l83r35a: the host's word came 1.1 s after the collapse, after a scan of
+-- the whole list over several ticks; the friend's camp went 2.6 s after the host's). The scan that follows confirms.
+local hostCamps
+local function hostCampsQuick(S, clock)
+  local map = E.campMap; if not map or next(map) == nil or C.m83campHostQuick == false then return end
+  local here = {}
+  local arr = S.eng.buildingArr
+  for i = 1, #arr do local b = un(arr[i]); local a = b and addr(b); if a then here[a] = true end end
+  local keep, gone = {}, {}
+  for k, c in pairs(map) do local a = valid(c.b) and addr(c.b); if a and here[a] then keep[k] = c else gone[#gone + 1] = k end end
+  if #gone == 0 then return end
+  E.campMap = keep; bump("k_quick")
+  log("bandit camps on the host: %s left the building list (quick look)", table.concat(gone, " "))
+  hostCamps(S, clock, keep)
+end
+
+hostCamps = function(S, clock, map)
   local t = {}
   for k, c in pairs(map) do t[#t + 1] = string.format("%s~%d", k, math.floor(c.z + 0.5)) end
   table.sort(t); local line = #t > 0 and table.concat(t, ";") or "-"     -- ";" between camps: a camp's name holds a comma
@@ -562,6 +587,62 @@ local function hostCamps(S, clock, map)
     A.send("E K " .. line)
   end
 end
+
+-- (lane 89, round 2) THE LATE CAMP. The game's spawnBanditCamp makes its camp, but the camp is not always in the
+-- building list in the frame of the call ("the game made no camp": l83r22a, run 35p, l89d, l89e). l89d day 361: the
+-- host's squad announcement made its try at 351.07 (campAt) and found no camp; the scan's rule made one 2.1 s later,
+-- 1 s after it first saw the camp missing (the camp's six rows stale 3.1 s on the friend), and the try's own camp stood
+-- at the place the game rolled until it was taken out as "gone on the host". l89e: campMake found none in its frame and
+-- asked for a repair at once (a resync). Now a try that finds no camp in its frame is remembered; in each of the next
+-- ticks, for CAMP_LATE s, a camp of the bandit lord that was not there before the try is looked for and, once found,
+-- moved to the host's place and taken as the host's (E.campAsked): no second spawn and no repair while it may still
+-- come. Only when none came is campMake's failure what it was (missing, a repair).
+local CAMP_LATE = 1.5
+E.lateCamps = E.lateCamps or {}
+local keptNoCamp            -- (lane 89, round 5) defined with E.campAt below
+local function lateCamp(rec) if E.on.campLate ~= false then E.lateCamps[#E.lateCamps + 1] = rec; bump("k_latePending"); return true end; return false end
+local function adoptLate(S, clock)
+  local L = E.lateCamps; if not (L and #L > 0) then return end
+  for i = #L, 1, -1 do
+    local p = L[i]
+    local new
+    pcall(function()
+      local arr = S.eng.buildingArr
+      for j = #arr, 1, -1 do
+        local b = un(arr[j])
+        -- a camp of the bandit lord not there before the try, not standing on a camp place the host names, not one
+        -- taken already (a camp campMake moved to its place, or one this rule took for another try)
+        if valid(b) and not p.bb[addr(b)] and b:GetType() == CAMP_TYPE and ownerCode(S, b.ownerPawn) == "B" then
+          local kb = bkey(b)
+          if not (kb and ((E.hostK and E.hostK[kb]) or E.campAsked[kb])) and not (E.lateTaken and E.lateTaken[addr(b)]) then new = b; break end
+        end
+      end
+    end)
+    if new then
+      table.remove(L, i)
+      E.lateTaken = E.lateTaken or {}; local na = addr(new); if na then E.lateTaken[na] = true end
+      local okM = pcall(function() new:K2_SetActorLocation({ X = p.x, Y = p.y, Z = p.z }, false, {}, true) end)
+      local k2 = bkey(new)
+      if k2 then E.campAsked[k2] = true end
+      if p.key then E.campAsked[p.key] = true end
+      bump("k_lateTaken")
+      log("bandit camp %s: the game's camp of the %s try came %.2f s after it (not in the list in its frame): taken, moved to the host's place%s%s",
+        tostring(p.key or k2), p.from, clock - p.t0, okM and "" or " (the move FAILED)", p.squad and string.format("; its squad %d, kept as the host's, holds it", p.squad) or "")
+    elseif clock - p.t0 > CAMP_LATE then
+      table.remove(L, i)
+      bump("k_lateNone")
+      if p.squad then
+        log("bandit camp at %.0f,%.0f: the game's camp of the squad's try did not come in %.1f s: %s", p.x, p.y, CAMP_LATE, keptNoCamp(S, p))
+      elseif p.from == "make" and p.key then
+        log("bandit camp %s on the host is missing here (the game made no camp, none came in %.1f s)", p.key, CAMP_LATE); bump("k_missing")
+        if E.on.campRepair and C.join and C.join.requestRepair then C.join.requestRepair("bandit camp " .. p.key .. " on the host") end
+      else
+        log("bandit camp at %.0f,%.0f: the game's camp of the squad's try did not come in %.1f s (the scan's rule makes it)", p.x, p.y, CAMP_LATE)
+      end
+    end
+  end
+end
+E.adoptLate = adoptLate     -- (for the desk test)
 
 -- experiment (item campMake): the game's own spawnBanditCamp puts a camp at a place it rolls; the new camp is then
 -- moved to the host's place. Returns true when a camp stands there afterwards.
@@ -589,11 +670,16 @@ local function campMake(S, key, z, have)
     local b = un(arr[i])
     if valid(b) and not before[addr(b)] and b:GetType() == CAMP_TYPE and ownerCode(S, b.ownerPawn) == "B" then new = b; break end
   end
-  if not new then return false, "the game made no camp" end
+  if not new then
+    -- (lane 89, round 2) THE LATE CAMP: looked for in the next ticks; no repair while it may still come
+    if lateCamp({ from = "make", key = key, x = tonumber(x) * 10.0, y = tonumber(y) * 10.0, z = (z or 0) + 0.0, bb = before, t0 = os.clock() }) then return false, "pending" end
+    return false, "the game made no camp"
+  end
   new:K2_SetActorLocation({ X = tonumber(x) * 10.0, Y = tonumber(y) * 10.0, Z = (z or 0) + 0.0 }, false, {}, true)
   local k2 = bkey(new)
   return k2 == key, "camp made at " .. k2
 end
+E.campMakeTest = campMake     -- (lane 89: for the desk test)
 
 -- (lane 48, round 3) a camp and ITS squad, made the moment the host announces the camp's brigands (the core's N line
 -- for an encamped bandit squad carries the camp's place). spawnBanditCamp makes a camp and a squad of brigands at a
@@ -627,7 +713,57 @@ local function campLeftover(S, owner, before)
   bump("k_leftover")
   return string.format("; the try's own squad %d asked away at once%s", v, okR and "" or (" (FAILED: " .. tostring(e) .. ")"))
 end
-function E.campAt(S, bx, by, bz, sx, sy, sz, owner)
+-- (lane 89, round 5, item 4) THE TRY'S SQUAD KEPT WHILE ITS CAMP COMES. l89g day 361, l89h day 365: the squad's try
+-- found no camp in its frame; its own squad was asked away at once (campLeftover) and the core made the host's squad
+-- beside it, so for a moment this copy had two squads of brigands where the host had one (en unitArr, a count the
+-- host never had); the try's camp came a moment later (l89g: 0.09 s) and was taken (THE LATE CAMP). Now, when the core
+-- gave the host's line (its 9th argument; coop.lua makeSquad) and exactly one new squad of the bandit lord came with
+-- the try, that squad is the host's: its men are put at the host's squad's place (as when the camp is found) and it is
+-- returned; its camp is looked for in the next ticks as before and moved to the host's place when it comes (the
+-- squad holds it). Only when no camp came in CAMP_LATE s (never seen: the game makes both in one call) the core's tie
+-- is undone, the HOST'S SQUAD IS MADE FIRST by the core's own makeSquad from the same line (the camp path skipped for
+-- that number: S.campNoMore), and only then the try's squad is asked away, in the same tick: never a moment with no
+-- squad; the one going stands until the game takes it (a frame). If the core made nothing, the kept squad stays tied.
+-- Off: Coop.events.on.campKeepSquad = false (asked away at once, as before).
+local function putMen(S, h, sx, sy, sz)
+  local n = 0
+  pcall(function()
+    local ua = S.sc:GetSquad({ Value = h }).unitArr
+    for i = 1, #ua do
+      local u = un(ua[i])
+      if valid(u) then
+        local ox, oy = ((i - 1) % 6 - 2.5) * 150, (math.floor((i - 1) / 6) - 1) * 150    -- a small block, 1.5 m apart
+        local p = { X = sx + ox, Y = sy + oy, Z = sz }
+        u.realPos = p; u:K2_SetActorLocation(p, false, {}, true); n = n + 1
+      end
+    end
+  end)
+  return n
+end
+keptNoCamp = function(S, p)
+  local hs = p.squad
+  local hh = S.l2h and S.l2h[hs]
+  if not hh then return string.format("its squad %d is no longer tied to a host squad: nothing to do", hs) end
+  local mk = C.makeSquadFn
+  if not (p.line and mk and E.on.campKeepSquad ~= false) then return string.format("its squad %d stays the host's %d (no re-make here)", hs, hh) end
+  S.h2l[hh] = nil; S.l2h[hs] = nil
+  if S.campSq then S.campSq[hs] = nil end
+  S.campNoMore = S.campNoMore or {}; S.campNoMore[hh] = true
+  local okM, eM = pcall(mk, S, S.sc, p.line)                -- the host's squad first: the core's own make, no camp
+  S.campNoMore[hh] = nil
+  local made = S.h2l[hh]
+  if not made then                                          -- nothing made: the kept squad stays the host's
+    S.h2l[hh] = hs; S.l2h[hs] = hh
+    bump("k_keptStays")
+    return string.format("the core made no squad for the host's %d (%s): its squad %d stays tied", hh, okM and "nothing" or tostring(eM), hs)
+  end
+  S.madeHere = S.madeHere or {}; S.madeHere[hs] = true
+  S.rmDone = S.rmDone or {}; S.rmDone[hs] = os.clock()            -- the core's own removal does not ask a second time
+  local okR, eR = pcall(function() S.sc:RequestRemoveSquad({ Value = hs }) end)
+  bump("k_keptRemade")
+  return string.format("the host's %d made by the core as %d first, then the try's squad %d asked away%s", hh, made, hs, okR and "" or (" (FAILED: " .. tostring(eR) .. ")"))
+end
+function E.campAt(S, bx, by, bz, sx, sy, sz, owner, w)
   local before = {}
   local okBefore = pcall(function() local a = owner.commandedSquads; for i = 1, #a do before[a[i].Value] = true end end)
   local bb = {}
@@ -635,11 +771,54 @@ function E.campAt(S, bx, by, bz, sx, sy, sz, owner)
   S.eng:spawnBanditCamp()
   local new
   local arr = S.eng.buildingArr
-  for i = #arr, 1, -1 do
-    local b = un(arr[i])
-    if valid(b) and not bb[addr(b)] and b:GetType() == CAMP_TYPE and ownerCode(S, b.ownerPawn) == "B" then new = b; break end
+  -- (TEST SWITCH, friend console: Coop.m83testCampSkipList = true) the list search is skipped once, as when the game's new
+  -- camp is not in the building list in its first frame (l83r22a, run 35p)
+  local skipList = C.m83testCampSkipList; C.m83testCampSkipList = nil
+  if not skipList then
+    for i = #arr, 1, -1 do
+      local b = un(arr[i])
+      if valid(b) and not bb[addr(b)] and b:GetType() == CAMP_TYPE and ownerCode(S, b.ownerPawn) == "B" then new = b; break end
+    end
   end
-  if not new then return nil, "the game made no camp" .. (okBefore and campLeftover(S, owner, before) or "; the bandit lord's squads were not read before the try: nothing asked away") end
+  -- (lane 83, round 17) THE CAMP NOT YET IN THE LIST. l83r22a and run 35p: the try made its squad and its camp, but the
+  -- camp was not in the building list in that frame: the try's squad was asked away (18 brigands the host never had for
+  -- 0.1 s), the core made the host's squad itself, the try's camp stood at the place the game rolled (l83r22a:
+  -- 100@-964,-6910, a building the host never had, taken out 1.9 s later as "gone on the host") and campMake made
+  -- another camp with another squad (asked away: 0.1 s more). The try's one new squad holds its camp (Squad.camp): the
+  -- camp is taken through it, moved to the host's place, and the squad is the host's squad, as when the list has it.
+  -- Never the squad without its camp (a live squad holding a camp the host never had: the crash of lane 12's notes).
+  if not new and C.m83campViaSquad ~= false then
+    local hs
+    pcall(function() local a = owner.commandedSquads; local n = 0; for i = 1, #a do local v = a[i].Value; if v and v ~= 0 and not before[v] then hs = v; n = n + 1 end end; if n ~= 1 then hs = nil end end)
+    if hs then
+      local okC, cb = pcall(function() return un(S.sc:GetSquad({ Value = hs }).camp) end)
+      if okC and valid(cb) then
+        local inList = false
+        pcall(function() local a2 = S.eng.buildingArr; local ca = addr(cb); for i = 1, #a2 do if addr(un(a2[i])) == ca then inList = true; break end end end)
+        local okT, ty = pcall(function() return cb:GetType() end)
+        local okO, oc = pcall(function() return ownerCode(S, cb.ownerPawn) end)
+        log("bandit camp: the game's new camp was not found by the list search (in the building list: %s, type %s, owner %s%s): taken through its squad %d",
+            tostring(inList), tostring(okT and ty or "?"), tostring(okO and oc or "?"), skipList and "; test switch" or "", hs)
+        new = cb; bump("k_campViaSquad")
+      end
+    end
+  end
+  if not new then
+    -- (lane 89, round 5) THE TRY'S SQUAD KEPT WHILE ITS CAMP COMES (see above): the core gave the host's line
+    if w and okBefore and E.on.campKeepSquad ~= false and E.on.campLate ~= false then
+      local hs, nNew = nil, 0
+      pcall(function() local a = owner.commandedSquads; for i = 1, #a do local v = a[i].Value; if v and v ~= 0 and not before[v] and not (S.l2h and S.l2h[v]) then hs = v; nNew = nNew + 1 end end end)
+      if nNew == 1 and hs and S.sc:IsValidSquad({ Value = hs }) then
+        local n = putMen(S, hs, sx, sy, sz)
+        lateCamp({ from = "squad's", x = bx, y = by, z = bz, bb = bb, t0 = os.clock(), squad = hs, line = w })
+        bump("k_keptSquad")
+        return hs, string.format("the game made no camp in its frame: its squad %d kept as the host's (%d men put at the host's squad's place), its camp looked for in the next ticks", hs, n)
+      end
+    end
+    -- (lane 89, round 2) THE LATE CAMP: its camp looked for in the next ticks (the try's squad goes as before)
+    local late = lateCamp({ from = "squad's", x = bx, y = by, z = bz, bb = bb, t0 = os.clock() })
+    return nil, "the game made no camp" .. (late and " (looked for in the next ticks)" or "") .. (okBefore and campLeftover(S, owner, before) or "; the bandit lord's squads were not read before the try: nothing asked away")
+  end
   new:K2_SetActorLocation({ X = bx, Y = by, Z = bz }, false, {}, true)
   local key = bkey(new); E.campAsked[key] = true      -- the camp list will find it here: nothing more to make
   local h
@@ -769,6 +948,23 @@ local function campGone(S, clock, k, c, st)
   local T = rawget(C, "town")
   if st.id then
     local r = T and T.results and T.results[st.id]
+    -- (lane 83, round 14) the town module found no such building: it is already gone here (l87s: lane 87's values module
+    -- collapsed it on the host's word 0.45 s before this removal; a resync followed). Not a refusal: nothing to ask for
+    -- Only when this copy's building list, read now, has no camp at that place (the town module's word alone could miss a
+    -- standing camp: a place read as 0,0,0, a rounding): else the resync of before
+    if r == "building not found" or r == "already gone" then
+      local stands = false
+      pcall(function() if valid(c.b) and c.b:GetType() == CAMP_TYPE then stands = true end end)
+      if not stands then pcall(function()
+        local arr = S.eng.buildingArr
+        for i = 1, #arr do local b = un(arr[i]); if valid(b) and b:GetType() == CAMP_TYPE and bkey(b) == k then stands = true; break end end
+      end) end
+      if not stands then
+        if not st.saidGone then st.saidGone = true; bump("k_goneAlready"); log("bandit camp %s is gone on the host: the town module found it gone here already (%s), and this copy's list has no camp there: no resync", k, tostring(r)) end
+        st.asked = true; return
+      end
+      campResync(S, k, st, "the town module found no building (" .. tostring(r) .. ") but a camp stands here at that place"); return
+    end
     if r ~= nil and r ~= "ok" and r ~= "queued/pending" then campResync(S, k, st, "the removal was refused (" .. tostring(r) .. ")"); return end
   elseif not (T and T.inject and T.results) then st.why = "the town module is not there"
   else
@@ -798,6 +994,13 @@ local function campGone(S, clock, k, c, st)
         end
       end
     elseif age < GONE_LOOK then st.why = "seen missing only once so far"   -- nobody holds on to it: the second look removes it
+      -- (lane 83, round 14; TEST SWITCH, friend console: Coop.m83testCampCollapse = true) l87s's race: the camp collapses
+      -- here (the native COLLAPSE DO, as the values module did) between this first look and the removal
+      if C.m83testCampCollapse and not st.testCl then
+        st.testCl = true; C.m83testCampCollapse = nil
+        local P = rawget(C, "patch"); local a = addr(c.b)
+        if P and P.send and a then pcall(P.send, "COLLAPSE DO " .. tostring(a)); log("bandit camp %s: (test) collapsed here before its removal (COLLAPSE DO)", k) end
+      end
     elseif T.pend or #(T.aq or {}) > 0 then st.why = "the helper lord was busy"
     else
       -- (lane 76) the camp's place from the town module's safe name (a cleared actor reads 0,0,0)
@@ -808,7 +1011,27 @@ local function campGone(S, clock, k, c, st)
       log("bandit camp %s is gone on the host: removal handed to the town module (%s, %.1f s after it was seen missing)", k, tostring(id), age)
     end
   end
+  -- (lane 83, round 12) each look's reason, when it changes (l83r29a: a camp went here 3.2 s after the host; handed
+  -- over 1.7 s after it was first seen missing, why not known)
+  if st.why ~= st.saidWhy and not st.id then st.saidWhy = st.why; log("bandit camp %s is gone on the host, not removed yet (look at %.2f s): %s", k, age, tostring(st.why)) end
   if age >= GONE_LIMIT then campResync(S, k, st, string.format("it still stands here after %.0f s (%s)", age, tostring(st.why))) end
+end
+
+-- (lane 83, round 12) the camps the host's list lacks, looked at from this copy's LAST camp map (no new scan): at the
+-- host's changed list and then every GONE_AGAIN s while a removal waits. A scan of the camp list runs over several
+-- ticks: the second look of the rule above came 1.7-2.1 s after the first (l83r29a, l83r30a: a camp gone here 3.2 s
+-- after the host). Only the removal is looked at here; camps the host has and this copy lacks wait for the scan.
+local function friendCampsGone(S, clock)
+  local H, map = E.hostK, E.campMap; if not (H and map) or C.m83campQuick == false then return end
+  if rawget(C, "hold") or not E.on.camps or not valid(S.eng) or not valid(S.p1) or S.replay then return end
+  local G = E.campGone
+  for k, c in pairs(map) do
+    if not H[k] and valid(c.b) then
+      local st = G[k]; if not st then st = { t0 = clock }; G[k] = st end
+      campGone(S, clock, k, c, st)
+    end
+  end
+  E.tGoneQuick = clock
 end
 
 local function friendCamps(S, clock, map)
@@ -835,6 +1058,7 @@ local function friendCamps(S, clock, map)
         local made, how = false, nil
         if E.on.campMake then local ok, r, m = pcall(campMake, S, k, z, map); made = ok and r; how = ok and m or tostring(r) end
         if made then log("bandit camp %s on the host: %s", k, tostring(how)); bump("k_made")
+        elseif how == "pending" then log("bandit camp %s on the host: the game's camp not in the list in its frame: looked for in the next ticks", k)
         else
           log("bandit camp %s on the host is missing here%s", k, how and (" (" .. tostring(how) .. ")") or ""); bump("k_missing")
           if E.on.campRepair and C.join and C.join.requestRepair then C.join.requestRepair("bandit camp " .. k .. " on the host") end
@@ -869,9 +1093,21 @@ local function friendOwners(S, clock)
     if have and have ~= want then
       local key = k .. "=" .. want
       E.ownSince[key] = E.ownSince[key] or clock
-      if clock - E.ownSince[key] >= 3.0 and not E.ownTried[key] then
+      -- (lane 82, task 82u) AT ONCE when both of the host's lines agree: its claim list has dropped the claim of the
+      -- lord its owner line names for this region (the realm module notes the drop: a claim that ended on the host).
+      -- Before, the 3 s wait alone: under a 6 s lag of this copy's day the region came 5.66 s after the host's.
+      -- Switch: Coop.m82ownNow = false.
+      local now = false
+      if C.m82ownNow ~= false and not E.ownTried[key] then
+        local dr = C.realm and C.realm.claimDrop and C.realm.claimDrop[k]
+        if dr and clock - dr.t < 60.0 then
+          local okP, pw = pcall(pawnByCode, S, want)
+          if okP and valid(pw) and addr(pw) == dr.a then now = true; bump("o_now") end
+        end
+      end
+      if (now or clock - E.ownSince[key] >= 3.0) and not E.ownTried[key] then
         E.ownTried[key] = true
-        log("region %s is held by %s on the host, by %s here", k, want, have); bump("o_diff")
+        log("region %s is held by %s on the host, by %s here%s", k, want, have, now and " (the host's claim list has dropped that lord's claim: taken at once)" or ""); bump("o_diff")
         if E.on.ownerSet then
           -- the game's own end of a claim: the lord takes the region (session 2: PawnCPP:finalizeClaim(region, false)
           -- on a friend's copy gave the region to the bandit lord, as on the host). A region nobody holds on the host
@@ -1648,7 +1884,7 @@ local function animalPlaces(S)
             local a = u and valid(u) and addr(u)
             if a then
               local e = map[a]; if not e then e = {}; map[a] = e end
-              if pass == 1 then e.home = e.home or k else e.work = e.work or k end
+              if pass == 1 then e.home = e.home or k; e.homeA = e.homeA or addr(b) else e.work = e.work or k; e.workA = e.workA or addr(b) end
             end
           end
         end
@@ -1761,15 +1997,19 @@ local function hostAnimalDeaths(S, R, list)
         -- (lane 64) its home and workplace as the gone scan read them last (up to 10 s before; "?" when not read)
         local was = E.animalLive and E.animalLive[R.k] and E.animalLive[R.k][addr(e.u)]
         E.animalSerial = (E.animalSerial or 0) + 1
-        A.send(string.format("E AD %d %s %d '%s %d %d %d,%d,%d %s %s %s", E.animalSerial, R.k, e.role,
+        -- (lane 64, the hares) a wild animal's unit id last (the friend's men module holds its twin by the same id); the
+        -- line of any other animal stays as it was
+        local uid = "-"; if wildRole(e.role) then pcall(function() local v = tonumber(e.u.UniqueID); if v and v > 0 then uid = tostring(math.floor(v)) end end) end
+        A.send(string.format("E AD %d %s %d '%s %d %d %d,%d,%d %s %s %s%s", E.animalSerial, R.k, e.role,
             enc(e.n), #livingAnimals(S, R.r, e.role), counts[e.role], math.floor(e.x + 0.5),
-            math.floor(e.y + 0.5), math.floor(e.z + 0.5), entry and entry.key or "-", was and was.hk or "?", was and was.wk or "?"))
+            math.floor(e.y + 0.5), math.floor(e.z + 0.5), entry and entry.key or "-", was and was.hk or "?", was and was.wk or "?", uid ~= "-" and (" " .. uid) or ""))
         bump("animalSent")
       end
     end
   end
   E.animalBodies[R.k] = now
 end
+local WILD_ID_NEAR = 1000   -- (lane 64, the regrowth guard) cm: a wild animal of the host's unit id dies here only this near the host's place
 local function friendAnimalDeath(S, w)
   local serial, role, name = tonumber(w[5]), tonumber(w[7]), (w[8] or ""):match("^'(.*)$")
   local living, bodies = tonumber(w[9]), tonumber(w[10])
@@ -1791,12 +2031,33 @@ local function friendAnimalDeath(S, w)
   if #live > living or (wild and #live > 0) then
     -- (lane 64) the host's animal by its name, else the stand-in made for its loss here, else its places (see animalPick)
     local best, distance, tied, info
-    victim, best, distance, tied, info = animalPick(S, live, role, name, x, y, w[12], w[13], w[14], w[6])
+    -- (lane 64, the hares) a wild animal: its twin by the host's unit id first (both copies have the save's ids; the men
+    -- module pairs a wild squad's hares by their place in the list sorted by id, so another hare's death here would
+    -- shift every index between the two ids)
+    local hid = wild and tonumber(w[15]) or nil
+    if hid and hid > 0 then for _, u in ipairs(live) do local okI, id = pcall(function() return tonumber(u.UniqueID) end); if okI and id and math.floor(id) == hid then victim = u; break end end end
+    -- (lane 64, the lead's call for 0.2.9: THE REGROWTH GUARD) the ids are the save's until a squad grows again: each
+    -- copy's game makes its new hare itself, with its own id (l64nw1: the host's 246, the friend's 248), so a later host
+    -- id can name another hare here. The id's hare only when it stands within WILD_ID_NEAR of the host's place of the
+    -- death (the men module holds a hare at its twin's place: 99 % within 3.1 / 8.2 / 17.6 m at speed 1 / 4 / 8,
+    -- l64hr5), else the nearest. Test switch: Coop.m64wildIdNear = false (the id's hare wherever it stands), or a
+    -- number (the distance in cm).
+    if valid(victim) and C.m64wildIdNear ~= false then
+      local lim = tonumber(C.m64wildIdNear) or WILD_ID_NEAR
+      local okP, d2 = pcall(function() local p = victim.realPos; return (p.X - x) ^ 2 + (p.Y - y) ^ 2 end)
+      if not okP or not d2 or d2 > lim * lim then
+        bump("animalByIdFar")
+        log("animal death: %s role %d: this copy's hare of the host's unit id %d stands %s m from the host's place: the nearest instead", w[6], role, hid, okP and d2 and string.format("%.1f", math.sqrt(d2) / 100) or "?")
+        victim = nil
+      end
+    end
+    if valid(victim) then pickInfo = "by the host's unit id " .. hid; bump("animalById")
+    else victim, best, distance, tied, info = animalPick(S, live, role, name, x, y, w[12], w[13], w[14], w[6]) end
     -- Animals of one kind look alike and are not paired between the copies. When neither a name, the places nor the
     -- job board single out the host's animal, the nearest of its kind dies here: the count and the body follow the
     -- host within 3 s. Leaving it alive kept the herd one too many for 25 s and never gave the body.
-    if valid(victim) and (tied or (best <= 1 and distance > 100^2)) then bump("animalNearest") end
-    if valid(victim) then pickInfo = pickText(victim, best, distance, info); byLost = info.lost end
+    if not pickInfo and valid(victim) and (tied or (best <= 1 and distance > 100^2)) then bump("animalNearest") end
+    if not pickInfo and valid(victim) then pickInfo = pickText(victim, best, distance, info); byLost = info.lost end
   else
     -- No spare living animal here. Preserve the host's survivors and create only the missing body.
     -- (made and killed in the same call: an ox that lived a tick may have a guide, and its just_die ends the copy)
@@ -1828,6 +2089,7 @@ local function friendAnimalDeath(S, w)
     end
     bump("oxReplaced")
   end
+  if wild and not victim.dead and C.men and C.men.gone then pcall(C.men.gone, victim) end   -- (lane 64) out of the men table first
   local ok = victim.dead or pcall(function() victim:just_die() end)
   if not ok or not valid(victim) or not victim.dead then
     if spawned and valid(victim) and not victim.dead then S.eng:destroyUnit(victim) end
@@ -1847,12 +2109,32 @@ end
 --   E AG <serial> <region> <role> '<name> <living of that kind now> <x>,<y>,<z> <job board key or ->
 -- Not told: an animal that died (its body stays a unit: the E AD line is its word), one that only left the town's list
 -- (it is still a unit), wild animals (hares, deer), the young (lamb 11, calf 22: whether the game grows them up by a
--- new unit was not read; each copy's own game grows its own), and an animal whose home building has left the game's
+-- new unit was not read; each copy's own game grows its own) unless they ran away (below), and an animal whose home building has left the game's
 -- list too (a demolished or burnt house or pen: the host's DEMOLISH or fire word takes this copy's animals with it; an
 -- extra one taken here would be one too many). A friend takes out the same animal the death rule would choose (the
 -- host's name, then the job board's place, then the nearest of the kind) with the engine's destroyUnit (no body; for
 -- an ox it clears the guide's link), only while it has more of that kind than the host has now.
 local GONE_SKIP = { [11] = true, [22] = true }
+-- (lane 64, the lead's call on rel-0.2.9-int6, item 3; the advisor) THE YOUNG'S RUNAWAY. A friend's game no longer runs an
+-- animal away (the facts module's runawayHold keeps every timer at 25 or below, the young's too), so a lamb or a calf the
+-- host's game ran away must be told, or the friend keeps it for good. The game's runaway (4c64ee0) adds a day to
+-- SMUnit.livestockRunawayTimer at each day change while the unit has no Home (+0x340) and runs it away at 30; nothing
+-- sets the timer back (its only writer is that increment), so a lamb housed after 29 days keeps 29. The host keeps each
+-- young animal's timer, its day and whether it has a home at every look (two fields, the young only); one gone without a
+-- body is told, its line marked "run", only when it was home-less at the last look and its timer counted on by the days
+-- since reaches YOUNG_RUN (29: a day of slack for a look in the frame before the count; a missed line is for good, a
+-- line too many meets the friend's rule "only while it has more of that kind than the host has now"). A young animal
+-- gone any other way (grown up by a new unit) is not told, as before. Counted (animalGoneYoungRun,
+-- animalGoneYoungNotRun); a young animal at 28 or more is logged once a day. Switch E.on.youngRun = false (host).
+-- (the lead's call on rel-0.2.9-int11) A TIMER THAT JUMPED WITHIN ONE DAY (sitting l64yr1: a lamb written 0 -> 29 by the
+-- console 0.6 s before a day change; the look before read 0, so it was not told and the friend's count rule took its
+-- lamb out 25 s later): the unit object stays some seconds after the game took it off its lists (l64yr1: 14 to 38 s,
+-- its timer 30 there). A gone young animal that had no home at the look before and whose stored timer says no is
+-- asked once more by its own object, kept from that look and read only through valid() (the kept-handle guard: false
+-- once the memory is freed or another object lives there); a timer of 30 or more there is a runaway (only the game's
+-- runaway step counts to 30, and only for a home-less animal). A housed one is never read after it left. Counted
+-- (animalGoneYoungRunObj).
+local YOUNG_RUN = 29
 -- (cost: the scan of a town's list read every unit's fields once a second: 0.68 ms a frame on the host of session
 -- l64pin12. Now the town's own animal count (one call) is asked first and the list is read again only when that count
 -- changed, or 10 s after the last read. An animal that left in the same second another came keeps the count: it is
@@ -1860,7 +2142,15 @@ local GONE_SKIP = { [11] = true, [22] = true }
 local function hostAnimalsGone(S, R, U)
   local tot = nil; pcall(function() tot = R.r:getTotalLivestockCount() end)
   local clock = os.clock()
-  if E.animalLive[R.k] and tot and tot == E.animalTot[R.k] and clock - (E.animalScanT[R.k] or -1e9) < 10.0 then return end
+  -- (lane 64, the runaway hold; the advisor) the game runs a home-less animal away only at a day change, and a friend's
+  -- game no longer does (the facts module's runawayHold): this line is its only way out there. The first look after
+  -- each day change reads the town's list whatever its count says (a runaway and a birth in one look kept the count
+  -- and hid the runaway for up to 10 s)
+  if U.day == nil then local okD, dd = pcall(function() return S.eng:getDaysTotal() end); U.day = (okD and type(dd) == "number") and dd or false end
+  E.animalDay = E.animalDay or {}
+  local newDay = U.day and E.animalLive[R.k] ~= nil and E.animalDay[R.k] ~= nil and E.animalDay[R.k] ~= U.day
+  if U.day then E.animalDay[R.k] = U.day end
+  if not newDay and E.animalLive[R.k] and tot and tot == E.animalTot[R.k] and clock - (E.animalScanT[R.k] or -1e9) < 10.0 then return end
   E.animalTot[R.k] = tot; E.animalScanT[R.k] = clock
   local now = {}
   if E.on.animalPlace ~= false and not U.places then U.places = animalPlaces(S) end   -- (lane 64) each animal's home and workplace, read once a tick
@@ -1870,16 +2160,31 @@ local function hostAnimalsGone(S, R, U)
     local raw = res[i]; local u = ptrOk(raw) and un(raw) or nil
     if u and valid(u) and not u.dead then
       local role = tonumber(u.currentUnitRole)
-      if animalKillable(role) and not wildRole(role) and not GONE_SKIP[role] then
+      if animalKillable(role) and not wildRole(role) and (not GONE_SKIP[role] or E.on.youngRun ~= false) then
         local a = addr(u)
         if a then
           local x, y, z = placeOf(u); local nm = ""; pcall(function() nm = u.DisplayName:ToString() end)
           local entry = C.jobs and C.jobs.byAddr and C.jobs.byAddr[a]
           local home = nil; pcall(function() local h = u.animalAssignedTo; if ptrOk(h) and valid(h) then home = addr(h) end end)
           local pl = places and places[a]
-          now[a] = { role = role, n = nm, x = x, y = y, z = z, key = entry and entry.key or "-", home = home,
+          -- (lane 64) animalAssignedTo is the WORKPLACE (sittings l64rp1, l64rp2): a hen has none; the home is the
+          -- building whose animals list holds it
+          now[a] = { role = role, n = nm, x = x, y = y, z = z, key = entry and entry.key or "-", home = home, homeB = pl and pl.homeA or nil,
                      hk = places and (pl and pl.home or "-") or "?", wk = places and (pl and pl.work or "-") or "?" }
           pcall(function() now[a].id = math.floor(tonumber(u.UniqueID) or -1) end)
+          if GONE_SKIP[role] then                           -- (lane 64, item 3) a young animal: its timer, day and home
+            local e = now[a]; e.young = true; e.day = U.day or nil; e.u = u
+            pcall(function() e.rt = tonumber(u.livestockRunawayTimer) end)
+            local okH, housed = pcall(function() local h = u.Home; return ptrOk(h) and valid(h) end)
+            e.hl = not (okH and housed)                     -- (a failed read counts as home-less: see above)
+            if e.hl and (e.rt or 0) >= YOUNG_RUN - 1 and U.day then
+              E.youngSaid = E.youngSaid or {}
+              if E.youngSaid[a] ~= U.day then
+                E.youngSaid[a] = U.day
+                log("animal gone scan: %s young role %d '%s' (unit id %s) has no home, runaway timer %d on day %s", R.k, role, nm, tostring(e.id or "?"), e.rt or -1, tostring(U.day))
+              end
+            end
+          end
         end
       end
     end
@@ -1888,30 +2193,55 @@ local function hostAnimalsGone(S, R, U)
   E.animalLive[R.k] = now
   if not old then return end
   for a, e in pairs(old) do
-    if not now[a] and e.x then
+    -- (lane 88, round 18; an address is not a name) the unit at the address now is this animal only with its own
+    -- unit id: an animal freed and another unit put into its memory between two looks hid the loss
+    local nowA = now[a]
+    if nowA and e.id and e.id >= 0 and nowA.id and nowA.id ~= e.id then nowA = nil; bump("animalGoneReusedAddr") end
+    local run, how = false, nil
+    if not nowA and e.x and e.young then
+      local since = (U.day and e.day) and math.max(U.day - e.day, 0) or 0
+      run = E.on.youngRun ~= false and e.hl == true and (e.rt or 0) + since >= YOUNG_RUN
+      if run then how = string.format("home-less, timer %d on day %s", e.rt or -1, tostring(e.day)) end
+      if not run and E.on.youngRun ~= false and e.hl == true and e.u and valid(e.u) then
+        local okR, rtNow = pcall(function() return tonumber(e.u.livestockRunawayTimer) end)
+        if okR and rtNow and rtNow >= 30 then run = true; how = string.format("its object's timer %d now (%d at the look before)", rtNow, e.rt or -1); bump("animalGoneYoungRunObj") end
+      end
+      if not run then bump("animalGoneYoungNotRun") end
+    end
+    if not nowA and e.x and (not e.young or run) then
       if not U.set then
         U.set = {}
         local arr = S.eng.unitArr; local m = #arr
-        for i = 1, m do local raw = arr[i]; local u = ptrOk(raw) and un(raw) or nil; local ua = u and addr(u); if ua then U.set[ua] = true end end
+        for i = 1, m do
+          local raw = arr[i]; local u = ptrOk(raw) and un(raw) or nil; local ua = u and addr(u)
+          if ua then
+            local okI, id = false, nil
+            if valid(u) then okI, id = pcall(function() return math.floor(tonumber(u.UniqueID) or -1) end) end   -- (read only behind valid())
+            U.set[ua] = (okI and id and id >= 0) and id or true
+          end
+        end
       end
+      -- (round 18) in the unit list only as this animal (its unit id), not as another unit in its memory
+      local inSet = U.set[a] ~= nil and (U.set[a] == true or not (e.id and e.id >= 0) or U.set[a] == e.id)
       local homeGone = false
-      if not U.set[a] and e.home then
+      if not inSet and (e.home or e.homeB) then
         if not U.bset then
           U.bset = {}
           local arr = S.eng.buildingArr or {}; local m = #arr
           for i = 1, m do local raw = arr[i]; local b = ptrOk(raw) and un(raw) or nil; local ba = b and addr(b); if ba then U.bset[ba] = true end end
         end
-        homeGone = not U.bset[e.home]
+        homeGone = (e.home ~= nil and not U.bset[e.home]) or (e.homeB ~= nil and not U.bset[e.homeB])
         if homeGone then bump("animalGoneWithHome"); log("animal gone: %s role %d left with its home building (demolished or burnt): not told", R.k, e.role) end
       end
-      if not U.set[a] and not homeGone then
+      if not inSet and not homeGone then
         local living = 0; for _, x in pairs(now) do if x.role == e.role then living = living + 1 end end
         E.goneSerial = (E.goneSerial or 0) + 1
-        A.send(string.format("E AG %d %s %d '%s %d %d,%d,%d %s %s %s", E.goneSerial, R.k, e.role, enc(e.n), living,
-            math.floor(e.x + 0.5), math.floor(e.y + 0.5), math.floor((e.z or 0) + 0.5), e.key, e.hk or "?", e.wk or "?"))
-        bump("animalGoneSent")
-        log("animal gone: %s role %d left the town without a body (no longer a unit): told (%d of the kind left; unit id %s, home %s, workplace %s, job key %s, at %d,%d)",
-            R.k, e.role, living, tostring(e.id or "?"), tostring(e.hk or "?"), tostring(e.wk or "?"), tostring(e.key), math.floor(e.x + 0.5), math.floor(e.y + 0.5))
+        A.send(string.format("E AG %d %s %d '%s %d %d,%d,%d %s %s %s%s", E.goneSerial, R.k, e.role, enc(e.n), living,
+            math.floor(e.x + 0.5), math.floor(e.y + 0.5), math.floor((e.z or 0) + 0.5), e.key, e.hk or "?", e.wk or "?", run and " run" or ""))
+        bump("animalGoneSent"); if run then bump("animalGoneYoungRun") end
+        log("animal gone: %s role %d left the town without a body (no longer a unit): told (%d of the kind left; unit id %s, home %s, workplace %s, job key %s, at %d,%d)%s",
+            R.k, e.role, living, tostring(e.id or "?"), tostring(e.hk or "?"), tostring(e.wk or "?"), tostring(e.key), math.floor(e.x + 0.5), math.floor(e.y + 0.5),
+            run and string.format(" (a young animal's runaway: %s)", tostring(how)) or "")
       end
     end
   end
@@ -1920,7 +2250,8 @@ local function friendAnimalGone(S, w)
   local serial, role, name = tonumber(w[5]), tonumber(w[7]), (w[8] or ""):match("^'(.*)$")
   local living = tonumber(w[9])
   local x, y = (w[10] or ""):match("^(%-?%d+),(%-?%d+),%-?%d+$")
-  if not serial or serial <= (E.lastAnimalGone or 0) or not animalKillable(role) or wildRole(role) or GONE_SKIP[role] or role ~= math.floor(role)
+  -- (lane 64, item 3) a young animal only on a line marked "run" (the host's runaway of it; its own game grows its own young)
+  if not serial or serial <= (E.lastAnimalGone or 0) or not animalKillable(role) or wildRole(role) or (GONE_SKIP[role] and w[14] ~= "run") or role ~= math.floor(role)
       or not name or not living or living < 0 or not x or not valid(S.eng) then return end
   E.lastAnimalGone = serial
   local reg = regionByKey(S, w[6]); if not valid(reg) then return end
@@ -1981,6 +2312,28 @@ local function hostCorpses(S, clock)
     until i > #none
   end
 end
+-- (lane 64, task 64e) THE HOST LOOKS IN THE TICK A BODY GOES. Lane 83's session l83r44a (days 416 and 421): a soldier's
+-- body left the host's lists and the friend's followed 4.6 and 3.7 s later; up to 1 s of that was the host's look
+-- (once a second). Now the host reads, every tick, the unit list's length and the length of each region's corpse list
+-- (the regions taken again every 10 s): a few reads. When that changed, the lists are looked at and sent in this tick
+-- (a body that the game takes away leaves both lists: its age or its burial; a death adds one). Counted c_quick.
+-- (task 64f) now: the tick the core saw the bodies change (coop.lua bodyLook): looked at in this tick, past the limit
+local function hostCorpsesQuick(S, clock, now)
+  if not now and clock - (E.qT or -1e9) < 0.1 then return end       -- (at most ten times a second)
+  E.qT = clock
+  if not E.qRegs or clock - (E.qRegsT or -1e9) >= 10.0 then
+    E.qRegs = {}; E.qRegsT = clock
+    local arr = S.eng.regions
+    for i = 1, #arr do local r = un(arr[i]); if valid(r) then E.qRegs[#E.qRegs + 1] = r end end
+  end
+  local n = 0
+  for _, r in ipairs(E.qRegs) do if valid(r) then n = n + #r.corpses end end
+  local sig = #S.eng.unitArr .. "/" .. n
+  if sig == E.qSig and not now then return end
+  local first = E.qSig == nil
+  E.qSig = sig
+  if now or not first then E.tCorpse = clock; bump("c_quick"); hostCorpses(S, clock) end
+end
 -- (lane 64, for 0.2.6) An animal's body the host has and this copy lacks. Measured: a friend's reload brings no
 -- animal body back (the host had 2, the reloaded friend 0), and a death line can find no animal to kill. The body is
 -- made the way the death line makes it: the engine's own SpawnLivestock at the host's place, then the game's own
@@ -2023,6 +2376,14 @@ local CORPSE_PAIR_GAP = 300         -- cm: a place pair is taken only when no ot
 -- same unit id (the host's list names its bodies' ids; a man of a squad made here for the host has his own id, so the
 -- death line names the host's id and coop.lua keeps it beside his body: C.bodyHostId); by place only what no id pairs,
 -- and only where the nearest is clearly the nearest (CORPSE_PAIR_GAP, both ways).
+-- (round 18) the host's id kept for this body (coop.lua hostKill), when the body at the address is that man (its own
+-- unit id); a plain number: the older form
+local function hostIdOf(map, a, e)
+  local v = map and a and map[a]
+  if type(v) ~= "table" then return v end
+  if v.own and e.id and v.own >= 0 and e.id ~= v.own then return nil end
+  return v.id
+end
 local function placePairs(list, hlist)
   local pe, ph, pairs = {}, {}, {}
   local map = rawget(C, "bodyHostId")
@@ -2031,7 +2392,7 @@ local function placePairs(list, hlist)
   for i, e in ipairs(list) do
     if e.n == "" then
       local a = e.u and addr(e.u)
-      local hid = (map and a and map[a]) or e.id
+      local hid = hostIdOf(map, a, e) or e.id
       local j = hid and byId[e.role .. "#" .. hid]
       if j and not ph[j] then
         local h = hlist[j]
@@ -2066,10 +2427,51 @@ local function placePairs(list, hlist)
   end
   return pairs, pe, ph
 end
+-- (lane 64, task 64e) WHEN THE HOST'S BODY GOES, THIS COPY'S GOES AT ONCE, for every kind of body. Lane 83's session
+-- l83r44a (days 416 and 421): a soldier's body left the host's lists (no death line before it: the game took it away,
+-- by its age or a burial) and the friend's followed 4.6 and 3.7 s later. Read: a body without a name (soldiers,
+-- bandits) had no "the host took it away" path, so it waited for the rule of an unexplained extra (CORPSE_AFTER s of
+-- standing difference) plus a look of each copy (1 s each); a name two bodies share had none either; more than
+-- CORPSE_MAX at one look were never taken. Now each body here remembers the host's body it was paired with at the last
+-- look: a name unique on both copies, the unit id (the same from the load; the id a death line named), a clear place,
+-- or the host's unpaired body in another region the "elsewhere" rule kept it for. When that host body is no longer on
+-- the host's whole list of its region, this body goes at the first look after the host's line (the line itself asks
+-- for that look), up to BODY_MAX at one look, also while a death of the host waits here. A body paired with none goes
+-- at once only when the host's count of its role in its region fell since the host's last list (one for each it fell,
+-- for 5 s, less what this copy's own count fell since: its own game took one too): the one farthest from the host's
+-- bodies first. An extra the host never had still waits CORPSE_AFTER s. Switch E.on.corpseGone = false: as before.
+-- Counted c_hostGone (by the pair) and c_hostDrop (by the count); the host looks in the tick a body went (hostCorpsesQuick).
+-- p: { k = the host's region, role, n = name or "", id, x, y, own = this body's own unit id }; k = "*": any region
+-- (a named body kept for one of that name elsewhere). true: still there; false: gone; nil: no whole list to say it.
+local function hostBodyThere(p)
+  if p.k == "*" then
+    local any = false
+    for _, H in pairs(E.hostC) do
+      if not H.whole then return nil end
+      for _, h in ipairs(H.list) do if h.role == p.role and h.n == p.n then return true end end
+      any = true
+    end
+    if any then return false end
+    return nil
+  end
+  local H = E.hostC[p.k]; if not (H and H.whole) then return nil end
+  for _, h in ipairs(H.list) do
+    if h.role == p.role then
+      if p.n ~= "" then if h.n == p.n then return true end
+      elseif p.id then if h.n == "" and h.id == p.id then return true end
+      elseif h.n == "" and h.x and p.x and math.abs(h.x - p.x) <= 100 and math.abs(h.y - p.y) <= 100 then return true end
+    end
+  end
+  return false
+end
 local function friendCorpses(S, clock)
   if S.replay then return end
-  local waiting = next(E.pdQ) ~= nil
+  -- (task 64f) a death line held until the host's UE (coop.lua C.bodyHeld) is a death that still waits too: no body is
+  -- made or taken out for it meanwhile (an animal's body made here before its held E AD ran would leave the animal alive)
+  local waiting = next(E.pdQ) ~= nil or (C.bodyHold ~= nil and C.bodyHold.q ~= nil and #C.bodyHold.q > 0)
   local taken = 0
+  local again = false                                        -- (task 64e) bodies the host took away are left: look again next tick
+  local gone = E.on.corpseGone ~= false
   -- (lane 64, task 64d; research/.../lane_s21_64/design_deathregion.txt) every region's bodies first, and for each role
   -- and name the host's bodies that no body of this copy pairs with in THEIR region. A person's body here that the
   -- host has not in this region but has unpaired in another one is the same person lying elsewhere (a fight across a
@@ -2153,6 +2555,47 @@ local function friendCorpses(S, clock)
           end
         end
       end
+      -- (task 64e) the host's body each body here was paired with at the last look: gone from the host's list now?
+      -- (newP: this look's pairs, remembered for the next; an address holds this body only with its own unit id)
+      local prevP, newP = gone and st.partner or nil, {}
+      if gone and complete and H.whole then
+        for _, e in ipairs(list) do
+          local a = valid(e.u) and addr(e.u)
+          local p = a and prevP and prevP[a]
+          if p and p.own and e.id and p.own ~= e.id then p = nil end
+          if p and not e.hostRemoved and hostBodyThere(p) == false then e.hostRemoved = true; e.goneBy = p end
+          if a and e.hostRemoved then newP[a] = p or { k = R.k, role = e.role, n = e.n, own = e.id } end   -- (still gone next look)
+        end
+      end
+      if gone then
+        for _, e in ipairs(list) do
+          local a = valid(e.u) and addr(e.u)
+          if a and not newP[a] and e.n ~= "" and seen[e.key] == a then newP[a] = { k = R.k, role = e.role, n = e.n, own = e.id } end
+        end
+        for _, pp in ipairs(pairsP) do
+          local a = valid(pp.e.u) and addr(pp.e.u)
+          if a and not newP[a] then newP[a] = { k = R.k, role = pp.h.role, n = "", id = pp.h.id, x = pp.h.x, y = pp.h.y, own = pp.e.id } end
+        end
+      end
+      -- (task 64e) the host's count of each role here at its last list: a fall since is a body the host took away; what
+      -- this copy's own count fell since (its own game took one too, or this rule did) is taken off that
+      st.dropC = st.dropC or {}
+      if gone and H.whole and st.hostRole then
+        for role, n0 in pairs(st.hostRole) do
+          local n1 = hostN[role] or 0
+          if n1 < n0 then
+            local c = st.dropC[role]; local left = (c and clock - c.t < 5.0) and c.n or 0
+            st.dropC[role] = { n = left + (n0 - n1), t = clock }
+          end
+        end
+      end
+      if gone and st.have then
+        for role, n in pairs(st.have) do
+          local fell = n - (mine[role] and #mine[role] or 0); local c = st.dropC[role]
+          if fell > 0 and c then c.n = c.n - fell; if c.n <= 0 then st.dropC[role] = nil end end
+        end
+      end
+      if H.whole then st.hostRole = {}; for role, n in pairs(hostN) do st.hostRole[role] = n end end
       local surplus, missing = {}, 0
       for role, L in pairs(mine) do
         local over = #L - (hostN[role] or 0)
@@ -2163,7 +2606,24 @@ local function friendCorpses(S, clock)
           -- which ones: first those whose name no body of the host has (each host name pairs with one body here)
           local names = {}; for k2, n2 in pairs(hostNames) do names[k2] = n2 end
           local unnamed, named = {}, {}
-          for _, e in ipairs(L) do
+          -- (task 64e) of bodies alike (one name, or no name and no pair), the ones nearest to the host's alike bodies are
+          -- the host's: those are kept, the farthest go (two Hans here, the host lost the one at 20,20: that one goes)
+          local Lo = L
+          if gone then
+            local hpos = {}
+            for j, h in ipairs(H.list) do
+              if h.role == role and h.x and (h.n ~= "" or not (P0 and P0.ph and P0.ph[j])) then local k2 = h.role .. "~" .. h.n; hpos[k2] = hpos[k2] or {}; table.insert(hpos[k2], h) end
+            end
+            Lo = {}
+            for i, e in ipairs(L) do
+              Lo[i] = e; e.ix = i; e.dHost = math.huge
+              for _, h in ipairs(hpos[e.key] or {}) do
+                if e.x and e.y then local d = math.sqrt((e.x - h.x) ^ 2 + (e.y - h.y) ^ 2); if d < e.dHost then e.dHost = d end end
+              end
+            end
+            table.sort(Lo, function(p, q) if p.dHost ~= q.dHost then return p.dHost < q.dHost end; return p.ix < q.ix end)
+          end
+          for _, e in ipairs(Lo) do
             if not e.hostRemoved then
               -- (lane 64, item 1) a nameless body: paired by place with one of the host's (kept), or not (goes first)
               if e.n == "" and P0 and P0.pairs then if e.placePaired then named[#named + 1] = e else unnamed[#unnamed + 1] = e end
@@ -2171,6 +2631,7 @@ local function friendCorpses(S, clock)
               else unnamed[#unnamed + 1] = e end
             end
           end
+          if gone then table.sort(unnamed, function(p, q) if p.dHost ~= q.dHost then return p.dHost > q.dHost end; return p.ix < q.ix end) end   -- (task 64e) the farthest first
           for _, e in ipairs(unnamed) do if over > 0 then surplus[#surplus + 1] = e; over = over - 1 end end
           for i = #named, 1, -1 do if over > 0 then surplus[#surplus + 1] = named[i]; over = over - 1 end end
         end
@@ -2220,26 +2681,31 @@ local function friendCorpses(S, clock)
       if #surplus > 0 and E.on.corpseElsewhere ~= false then
         local rest = {}
         for _, e in ipairs(surplus) do
-          local keep = false
+          local keep, keepP = false, nil
           if not e.hostRemoved and not animalKillable(e.role) then
             if e.n ~= "" then
-              if (elsewhere[e.key] or 0) > 0 then elsewhere[e.key] = elsewhere[e.key] - 1; keep = true end
+              if (elsewhere[e.key] or 0) > 0 then elsewhere[e.key] = elsewhere[e.key] - 1; keep = true; keepP = { k = "*", role = e.role, n = e.n, own = e.id } end
             elseif e.x and e.y then
               -- (lane 64, item 1) a nameless one: a host body of its role unpaired in ANOTHER region near it (l64pin21:
               -- by role alone, a body in gold was kept for one in wald)
               local mapB = rawget(C, "bodyHostId"); local ea = e.u and addr(e.u)
-              local hid = (mapB and ea and mapB[ea]) or e.id
+              local hid = hostIdOf(mapB, ea, e) or e.id
               for i, u in ipairs(elseNameless) do                -- by id first, then by place
-                if u.k ~= R.k and u.role == e.role and hid and u.id == hid then table.remove(elseNameless, i); keep = true; break end
+                if u.k ~= R.k and u.role == e.role and hid and u.id == hid then table.remove(elseNameless, i); keep = true; keepP = u; break end
               end
               if not keep then
                 for i, u in ipairs(elseNameless) do
                   if u.k ~= R.k and u.role == e.role and math.sqrt((u.x - e.x) ^ 2 + (u.y - e.y) ^ 2) <= CORPSE_ELSE_D then
-                    table.remove(elseNameless, i); keep = true; break
+                    table.remove(elseNameless, i); keep = true; keepP = u; break
                   end
                 end
               end
             end
+          end
+          -- (task 64e) the host's body it is kept for: when that one goes, this one goes (by its id, else its place)
+          if keep and gone and keepP then
+            local ea = valid(e.u) and addr(e.u)
+            if ea then newP[ea] = keepP.k == "*" and keepP or { k = keepP.k, role = keepP.role, n = "", id = keepP.id, x = keepP.x, y = keepP.y, own = e.id } end
           end
           if keep then
             bump("c_elsewhere")
@@ -2249,31 +2715,58 @@ local function friendCorpses(S, clock)
         end
         surplus = rest
       end
-      if #surplus > 0 and complete and H.whole and not waiting and E.on.corpseRemove then
+      -- (task 64e) a body paired with none goes at once while the host's count of its role here fell (see the head)
+      if gone and #surplus > 0 then
+        local used = {}
+        for _, e in ipairs(surplus) do if e.hostRemoved then used[e.role] = (used[e.role] or 0) + 1 end end
+        for _, e in ipairs(surplus) do
+          local c = st.dropC[e.role]
+          if not e.hostRemoved and c and clock - c.t < 5.0 and c.n - (used[e.role] or 0) > 0 then e.hostDrop = true; used[e.role] = (used[e.role] or 0) + 1 end
+        end
+      end
+      -- (task 64e) the host's word (its body gone, its count fell) acts also while a death of the host waits here
+      if #surplus > 0 and complete and H.whole and E.on.corpseRemove and (gone or not waiting) then
         local sig = #surplus .. "/" .. #list .. "/" .. #H.list
         if st.sig ~= sig then st.sig = sig; st.t = clock end
-        local settled = clock - (S.worldT or 0) >= 10.0 and clock - st.t >= CORPSE_AFTER and clock - H.t >= 0.5
+        local settled = not waiting and clock - (S.worldT or 0) >= 10.0 and clock - st.t >= CORPSE_AFTER and clock - H.t >= 0.5
         local removed = 0
         for _, e in ipairs(surplus) do
-          if removed < CORPSE_MAX and (e.hostRemoved or (settled and #surplus <= CORPSE_MAX)) then
+          local now = e.hostRemoved or e.hostDrop
+          local cap = (gone and now) and BODY_MAX or CORPSE_MAX
+          if removed < cap and (now or (settled and #surplus <= CORPSE_MAX)) then
             local isDead = false; pcall(function() isDead = valid(e.u) and e.u.dead == true end)
             if isDead then
+              local ea = addr(e.u)
               local okD, er = pcall(function() S.eng:destroyUnit(e.u) end)
               removed = removed + 1
+              if ea then newP[ea] = nil end
               taken = taken + 1; bump(okD and "c_removed" or "c_removeFail")
-              log("corpses: %s: the body of %s (role %d) at %d,%d is on this copy only (%.0f s): %s", R.k, e.n ~= "" and e.n or "?", e.role, math.floor((e.x or 0) / 100), math.floor((e.y or 0) / 100), clock - st.t,
+              local why
+              if e.hostRemoved and e.goneBy then
+                local p = e.goneBy; bump("c_hostGone")
+                why = string.format("the host's body it was paired with (%s) is gone from the host's list", p.n ~= "" and ("named, " .. (p.k == "*" and "in any region" or p.k)) or p.id and ("unit id " .. tostring(p.id) .. (p.k ~= R.k and (", in " .. p.k) or "")) or "by place")
+              elseif e.hostRemoved then
+                if gone then bump("c_hostGone") end
+                why = "the host's body of this name is gone from the host's list"
+              elseif e.hostDrop then
+                bump("c_hostDrop"); why = string.format("the host's count of role %d here fell", e.role)
+              end
+              if why then why = ": " .. why else why = string.format(" is on this copy only (%.0f s)", clock - st.t) end   -- (the line of before)
+              log("corpses: %s: the body of %s (role %d) at %d,%d%s: %s", R.k, e.n ~= "" and e.n or "?", e.role, math.floor((e.x or 0) / 100), math.floor((e.y or 0) / 100), why,
                 okD and "taken out (the engine's own destroyUnit)" or ("NOT taken out: " .. tostring(er)))
             else bump("c_notDead") end
-          end
+          elseif now then again = true end
         end
         if removed > 0 then st.sig = nil
         elseif settled and #surplus > CORPSE_MAX and st.tooMany ~= sig then
           st.tooMany = sig; bump("c_tooMany"); log("corpses: %s has %d bodies more than the host (%d here, %d there): more than %d at one look, none is taken out", R.k, #surplus, #list, #H.list, CORPSE_MAX)
         end
       else st.sig = nil end
+      if not gone then st.partner = nil elseif complete and H.whole then st.partner = newP end   -- (a cut list keeps the pairs of before)
     end
   end
-  if taken > 0 then E.tCorpseF = clock - CORPSE_EVERY + 1.0 end
+  if again then E.tCorpseF = -1e9
+  elseif taken > 0 then E.tCorpseF = clock - CORPSE_EVERY + 1.0 end
 end
 
 -- ---------------------------------------------------------------- units nobody knows (lane 64)
@@ -2557,8 +3050,10 @@ function M.tick(S, clock)
     if host and not E.scan and clock - (E.tQuick or 0) >= 0.25 then
       E.tQuick = clock
       local okN, sig = pcall(function() return #S.eng.buildingArr .. "/" .. #S.eng.independentBuildings end)
-      if okN and sig ~= E.listSig then if E.listSig then E.tCamp = -1e9 end; E.listSig = sig end
+      if okN and sig ~= E.listSig then if E.listSig then E.tCamp = -1e9; guarded("campsQuick", hostCampsQuick, S, os.clock()) end; E.listSig = sig end
     end
+    if not host and next(E.campGone or {}) ~= nil and clock - (E.tGoneQuick or 0) >= GONE_AGAIN then guarded("campsGone", friendCampsGone, S, os.clock()) end
+    if not host and E.lateCamps and #E.lateCamps > 0 then guarded("campsLate", adoptLate, S, os.clock()) end   -- (lane 89, round 2)
     if E.scan then guarded("camps", campScan, S)
     elseif clock - E.tCamp >= CAMP_EVERY then
       E.tCamp = clock
@@ -2566,7 +3061,7 @@ function M.tick(S, clock)
     end
   end
   if E.on.thefts and E.on.camps and clock - (E.tTheft or 0) >= THEFT_EVERY then E.tTheft = clock; guarded("thefts", theftTick, S, clock, host) end
-  if E.on.owners and clock - E.tOwner >= OWNER_EVERY then
+  if E.on.owners and (clock - E.tOwner >= OWNER_EVERY or (not host and C.m82ownNow ~= false and C.realm and C.realm.claimDropT and C.realm.claimDropT > E.tOwner)) then
     E.tOwner = clock
     guarded("owners", host and hostOwners or friendOwners, S, clock)
   end
@@ -2590,11 +3085,18 @@ function M.tick(S, clock)
     local okD, d = pcall(function() return S.eng:getDaysTotal() end)
     if okD and d ~= E.vDay then E.vDay = d; E.tVill = -1e9 end
   end
+  -- (lane 64, task 64f) the tick the host's bodies changed (coop.lua bodyLook, S.bodyT): the villagers and the bodies
+  -- are looked at in THIS tick, as the core's squad pass is, so the death lines of one frame go out together (forced
+  -- l64dk1 case E: an animal's E AD and a villager's E PD of one frame went 0.14 s apart, and a friend showed a body
+  -- count the host never had). Test switch, host console: Coop.m64bodyTick = false.
+  local bodyNow = host and C.m64bodyTick ~= false and S.bodyT == clock
+  if bodyNow then E.tVill = -1e9; bump("c_bodyTick") end
   if E.on.vdeaths and clock - E.tVill >= 1.0 then E.tVill = clock; guarded("villagers", host and hostVillagers or friendVillagers, S, clock) end
   -- lane 64: the bodies (the host tells its lists; a friend takes out a body the host has not), and a friend's count
   -- of units nobody knows
   if E.on.corpses then
     if not host and not E.askedCorpses then A.send("E CASK"); E.askedCorpses = true end
+    if host and E.on.corpseQuick ~= false then guarded("corpsesQuick", hostCorpsesQuick, S, clock, bodyNow) end   -- (task 64e; 64f: now in a body tick)
     if host then if clock - (E.tCorpse or 0) >= CORPSE_EVERY then E.tCorpse = clock; guarded("corpses", hostCorpses, S, clock) end
     elseif clock - (E.tCorpseF or 0) >= CORPSE_EVERY then E.tCorpseF = clock; guarded("corpses", friendCorpses, S, clock) end
   end
@@ -2646,20 +3148,25 @@ function M.onMessage(S, from, kind, w, line)
       end
       if good then
         E.hostK = H
-        if (w[5] or "-") ~= E.hostKline then E.hostKline = w[5] or "-"; E.tCamp = -1e9 end   -- a changed list: look at this copy's camps now
+        if (w[5] or "-") ~= E.hostKline then E.hostKline = w[5] or "-"; E.tCamp = -1e9; pcall(friendCampsGone, S, os.clock()) end   -- a changed list: look at this copy's camps now (round 12: the missing ones at once, from the last map)
       else bump("k_badLine"); log("bandit camps: a line from the host could not be read: %s", tostring(w[5])) end
     elseif sub == "O" then
       local H = {}
       for k, c in (w[5] or ""):gmatch("([^,=]+)=([^,]+)") do H[k] = c end
       E.hostO = H
+      if C.m82ownNow ~= false and (w[5] or "") ~= E.hostOline then E.hostOline = w[5] or ""; E.tOwner = -1e9 end      -- (task 82u) a changed line: this copy's owners are looked at in this tick
     elseif sub == "T" then
       if E.on.thefts then local ok, e = pcall(friendTheft, S, w); if not ok then log("thefts: the host's line failed here: %s", tostring(e)) end end
     elseif sub == "AD" then
-      if E.on.vdeaths and not C.hold and not (C.stale and C.stale("host", w)) then guarded("animal death", friendAnimalDeath, S, w) end
+      if E.on.vdeaths and not C.hold and not (C.stale and C.stale("host", w)) then
+        -- (lane 64, task 64f) between the host's UB and UE held, with the tick's other death lines (coop.lua C.bodyHeld)
+        local function ad() guarded("animal death", friendAnimalDeath, S, w) end
+        if not (C.bodyHeld and C.bodyHeld(ad, "E AD")) then ad() end
+      end
     elseif sub == "AG" then                                    -- (task 64d) an animal gone from the host's town without a body
       if E.on.vdeaths and E.on.animalGone and not C.hold and not (C.stale and C.stale("host", w)) then guarded("animal gone", friendAnimalGone, S, w) end
     elseif sub == "PD" then
-      if w[5] and E.on.vdeaths then
+      local function pd()
         -- (lane 64) the region, the notice (tag and text key: plain words only, or none) and the host's place
         local tok = dec(w[5])
         local rk = (w[9] and w[9] ~= "" and w[9] ~= "-") and w[9] or nil
@@ -2669,7 +3176,15 @@ function M.onMessage(S, from, kind, w, line)
         E.pdQ[(rk or "") .. "|" .. tok] = { t = os.clock(), tok = tok, rk = rk, role = tonumber(w[6]) or -1, age = tonumber(w[7]) or -1, fight = w[8] ~= "0",
                                            tag = text and tag or nil, text = text, x = tonumber(x), y = tonumber(y) }
         E.tVill = -1e9
+        -- (lane 64, task 64f) the villager dies here AT ONCE, as an animal's death line (E AD) and a soldier's (the core's
+        -- D) are carried out when they are read: the lines of one host frame then die in one tick here, before any
+        -- module reads (a villager left to this module's next tick came a tick after the other bodies of its frame).
+        -- Not while a load holds the world or for a line older than this world (as E AD); then the next tick as before.
+        -- Test switch, friend console: Coop.m64bodyTick = false.
+        if C.m64bodyTick ~= false and not C.hold and not (C.stale and C.stale("host", w)) then bump("pd_atOnce"); guarded("villagers", friendVillagers, S, os.clock()) end
       end
+      -- (lane 64, task 64f) between the host's UB and UE held, with the tick's other death lines (coop.lua C.bodyHeld)
+      if w[5] and E.on.vdeaths and not (C.m64bodyTick ~= false and not C.hold and not (C.stale and C.stale("host", w)) and C.bodyHeld and C.bodyHeld(pd, "E PD")) then pd() end
     elseif sub == "PC" then
       -- (lane 64) E PC <region> <bodies> <whole 0|1> <name>~<role>~<x>~<y>;...
       local rk, n, whole = w[5], tonumber(w[6]), w[7] == "1"

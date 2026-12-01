@@ -121,7 +121,7 @@ check(read("1 2 D 77 1 3.Otto hof") and n2.dead and not n1.dead and n2.currentRe
 -- 4. (item 1) the death line names the host's unit ids sixth: kept by the body's address for the corpse rule's pairing
 local i1 = unit(41, sel, "")
 setSquad({ i1 })
-check(read("1 2 D 77 1 - wald 501") and i1.dead and C.bodyHostId and C.bodyHostId[i1.GetAddress()] == 501, "the line D 77 1 - wald 501: the man dies in wald and his body is kept as the host's 501")
+check(read("1 2 D 77 1 - wald 501") and i1.dead and C.bodyHostId and (function() local v = C.bodyHostId[i1.GetAddress()]; return v == 501 or (type(v) == "table" and v.id == 501) end)(), "the line D 77 1 - wald 501: the man dies in wald and his body is kept as the host's 501")
 local i2 = unit(42, sel, ""); setSquad({ i2 })
 check(read("1 2 D 77 1") and i2.dead and C.bodyHostId[i2.GetAddress()] == nil, "a line without ids: nothing kept for that body")
 print(string.format("RESULT: %d passed, %d failed", pass, fail))

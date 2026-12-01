@@ -18,7 +18,8 @@ grep -a -q "$VSRC" native/coop_patch/out/coop_patch.dll || { echo "native coop_p
 V=$(grep '^C.version = ' mod/ManorLordsCoop/Scripts/coop.lua | cut -d'"' -f2 | head -1)
 powershell -NoProfile -ExecutionPolicy Bypass -File tools/package.ps1 -Dist 'dist\test' 2>&1 | head -1
 [ -s "dist/test/ManorLordsCoop-$V.zip" ] || { echo "NO ZIP BUILT"; exit 1; }
-rm -rf "$TG/ue4ss"; (cd "$TG" && unzip -o -q "$REPO/dist/test/ManorLordsCoop-$V.zip" 2>&1 | grep -v backslashes | head -2)
+case "$TG" in *_ml_test*/ManorLords/Binaries/Win64) ;; *) echo "up.sh: REFUSED, not a test copy: '$TG'"; exit 1;; esac
+rm -rf -- "$TG/ue4ss"; (cd "$TG" && unzip -o -q "$REPO/dist/test/ManorLordsCoop-$V.zip" 2>&1 | grep -v backslashes | head -2)
 mkdir -p "$PROBE/Scripts" "$PROBE/io" "$PROBE/io2"; cp "$DEV/CoopProbe/Scripts/main.lua" "$PROBE/Scripts/"
 printf 'CoopProbe : 1\n' > "$TG/ue4ss/Mods/mods.txt"; printf '[\n    {\n        "mod_name": "CoopProbe",\n        "mod_enabled": true\n    }\n]\n' > "$TG/ue4ss/Mods/mods.json"
 # LOADER_ZIP=<zip>: another build of the mod loader is put over ours, whole (its dwmapi.dll, UE4SS.dll, settings, its own
@@ -49,7 +50,13 @@ n=0; until [ -f "$LK/host_log.txt" ] && grep -q "Co-op button added\|started as 
 cp "$TG/ue4ss/UE4SS.log" "$RUN/UE4SS_host.log"; echo "load errors: $(grep -c "ManorLordsCoop. error in\|ManorLordsCoop. cannot load" "$RUN/UE4SS_host.log")"; grep "ManorLordsCoop. error in\|ManorLordsCoop. cannot load" "$RUN/UE4SS_host.log" | cut -c1-300
 printf 'local gi = FindFirstOf("MLGameInstance")\ngi.savefileToLoad = "%s"\nStaticFindObject("/Script/Engine.Default__GameplayStatics"):OpenLevel(gi, FName("Mission01_ROBBER"), true, "")\nreturn "loading %s"\n' "$SAVE" "$SAVE" > "$RUN/_load.lua"
 mlx io "$RUN/_load.lua" 30
-n=0; until grep -q "world 1 attached" "$LK/host_log.txt" 2>/dev/null || [ $n -ge 40 ]; do /usr/bin/sleep 3; n=$((n+1)); done; /usr/bin/sleep 8
+n=0; until grep -q "world 1 attached" "$LK/host_log.txt" 2>/dev/null || [ $n -ge 40 ]; do /usr/bin/sleep 3; n=$((n+1)); done
+# (lane 89, round 18) HOST_READY=<shell file>: read in here when the host's world is up and no friend has been started (the
+# session check switches its host proof on there and waits for its acknowledgement). Its time is part of the 8 s wait, so a
+# friend starts no later than without it unless it takes longer. A file that ends with an error stops this start.
+T8=$(date +%s)
+if [ -n "${HOST_READY:-}" ]; then mine; . "$HOST_READY" || { echo "HOST_READY failed ($HOST_READY): this start stops here"; down; exit 5; }; fi
+while [ $(( $(date +%s) - T8 )) -lt 8 ]; do /usr/bin/sleep 1; done
 echo "host: $(grep -h "started as\|world .* attached" "$LK/host_log.txt" 2>/dev/null | cut -c16-70 | tr '\n' ';')"
 # (lane 81) edge scrolling off in every test copy: the owner's real pointer resting on (or last seen at) a test
 # window's edge scrolled that copy's camera to the map's edge (lane_s21_81, the intermittent release-check failure).

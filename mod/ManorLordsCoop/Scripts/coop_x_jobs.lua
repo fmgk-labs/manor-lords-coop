@@ -210,6 +210,14 @@ setHands = function(u, s)
   -- unequip of that slot is the game's cart drop (sitting word_b2: a load cleared 0.2 s after the cart was given
   -- left the cart standing loose where the villager walked, twice in 300 s)
   if got(function() return u:isEquipped(218) end, false) then return end
+  -- (lane 88, round 16) an ox that pulls a timber cart (345): its load's slot is slot 1 (timber, 16), not the cart's;
+  -- l88O1 saw 7 such equips / unequips and no cart lost: not the friend's ox drop. Written as before (the load shows);
+  -- cfg.oxSlotKeep = true leaves the slot (a test switch). Each call is logged.
+  if got(function() return u:isEquipped(345) end, false) then
+    local nslot = got(function() return u:GetItemEquipmentSlot(#want > 0 and want[1].Type or old, true) end, -1)
+    if J.cfg.oxSlotKeep == true then J.n.ox_slot_kept = (J.n.ox_slot_kept or 0) + 1; return end
+    A.log("jobs: setHands on a unit pulling a timber cart: %s good %s (slot %s), load %s -> %s", #want > 0 and "equip" or "unequip", tostring(#want > 0 and want[1].Type or old), tostring(nslot), tostring(old), tostring(s))
+  end
   if #want > 0 then pcall(function() u:equip(want[1].Type, true, true) end)
   elseif old ~= 0 then pcall(function() u:unequip(u:GetItemEquipmentSlot(old, true)) end) end
 end
@@ -756,16 +764,24 @@ end
 -- cfg.arriveMax game seconds (counted arrive_back_over), or when a look has not confirmed the hold for 3 s.
 -- J.arrB: per unit address its own Speed and the unit of the last look (checked valid in the frame it is written).
 local ARRIVE = { [22] = true, [4] = true }
+-- (lane 88, round 18; an address is not a name) x.nm: the held unit's engine name. Its Speed goes back only into that
+-- unit: another unit put into a freed one's memory is never written (nor takes the old one's Speed as its own)
+local function unitName(u) local ok, n = pcall(function() return u:GetFName():ToString() end); return ok and n or nil end
 local function arriveRestore(a, why)
   local x = J.arrB and J.arrB[a]; if not x then return end
   J.arrB[a] = nil
-  if valid(x.u) then pcall(function() x.u.Speed = x.b end) end
+  if valid(x.u) then
+    local nm = x.nm and unitName(x.u)
+    if x.nm and nm and nm ~= x.nm then bump("arrive_back_other"); return end
+    pcall(function() x.u.Speed = x.b end)
+  end
   bump("arrive_back_" .. why)
 end
 local function arriveAll(why) if J.arrB then for a in pairs(J.arrB) do arriveRestore(a, why) end; J.arrB = nil end end
 local function arriveHold(e, u, n, ty, t, clock, speed)
   local a = e.addr; if not a then return end
   local x = J.arrB and J.arrB[a]
+  if x and x.nm then local nm = unitName(u); if nm and nm ~= x.nm then J.arrB[a] = nil; x = nil; bump("arrive_back_other") end end
   local want = false
   local h = e.host
   if J.cfg.arriveHold ~= false and J.gateOn and n > 0 and ARRIVE[ty] and h and not e.free and not e.q and e.given == h.ident
@@ -780,7 +796,7 @@ local function arriveHold(e, u, n, ty, t, clock, speed)
   if want then
     if not x then
       local b = tonumber(u.Speed) or 0; if b <= 0 then return end
-      x = { b = b, u = u, t0 = clock, t = clock }; J.arrB = J.arrB or {}; J.arrB[a] = x
+      x = { b = b, u = u, t0 = clock, t = clock, nm = unitName(u) }; J.arrB = J.arrB or {}; J.arrB[a] = x
       if not pcall(function() u.Speed = b * (J.cfg.arriveF or 0.002) end) then J.arrB[a] = nil; return end
       bump("arrive_held_" .. ty)
     elseif (clock - x.t0) * speed > (J.cfg.arriveMax or 600.0) then e.arrOver = h.sq; arriveRestore(a, "over"); return
@@ -895,9 +911,16 @@ function J.gone(objs, why)
   -- (lane 46) GOODS / DIST let go of it, and the stock writer (coop_facts same()) never writes into it again
   if why == "demolish" or why == "demolish_own" then
     if C.patch and C.patch.goodsGone then pcall(C.patch.goodsGone, addrs) end
-    C.goneB = C.goneB or {}; local now = os.clock()
-    for a, t in pairs(C.goneB) do if now - t > 60 then C.goneB[a] = nil end end
+    C.goneB = C.goneB or {}; C.goneBN = C.goneBN or {}; local now = os.clock()
+    for a, t in pairs(C.goneB) do if now - t > 60 then C.goneB[a] = nil; C.goneBN[a] = nil end end
     for _, a in ipairs(addrs) do C.goneB[a] = now end
+    -- (lane 88, round 18; an address is not a name) and whose: a new building put into the memory of the one demolished
+    -- is not "being demolished" (coop_facts same())
+    for _, o in ipairs(objs) do
+      local a = got(function() return o:GetAddress() end, nil)
+      local nm = valid(o) and got(function() return o:GetFName():ToString() end, nil) or nil   -- (behind valid())
+      if a then C.goneBN[a] = nm end
+    end
   end
   bump("gone_" .. tostring(why or "?")); bump("gone_units", n)
   J.chDirty = true; J.chT = -100
@@ -1619,8 +1642,25 @@ local function onStart(S, w, clock)
   -- when the host's snapshot says so (coop_cart_stands.lua).
   local timber = C.cartStands and C.cartStands.timber()        -- (lane 74) an ox and its timber cart (good 345) the same way
   local ox = e.key:sub(1, 1) == "o"                            -- an ox's lines are never turned into a walk by the hand cart rule
-  if C.cartStands and ((ty == 23 and ((w[20] == "c" and not ox) or (timber and w[20] == "w"))) or (ty == 47 and ((rec.resourceType == 218 and not ox) or (timber and (rec.resourceType == 345 or ox)))))
-     and C.cartStands.ready(S) then
+  local cartLine = C.cartStands and ((ty == 23 and ((w[20] == "c" and not ox) or (timber and w[20] == "w"))) or (ty == 47 and ((rec.resourceType == 218 and not ox) or (timber and (rec.resourceType == 345 or ox)))))
+  -- (lane 88, round 15) a cart line that comes before the cart module is ready (a join: the host's lines of the load
+  -- are read again at attach, the module's epoch opens 0.4 to 0.8 s later) was given as an ordinary start: a real
+  -- pickup of a hand cart by this copy's villager, and its record held the cart, so the host carrier's take here was
+  -- refused for 7 to 18 s (l88J1, l88J2: 8.5.1 and 8.5.2, "ty=23 kind=c ready=false"). It now waits for the module
+  -- (the start's own wait and retry, cfg.cartReadyWait s), then goes the cart module's way; given up, only the walk.
+  -- cfg.cartReadyGate = false: as before (the control).
+  if cartLine and J.cfg.cartPut and J.cfg.cartReadyGate ~= false and not C.cartStands.ready(S) then
+    local t0 = J.retry and e.pend0 or clock
+    if clock - t0 < (J.cfg.cartReadyWait or 5.0) then
+      e.pend = { w = w, tl = clock }; e.pend0 = t0; e.host = nil; e.q = nil
+      if not J.retry then bump("cart_wait_ready"); walkThere(e, T.Pos, clock); A.log("jobs: a cart line (type %d) for %s waits for the cart module (not ready yet)", ty, tostring(e.key)) end
+      return
+    end
+    bump("cart_ready_gave_up"); e.pend = nil; A.log("jobs: a cart line for %s: the cart module was not ready in %.1f s: only the walk", tostring(e.key), J.cfg.cartReadyWait or 5.0)
+    return skip("cart_not_ready")
+  end
+  if J.retry and cartLine and e.pend0 then bump("cart_ready_late"); A.log("jobs: the cart line for %s goes the cart module's way after %.2f s", tostring(e.key), clock - e.pend0) end
+  if cartLine and C.cartStands.ready(S) then
     C.cartStands.intent(S, e, ty == 23 and "pickup" or "return", w[21], T.Pos, clock)
     bump(ty == 23 and "cart_walk_pickup" or "cart_walk_return")
     e.pend = nil; e.free = true; e.host = nil; e.q = nil
@@ -1663,11 +1703,19 @@ local function onStart(S, w, clock)
     end
     rec.Resource = r
     if J.retry then bump("res_late") end
+    -- (lane 88, round 17) a record whose resource is a cart (the claims that block the cart module's retire): logged
+    -- with what it was made from, so a claim is counted even when no take collides with it
+    if C.cartStands and C.cartStands.isCart then
+      local okC, isc = pcall(C.cartStands.isCart, S, r)
+      if okC and isc then bump("record_names_cart"); A.log("jobs: a record for %s names a cart (type %s, kind %s, cart module ready %s)", tostring(e.key), tostring(ty), tostring(w[20]), tostring(C.cartStands.ready(S))) end
+    end
   end
   e.pend = nil
   e.free = nil; bump("received"); if e.own then bump("received_own") end
   if e.evR and e.evR.home and not e.evR.line then e.evR.line = clock end   -- (lane 74) the send-home's log line
   local q = { rec = rec, ident = ty .. "|" .. w[9] .. "|" .. w[10] .. (ty == FOLLOW and ("|" .. w[11]) or ""), t = clock, hp = hp, from = w[1] }
+  -- (lane 88, round 15) what the record was made from, for the cart module's claim lines (a join's records)
+  q.meta = string.format("ty=%s kind=%s res=%s ready=%s", tostring(ty), tostring(w[20]), tostring(w[13]), tostring(C.cartStands and C.cartStands.ready(S) or false))
   stamp(rec)                                                   -- (lane 59) this record is this world's
   -- (lane 49, round four) the target building's address, taken now while the handle is this frame's (ENDHOLD's list
   -- is made later from addresses only: no call on a handle kept from an earlier frame)

@@ -223,7 +223,12 @@ local function ensureHooks(S, clock)
           if okN and nm == "Skill_Halt" then _G.Coop.army.haltT = os.clock() end
           -- the send-home button: the core's watcher passes on "went home" and "is gone" only after this press
           -- (lane 16: the game also sends units home and removes them by itself)
-          if okN and nm == "Skill_Disband" then S2.disbandT = os.clock() end
+          -- (lane 82, task 82u) with the companies of the selected squads (the core's disPress)
+          if okN and nm == "Skill_Disband" then
+            local Cc = _G.Coop
+            local okP = Cc.m82fn and Cc.m82fn.disPress and pcall(Cc.m82fn.disPress, S2)
+            if not okP then S2.disbandT = os.clock() end
+          end
         end
       end)
       if ok then _G.__coop_army_hooked[path] = true else all = false end
@@ -1523,7 +1528,23 @@ local function onAck(S, w)
   if p then
     M.pend[seq] = nil
     for _, lh in ipairs(p.lhs) do if M.pendSq[lh] == seq then M.pendSq[lh] = nil; M.ackWall[lh] = tonumber(w[2]) end end
-    if cl ~= "ok" and C.notify then
+    -- (lane 82, task 82g item 3) A CALL-UP MADE HERE IS NO REFUSED ORDER. The player's own call-up on a friend (his rally
+    -- tool on his units) changes the units' target and skills a look before their rally status, so this copy sends a
+    -- MOVE and a SKILL order ahead of the RALLY; the host's units are still at home, empty, and it refuses those two:
+    -- each call-up gave the player 3 or 4 notices "Your order ... was not carried out: the unit has no men there"
+    -- (cln82a, cln82b: every call-up of the player's own made on the friend). When every unit of such a refused
+    -- order is up here, its call-up is on its way to the host (the RALLY): logged, no notice.
+    -- Test switch (friend): Coop.m82ackUp = false (as before).
+    local upHere = false
+    if cl ~= "ok" and txt == "the unit has no men there" and #p.lhs > 0 and C.m82ackUp ~= false and R.sqState then
+      upHere = true
+      for _, lh in ipairs(p.lhs) do
+        local okS, st = pcall(R.sqState, lh)
+        if not (okS and st and st.rs ~= 0) then upHere = false; break end
+      end
+      if upHere then stat(S, "a_emptyUp"); log("ORDER %s refused (no men there on the host): its unit is up here, its call-up on the way: no notice", tostring(w[6])) end
+    end
+    if cl ~= "ok" and C.notify and not upHere then
       local who = {}
       for _, lh in ipairs(p.lhs) do local n = R.sqValid and R.sqValid(lh) and nameOf(S, lh); who[#who + 1] = (n and n ~= "") and n or ("unit " .. lh) end
       local unit = (#who > 0) and table.concat(who, ", ") or "your units"

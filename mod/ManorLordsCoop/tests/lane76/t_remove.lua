@@ -67,8 +67,11 @@ end
 
 T = T + 20; world(); squad(11, 36); run(6)
 local d = gone(11)
-check(d and d <= 1.0 and halted[11] == 1, "quiet for 6 s: halted and removed " .. tostring(d) .. " s after the host's word (was 4 to 4.5 s)")
-check(C.s.stats.removedFast == 1, "counted as a short removal")
+check(d == 0 and not halted[11], "quiet for 6 s: removed at the host's word, " .. tostring(d) .. " s after it (lane 82, int21; was 0.5 s, before lane 76 4 to 4.5 s)")
+check(C.s.stats.removedFast == 1 and C.s.stats.removedNow == 1, "counted as a short removal, at once")
+T = T + 20; world(); squad(111, 36); run(6); C.rmNow = false
+d = gone(111); C.rmNow = nil
+check(d and d > 0 and d <= 1.0 and halted[111] == 1, "C.rmNow = false: halted and removed at the next look, as before (" .. tostring(d) .. " s)")
 
 T = T + 20; world(); squad(12, 36); run(2)
 d = gone(12)
@@ -102,17 +105,18 @@ check(d and d >= 4.0, "a raiding squad (skill 19): the 4 s rule, unchanged (" ..
 
 T = T + 20; world(); squad(17, 8, { flee = true, engaged = true }); run(6)
 d = gone(17)
-check(d and d <= 1.0 and not halted[17], "fleeing for 6 s: removed " .. tostring(d) .. " s after the word, never halted")
+check(d == 0 and not halted[17], "fleeing for 6 s: removed at the word (" .. tostring(d) .. " s), never halted (l83r36a: a fled squad of 11 stood here 0.9 s more)")
 
 T = T + 20; world(); s = squad(18, 8, { engaged = true }); run(6); s.Control = 3; run(1)
 d = gone(18)
 check(d and d >= 4.0 and not halted[18], "began to flee 1 s ago: 4 s without a halt, as before (" .. tostring(d) .. " s)")
 
-T = T + 20; world(); s = squad(19, 36); run(6)
+T = T + 20; world(); s = squad(19, 36); run(6); C.rmNow = false   -- (the removal waits for the next look only with C.rmNow = false now)
 C.removeSafe(19, "gone on the host"); s.isEngaged = true
 local t0 = T
 for _ = 1, 30 do if removed[19] then break end; T = T + 0.5; S_pawnsKeep(); C.removeTickFn(T); if T - t0 >= 2.0 then s.isEngaged = false end end
-check(removed[19] and removed[19] - t0 >= 4.0, "starts to fight right after the word: the short way is dropped, removed by the 4 s rule (" .. tostring(removed[19] and removed[19] - t0) .. " s)")
+check(removed[19] and removed[19] - t0 >= 4.0, "C.rmNow = false, starts to fight right after the word: the short way is dropped, removed by the 4 s rule (" .. tostring(removed[19] and removed[19] - t0) .. " s)")
+C.rmNow = nil
 
 T = T + 20; world(); squad(20, 36); run(6); C.rmFast = false
 d = gone(20); C.rmFast = nil

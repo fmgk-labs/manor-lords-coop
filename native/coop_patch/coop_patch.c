@@ -40,7 +40,8 @@
 #include <limits.h>
 #include "coop_scan.h"
 
-#define COOP_PATCH_VERSION "0.9.28"   /* 0.9.28 (lane 88, round 13; the lead may renumber): KEEPCART (a friend's carrier keeps its hand cart when its own game makes it a conversation partner; coop_keepcart.h); 0.9.27 (lane 83): TLHOLD (a friend's own trades no longer enter its trade screen's log; the host's is carried; coop_tlhold.h); 0.9.26 (lane 88, round 9; the lead's number, 0.9.25 is lane 87's stall bar): AMT HOLD (a friend's takes and regrowth change no amount on the ground; the host's are written) and AMT CACHE; 0.9.25 (lane 87): SITEHP keeps a site whose part list is still empty (a new site in its first tick: no data pointer, count 0); it was dropped as gone at its first poll, so the host read a site named in its first tick only at the next naming, 10 s later (l87i: a stall built in 3.4 s, never read), and a friend's hold was dropped the same way; 0.9.24 (lane 88, round 8; the lead's number, 0.9.23 is lane 83's NOBURN): FELL NOW (a friend's tree falls at the host's word by the game's own fall, FELLTREE, with no stroke); 0.9.23 (lane 83): NOBURN (site NB: a friend's game no longer burns a building's fuel at its own day change; refueled, refuelDay and the fuel are the host's); 0.9.22 (lane 83): MKTHOLD (a friend's game no longer changes the foreign market's supply itself: site MD, the month block's drift, and MKTADD, its own trades; FACTORS recomputes the price factors from the carried list; coop_mkt.h); 0.9.20 (lane 88, round 8): FELL HOLD (a friend's felling stroke wears no tree down; FELL fells it at the host's word; a 90 s lease); 0.9.19 (lane 74, round 8; renumbered by the lead): PICK TIMBER 0 and PICK HANDCART 0 also drop the kept records (a new world, the module not ruling: no record of an old world is given); 0.9.18 (lane 83): TRK also skips a friend's own work-time adds (TADD1 4bcf780, TADD2 4bcf7f0: the time pie); 0.9.17 (lane 74, round 7; renumbered by the lead): HANDCART in PICK (a friend's villager takes a hand cart only on the host's word: PICK HANDCART); 0.9.16 (lane 87): BARNAN (a friend's site with no parts yet reads the game's own bar with no work done, not 0/0); 0.9.15 (lane 83): TRK (TRKHOLD ON|OFF: a friend's own production entries skipped, the host's carried; coop_trk.h); 0.9.14 (lane 87): NOROLL (a friend's own mercenary month roll returns at once; one call through on PASS for the realm module); 0.9.13 (lane 87): SITEHP takes a site of up to 1024 parts (was 64: every church, manor, tavern and large house was refused), HOLDX (the exact hold, the parts filled in list order), POLL by the fraction's bits, FILL (a site's parts full ahead of its finish); 0.9.12 (lane 74, round 3): OXCART in PICK (a friend's ox takes a timber cart only on the board's word: PICK OXEN, PICK TIMBER); 0.9.11 (lane 88): MERCCUT (a friend's mercenary offer count set to the host's); 0.9.10 (lane 64, round 5): NOMOURN (site NM: a friend's game no longer counts a home's mourning days itself); 0.9.9 (lane 83): the fertility history sends only the cells that differ (coop_hist.h); 0.9.8 (lane 76): GOODS pile rule (a new pile is not frozen at the game's first call; switch GOODS PILERULE); 0.9.7 (lane 71): COLLAPSE, SITEHP, MROLL, FAMROLL (coop_rolls.h); FIELD's audit puts the counted numbers back; status buffers 16 KB
+#define COOP_PATCH_VERSION "0.9.44"   /* 0.9.44 (lane 82, task 82r): FLEEEND, a friend's game ends a fleeing squad by itself only when the host's list no longer holds it (coop_fleeend82.h; 0.9.43 is lane 89's number);
+                                       * 0.9.42 (lane 82, task 82q): FATHOLD AVG mask bit 8192, the host's average stamina over the record also while the unit has men (held and fresh only); status field avglive. 0.9.41 (lane 82, task 82o): RALLYST 0 2 (a unit called up at status 0, under 5 equipped men, set ready when its men equal its equipped list: the game's own ready test and its one byte, 4df9151; a friend's join step fills a retinue by the reflected join, which runs no ready test; status line RALLYST0; coop_rallyst.h; design_m82_o.txt). 0.9.40 (lane 82, task 82l; 0.9.39 is lane 89's): FATHOLD (a friend's squad step keeps a listed squad's men's stamina: tickSquad's call of tickSquadSkills (4d88839), its rel32 only, reaches a stub; each man's stamina saved before the routine and put back after, so the average (the fatigue bar) and the potential factors built later in the step are the host's values the mod writes; FATHOLD AVG writes the host's avgStats over this copy's record (the combat numbers; stamina and morale with no man in it); coop_fathold82.h; design_m82_l.txt). 0.9.38 (lane 82, task 82j; the lead may renumber): RALLYST's day form (RALLYST <tok> <comp> <h> day <from> <to>: a squad's ralliedOnDay, Squad +344h, set on a friend to the host's stamp through the same squad lookup; the read form also answers day=) and OWNHOLD holds a mixed selection in part (the listed units held for the host, RallySquads called with the unlisted ones through the lane's own array header written into the stub's saved rdx; stub R passes the saved rdx's slot as the hook's 4th argument; status split=); design_m82_j.txt. 0.9.37 (lane 82, task 82i; the lead may renumber): OWNHOLD (the player's own call-up and send-home made on a friend are held until the host has the order: build()'s call of RallySquads for the player's own lord and SquadComp::SetSkillActive's militia send-home when the army panel's library loop asked for it, each for a unit in a table the mod sends, reach stubs that record the click for the mod (OWNHOLD TAKE) and skip the call; WATCH logs every call and holds nothing; off unless the mod turns it on; coop_ownhold82.h; design_m82_click.txt). 0.9.36 (lane 89, round 5; on top of lane 82's 0.9.35; the lead may renumber): BARNAN also answers a bar that is not a finite number for a site WITH parts (their max hp still 0: l89j day 410, a replayed house upgrade), and its made-up part carries the work fraction SITEHP holds for the site (the host's), else 0; status nan= held=; coop_rolls.h. 0.9.35 (lane 82, task 82h; the lead may renumber): SQJOIN (a friend's man joins his unit by the game's own kit path only while this copy's men count of the unit, read through the squad lookup MV.p_find, is below the host's head count, a table the mod sends: the kit path's call of SMUnit::turnToSoldierJoinSquad, its rel32 only, reaches a stub; a held man takes his kit and is joined by the mod's names step or retinue gather when the host has him; off unless the mod turns it on; coop_sqjoin82.h; design_m82_join.txt); 0.9.34 (lane 82, task 82g; the lead may renumber): DIESEEN and JOINSEEN, two count-only hooks (nothing skipped or changed): SMUnit::just_die and SMUnit::turnToSoldierJoinSquad counted by return address (the game's own calls by site, the reflected function's as "refl"), each call written to the log at the next tick; coop_seen82.h; design_m82_seen.txt; 0.9.33 (lane 82, task 82d; the lead may renumber): RALLYST (a squad's rally status, Squad +369h, set from 1 to 2 or back on a friend's copy to the host's: one byte, through the game's own squad lookup that MEN already calls, MV.p_find; coop_rallyst.h; design_m82_ready.txt); 0.9.32 (lane 88, round 18; the lead's number): RETKEEP SKIP2 (a friend's listed hand-cart carrier keeps its cart when Region::assignFamily, a family move, calls newTask_returnCart with no owner building; lane 64's design_assignkeep.txt; site FAMRETCART; the RETKEEP list takes 256 units, oxen and carriers); 0.9.31 (lane 88, round 16; the lead's number, 0.9.30 is lane 87's): UNEQSEEN (a count-only hook at SMUnit::unequip: which call drops a friend's ox's timber cart; coop_uneq.h) and RETKEEP (the friend's ox keeps its timber cart at its own newTask_returnCart with no owner building; coop_retkeep.h); 0.9.30 (lane 87, round 4; the lead's number): the building table's field kind w (a hash of the goods places' own lists, each place proved alive; design_goodshash.txt) and WORKHIT (a count only: the work hit's places before and at its own recount, by building type and task D8h; coop_workhit.h); 0.9.29 (lane 88, round 14; the lead may renumber): KEEPCART logs every qualifying call ("would skip" / "skipped", the per-event proof) and a fault in its hook keeps skipping off; 0.9.28 (lane 88, round 13; the lead may renumber): KEEPCART (a friend's carrier keeps its hand cart when its own game makes it a conversation partner; coop_keepcart.h); 0.9.27 (lane 83): TLHOLD (a friend's own trades no longer enter its trade screen's log; the host's is carried; coop_tlhold.h); 0.9.26 (lane 88, round 9; the lead's number, 0.9.25 is lane 87's stall bar): AMT HOLD (a friend's takes and regrowth change no amount on the ground; the host's are written) and AMT CACHE; 0.9.25 (lane 87): SITEHP keeps a site whose part list is still empty (a new site in its first tick: no data pointer, count 0); it was dropped as gone at its first poll, so the host read a site named in its first tick only at the next naming, 10 s later (l87i: a stall built in 3.4 s, never read), and a friend's hold was dropped the same way; 0.9.24 (lane 88, round 8; the lead's number, 0.9.23 is lane 83's NOBURN): FELL NOW (a friend's tree falls at the host's word by the game's own fall, FELLTREE, with no stroke); 0.9.23 (lane 83): NOBURN (site NB: a friend's game no longer burns a building's fuel at its own day change; refueled, refuelDay and the fuel are the host's); 0.9.22 (lane 83): MKTHOLD (a friend's game no longer changes the foreign market's supply itself: site MD, the month block's drift, and MKTADD, its own trades; FACTORS recomputes the price factors from the carried list; coop_mkt.h); 0.9.20 (lane 88, round 8): FELL HOLD (a friend's felling stroke wears no tree down; FELL fells it at the host's word; a 90 s lease); 0.9.19 (lane 74, round 8; renumbered by the lead): PICK TIMBER 0 and PICK HANDCART 0 also drop the kept records (a new world, the module not ruling: no record of an old world is given); 0.9.18 (lane 83): TRK also skips a friend's own work-time adds (TADD1 4bcf780, TADD2 4bcf7f0: the time pie); 0.9.17 (lane 74, round 7; renumbered by the lead): HANDCART in PICK (a friend's villager takes a hand cart only on the host's word: PICK HANDCART); 0.9.16 (lane 87): BARNAN (a friend's site with no parts yet reads the game's own bar with no work done, not 0/0); 0.9.15 (lane 83): TRK (TRKHOLD ON|OFF: a friend's own production entries skipped, the host's carried; coop_trk.h); 0.9.14 (lane 87): NOROLL (a friend's own mercenary month roll returns at once; one call through on PASS for the realm module); 0.9.13 (lane 87): SITEHP takes a site of up to 1024 parts (was 64: every church, manor, tavern and large house was refused), HOLDX (the exact hold, the parts filled in list order), POLL by the fraction's bits, FILL (a site's parts full ahead of its finish); 0.9.12 (lane 74, round 3): OXCART in PICK (a friend's ox takes a timber cart only on the board's word: PICK OXEN, PICK TIMBER); 0.9.11 (lane 88): MERCCUT (a friend's mercenary offer count set to the host's); 0.9.10 (lane 64, round 5): NOMOURN (site NM: a friend's game no longer counts a home's mourning days itself); 0.9.9 (lane 83): the fertility history sends only the cells that differ (coop_hist.h); 0.9.8 (lane 76): GOODS pile rule (a new pile is not frozen at the game's first call; switch GOODS PILERULE); 0.9.7 (lane 71): COLLAPSE, SITEHP, MROLL, FAMROLL (coop_rolls.h); FIELD's audit puts the counted numbers back; status buffers 16 KB
                                        * 0.9.6 (lane 72; lane 66 adds the NOLOG site LOGPOP, the event window): HIST items, TRYADD/MAPADD (test copies) */
 /* 0.9.5 (lane 64): NODEATH */
 /* 0.9.4 and before: 0.9.2 (lane 62): a bug report takes the Steam piece's log and status; 0.9.3 (lane 66, provisional): NOTHEFT, NOLOG
@@ -328,6 +329,41 @@ static int tlhold_status(char *buf, size_t len);     /* lane 83: the TLHOLD line
 static int keepcart_status(char *buf, size_t len);   /* lane 88, round 13: the KEEPCART lines (coop_keepcart.h) */
 static int keepcart_scan(void);
 static void keepcart_off(const char *why, int clear);
+static int workhit_status(char *buf, size_t len);    /* lane 87, round 4: the WORKHIT lines (coop_workhit.h) */
+static int workhit_scan(void);
+static void workhit_off(const char *why);
+static void wh_recount(uint8_t *b, uintptr_t ret);   /* lane 87, round 4: from the GOODS recount hook */
+static int uneq_status(char *buf, size_t len);      /* lane 88, round 16: the UNEQSEEN lines (coop_uneq.h) */
+static int uneq_scan(void);
+static void uneq_off(const char *why);
+static int seen82_status(char *buf, size_t len);    /* lane 82, task 82g: the DIESEEN and JOINSEEN lines (coop_seen82.h) */
+static int seen82_scan(void);
+static void seen82_off(const char *why);
+static void seen82_tick(void);
+static int retkeep_status(char *buf, size_t len);    /* lane 88, round 16: the RETKEEP lines (coop_retkeep.h) */
+static int sqjoin_status(char *buf, size_t len);     /* lane 82, task 82h: the SQJOIN lines (coop_sqjoin82.h) */
+static int rallyst0_status(char *buf, size_t len);  /* lane 82, task 82o: the RALLYST0 line (coop_rallyst.h) */
+static int sqjoin_scan(void);
+static void sqjoin_off(const char *why);
+static void sqjoin_tick(void);
+static void sqjoin_find(const uint8_t *text, uint32_t text_rva, size_t len);
+static int ownhold_status(char *buf, size_t len);    /* lane 82, task 82i: the OWNHOLD lines (coop_ownhold82.h) */
+static int ownhold_scan(void);
+static void ownhold_off(const char *why);
+static void ownhold_tick(void);
+static void ownhold_find(const uint8_t *text, uint32_t text_rva, size_t len);
+static int fathold_status(char *buf, size_t len);    /* lane 82, task 82l: the FATHOLD line (coop_fathold82.h) */
+static int fathold_scan(void);
+static void fathold_off(const char *why);
+static void fathold_tick(void);
+static void fathold_find(const uint8_t *text, uint32_t text_rva, size_t len);
+static int fleeend_status(char *buf, size_t len);    /* lane 82, task 82r: the FLEEEND lines (coop_fleeend82.h) */
+static int fleeend_scan(void);
+static void fleeend_off(const char *why);
+static void fleeend_tick(void);
+static void fleeend_find(const uint8_t *text, uint32_t text_rva, size_t len);
+static int retkeep_scan(void);
+static void retkeep_off(const char *why, int clear);
 static int tlhold_scan(void);
 static void tlhold_off(const char *why);
 static int mkt_scan(void);
@@ -402,6 +438,15 @@ static int write_status(void)              /* lane 45: 0 = not written yet (only
     n += mkt_status(buf + n, sizeof(buf) - (size_t)n);      /* lane 83 (MKTHOLD) */
     n += tlhold_status(buf + n, sizeof(buf) - (size_t)n);   /* lane 83 (TLHOLD) */
     n += keepcart_status(buf + n, sizeof(buf) - (size_t)n); /* lane 88, round 13 (KEEPCART) */
+    n += workhit_status(buf + n, sizeof(buf) - (size_t)n);  /* lane 87, round 4 (WORKHIT) */
+    n += uneq_status(buf + n, sizeof(buf) - (size_t)n);     /* lane 88, round 16 (UNEQSEEN) */
+    n += seen82_status(buf + n, sizeof(buf) - (size_t)n);   /* lane 82, task 82g (DIESEEN, JOINSEEN) */
+    n += retkeep_status(buf + n, sizeof(buf) - (size_t)n);  /* lane 88, round 16 (RETKEEP) */
+    n += sqjoin_status(buf + n, sizeof(buf) - (size_t)n);   /* lane 82, task 82h (SQJOIN) */
+    n += rallyst0_status(buf + n, sizeof(buf) - (size_t)n); /* lane 82, task 82o (RALLYST 0 2: coop_rallyst.h) */
+    n += ownhold_status(buf + n, sizeof(buf) - (size_t)n);  /* lane 82, task 82i (OWNHOLD) */
+    n += fathold_status(buf + n, sizeof(buf) - (size_t)n);  /* lane 82, task 82l (FATHOLD) */
+    n += fleeend_status(buf + n, sizeof(buf) - (size_t)n);  /* lane 82, task 82r (FLEEEND) */
     n += _snprintf(buf + n, sizeof(buf) - (size_t)n, "process %lu version %s\r\n", GetCurrentProcessId(), COOP_PATCH_VERSION);
 have_text:
     if (n < 0 || n > (int)sizeof(buf)) n = (int)strlen(buf);
@@ -506,6 +551,10 @@ static DWORD WINAPI scan_thread(LPVOID arg)
 {
     (void)arg;
     scan_text(g_text, g_text_rva, g_text_len, SIGS, g_pat, S_DLL_COUNT, g_hit);
+    sqjoin_find(g_text, g_text_rva, g_text_len);   /* lane 82, task 82h: SQJOIN's site (the signature table is full) */
+    ownhold_find(g_text, g_text_rva, g_text_len);  /* lane 82, task 82i: OWNHOLD's sites (its own patterns, one pass) */
+    fathold_find(g_text, g_text_rva, g_text_len);  /* lane 82, task 82l: FATHOLD's site (its own pattern) */
+    fleeend_find(g_text, g_text_rva, g_text_len);  /* lane 82, task 82r: FLEEEND's sites (one pattern) */
     QueryPerformanceCounter(&g_scan_t1);
     InterlockedExchange(&g_scan_busy, 0);
     return 0;
@@ -532,6 +581,10 @@ static void scan_module(void)
         log_line("no thread for the scan (error %lu): scanned in this tick", GetLastError());
     }
     scan_text(g_text, g_text_rva, g_text_len, SIGS, g_pat, S_DLL_COUNT, g_hit);
+    sqjoin_find(g_text, g_text_rva, g_text_len);   /* lane 82, task 82h: SQJOIN's site (the signature table is full) */
+    ownhold_find(g_text, g_text_rva, g_text_len);  /* lane 82, task 82i: OWNHOLD's sites (its own patterns, one pass) */
+    fathold_find(g_text, g_text_rva, g_text_len);  /* lane 82, task 82l: FATHOLD's site (its own pattern) */
+    fleeend_find(g_text, g_text_rva, g_text_len);  /* lane 82, task 82r: FLEEEND's sites (one pattern) */
     QueryPerformanceCounter(&g_scan_t1);
     g_scan_done = 1;
     scan_end();
@@ -617,6 +670,14 @@ static void scan_end(void)
     if (mkt_scan()) any = 1;       /* lane 83 (MKTHOLD; after the sites: it needs MD) */
     if (tlhold_scan()) any = 1;    /* lane 83 (TLHOLD) */
     if (keepcart_scan()) any = 1;  /* lane 88, round 13 (KEEPCART) */
+    if (workhit_scan()) any = 1;   /* lane 87, round 4 (WORKHIT, a count only) */
+    if (uneq_scan()) any = 1;      /* lane 88, round 16 (UNEQSEEN) */
+    if (seen82_scan()) any = 1;    /* lane 82, task 82g (DIESEEN, JOINSEEN: counts only) */
+    if (retkeep_scan()) any = 1;   /* lane 88, round 16 (RETKEEP) */
+    if (sqjoin_scan()) any = 1;    /* lane 82, task 82h (SQJOIN; after men_scan: the squad lookup) */
+    if (ownhold_scan()) any = 1;   /* lane 82, task 82i (OWNHOLD) */
+    if (fathold_scan()) any = 1;   /* lane 82, task 82l (FATHOLD; after men_scan: the squad lookup) */
+    if (fleeend_scan()) any = 1;   /* lane 82, task 82r (FLEEEND) */
     if (!any) {
         g_off = 1;
         _snprintf(g_off_reason, sizeof(g_off_reason), "nothing matches this game build (timestamp %X)", g_stamp);
@@ -741,6 +802,22 @@ static void restore_all(void)
     __except (EXCEPTION_EXECUTE_HANDLER) { log_line("TLHOLD restore raised exception %08lX", GetExceptionCode()); }
     __try { keepcart_off("all patches off", 1); }   /* lane 88, round 13 (KEEPCART): the list emptied too */
     __except (EXCEPTION_EXECUTE_HANDLER) { log_line("KEEPCART restore raised exception %08lX", GetExceptionCode()); }
+    __try { workhit_off("all patches off"); }    /* lane 87, round 4 (WORKHIT) */
+    __except (EXCEPTION_EXECUTE_HANDLER) { log_line("WORKHIT restore raised exception %08lX", GetExceptionCode()); }
+    __try { uneq_off("all patches off"); }   /* lane 88, round 16 (UNEQSEEN) */
+    __except (EXCEPTION_EXECUTE_HANDLER) { log_line("UNEQSEEN restore raised exception %08lX", GetExceptionCode()); }
+    __try { seen82_off("all patches off"); }   /* lane 82, task 82g (DIESEEN, JOINSEEN) */
+    __except (EXCEPTION_EXECUTE_HANDLER) { log_line("DIESEEN/JOINSEEN restore raised exception %08lX", GetExceptionCode()); }
+    __try { retkeep_off("all patches off", 1); }   /* lane 88, round 16 (RETKEEP): the list emptied too */
+    __except (EXCEPTION_EXECUTE_HANDLER) { log_line("RETKEEP restore raised exception %08lX", GetExceptionCode()); }
+    __try { sqjoin_off("all patches off"); }   /* lane 82, task 82h (SQJOIN): the table emptied too */
+    __except (EXCEPTION_EXECUTE_HANDLER) { log_line("SQJOIN restore raised exception %08lX", GetExceptionCode()); }
+    __try { ownhold_off("all patches off"); }  /* lane 82, task 82i (OWNHOLD): the table and the ring emptied too */
+    __except (EXCEPTION_EXECUTE_HANDLER) { log_line("OWNHOLD restore raised exception %08lX", GetExceptionCode()); }
+    __try { fathold_off("all patches off"); }  /* lane 82, task 82l (FATHOLD): both tables emptied too */
+    __except (EXCEPTION_EXECUTE_HANDLER) { log_line("FATHOLD restore raised exception %08lX", GetExceptionCode()); }
+    __try { fleeend_off("all patches off"); }  /* lane 82, task 82r (FLEEEND): the table emptied too */
+    __except (EXCEPTION_EXECUTE_HANDLER) { log_line("FLEEEND restore raised exception %08lX", GetExceptionCode()); }
     __try { mkt_off("all patches off"); }        /* lane 83 (MKTHOLD) */
     __except (EXCEPTION_EXECUTE_HANDLER) { log_line("MKT restore raised exception %08lX", GetExceptionCode()); }
     __try { trk_off("all patches off"); }        /* lane 83 */
@@ -1149,6 +1226,7 @@ static void goods_event(uint8_t *b, uint64_t *frame, int refresh)
     G.calls++;
     if (!G.enabled || G.fixing || !b) return;
     if (GetCurrentThreadId() != G.thread) { G.otherthread++; return; }
+    if (!refresh) wh_recount(b, ret);                                 /* lane 87, round 4 (WORKHIT; it checks WH.on): before GOODS acts */
     modw = ret == (refresh ? G.ret_refresh : G.ret_recount);        /* the call returns into addToInventory: the mod's write */
     /* lane 46: the demolish's refresh of the building it is taking away; and any later call for a building gone */
     if (refresh && GD.ret_dem && !GD.rule_off && ret == GD.ret_dem) { goods_gone(b, 1); GD.demolished++; g_dirty = 1; return; }
@@ -4587,6 +4665,15 @@ static void regset_cmd(int argc, char **argv)
 #include "coop_mkt.h"                      /* lane 83: MKTHOLD (the market drift site MD and the trade add) */
 #include "coop_tlhold.h"                   /* lane 83: TLHOLD (a friend's own trades out of its trade log) */
 #include "coop_keepcart.h"                 /* lane 88, round 13: KEEPCART (a carrier keeps its cart at a self-start) */
+#include "coop_workhit.h"                  /* lane 87, round 4: WORKHIT (a count of the work hit's goods places) */
+#include "coop_uneq.h"                     /* lane 88, round 16: UNEQSEEN (count-only hook at SMUnit::unequip) */
+#include "coop_seen82.h"                   /* lane 82, task 82g: DIESEEN and JOINSEEN (count-only hooks at just_die and turnToSoldierJoinSquad) */
+#include "coop_retkeep.h"                  /* lane 88, round 16: RETKEEP (a friend's ox keeps its timber cart) */
+#include "coop_rallyst.h"                  /* lane 82, task 82d: RALLYST (a squad's rally status set to the host's; after coop_men.h: MV.p_find) */
+#include "coop_sqjoin82.h"                 /* lane 82, task 82h: SQJOIN (the kit path's join held while this copy is at the host's count; after coop_rallyst.h) */
+#include "coop_ownhold82.h"                /* lane 82, task 82i: OWNHOLD (the player's own call-up and send-home on a friend held for the host; after coop_sqjoin82.h) */
+#include "coop_fathold82.h"                /* lane 82, task 82l: FATHOLD (a friend's squad step keeps the men's held stamina; the host's avgStats; after coop_ownhold82.h) */
+#include "coop_fleeend82.h"                /* lane 82, task 82r: FLEEEND (a fleeing squad ends here only when the host's list no longer holds it; after coop_sqjoin82.h: sq_ms) */
 
 /* ------------------------------------------------------------------ DIST (lane 42): a house's market goods on the host's word
  * (research/2026-11-10-game-probe/lanes/lane_s21_42/report.txt)
@@ -4869,8 +4956,9 @@ static void command(char *line)
           _strnicmp(line, "MEN POLL", 8) == 0 || _strnicmp(line, "MEN SET ", 8) == 0 || _strnicmp(line, "MEN WAYS ", 9) == 0 ||   /* lane 43: several times a second */
           _strnicmp(line, "MAINT READ ", 11) == 0 || _strnicmp(line, "MAINT SET ", 10) == 0 ||                                    /* lane 67: every second */
           _strnicmp(line, "SITEHP POLL", 11) == 0 || _strnicmp(line, "SITEHP HOLD ", 12) == 0 ||                                 /* lane 71 */
-          _strnicmp(line, "SITEHP HOLDX ", 13) == 0)                                                                             /* lane 87 */
-        && !snap_quiet_cmd(line) && !co_quiet_cmd(line))                                          /* lane 45: TOTALS SET, DIST SET, REGSET LIST */
+          _strnicmp(line, "SITEHP HOLDX ", 13) == 0 ||                                                                           /* lane 87 */
+          _strnicmp(line, "OWNHOLD SET ", 12) == 0 || (_strnicmp(line, "OWNHOLD ", 8) == 0 && strstr(line, " TAKE") != NULL))                                 /* lane 82, task 82i */
+        && !snap_quiet_cmd(line) && !co_quiet_cmd(line) && !fe_quiet_cmd(line))                                          /* lane 45: TOTALS SET, DIST SET, REGSET LIST */
         log_line("command: %.160s%s", line, strlen(line) > 160 ? " ..." : "");     /* a TOTALS SET line is long */
     argc = split(line, argv, 8);
     if (argc == 0) return;
@@ -4922,6 +5010,15 @@ static void command(char *line)
     if (_stricmp(argv[0], "MKTHOLD") == 0) { mkt_cmd(argc, argv); return; }
     if (_stricmp(argv[0], "TLHOLD") == 0) { tlhold_cmd(argc, argv); return; }   /* lane 83 */
     if (_stricmp(argv[0], "KEEPCART") == 0) { keepcart_cmd(argc, argv); return; }   /* lane 88, round 13 */
+    if (_stricmp(argv[0], "WORKHIT") == 0) { workhit_cmd(argc, argv); return; }     /* lane 87, round 4 */
+    if (_stricmp(argv[0], "UNEQSEEN") == 0) { uneq_cmd(argc, argv); return; }   /* lane 88, round 16 */
+    if (_stricmp(argv[0], "DIESEEN") == 0) { seen82_cmd(0, argc, argv); return; }    /* lane 82, task 82g */
+    if (_stricmp(argv[0], "JOINSEEN") == 0) { seen82_cmd(1, argc, argv); return; }   /* lane 82, task 82g */
+    if (_stricmp(argv[0], "RETKEEP") == 0) { retkeep_cmd(argc, argv); return; }   /* lane 88, round 16 */
+    if (_stricmp(argv[0], "SQJOIN") == 0) { sqjoin_cmd(argc, argv); return; }     /* lane 82, task 82h */
+    if (_stricmp(argv[0], "OWNHOLD") == 0) { ownhold_cmd(argc, argv); return; }   /* lane 82, task 82i */
+    if (_stricmp(argv[0], "FATHOLD") == 0) { fathold_cmd(argc, argv); return; }   /* lane 82, task 82l */
+    if (_stricmp(argv[0], "FLEEEND") == 0) { fleeend_cmd(argc, argv); return; }   /* lane 82, task 82r */
     /* lane 83: NOBURN ON|OFF (site NB): a friend's game no longer burns a building's fuel at its own day change */
     if (_stricmp(argv[0], "NOBURN") == 0 && argc == 2 && on_off(argv[1], &v)) { set_site(S_NB, v); return; }
     /* lane 23: CHOOSE ON|OFF, CHOOSE SET <hex address>,<hex address>,... | CHOOSE SET - (the job chooser, per villager) */
@@ -5026,6 +5123,8 @@ static void command(char *line)
     /* lane 53: WALLSET */
     if (_stricmp(argv[0], "WALLSET") == 0) { wallset_cmd(argc, argv); return; }
     if (_stricmp(argv[0], "UNCAMP") == 0) { uncamp_cmd(argc, argv); return; }
+    /* lane 82, task 82d: RALLYST (coop_rallyst.h) */
+    if (_stricmp(argv[0], "RALLYST") == 0) { rallyst_cmd(argc, argv); return; }
     if (_stricmp(argv[0], "ALLOFF") == 0) { restore_all(); log_line("all patches off"); return; }
     /* lane 83: TRKHOLD ON (also the keepalive, every second) | OFF: a friend's own production calls skipped */
     if (_stricmp(argv[0], "TRKHOLD") == 0 && argc == 2 && on_off(argv[1], &v)) { if (v) trk_on(); else trk_off("TRKHOLD OFF"); return; }
@@ -5129,6 +5228,11 @@ static void tick_body(void)
     totals_tick();
     hold_tick();
     {   unsigned long long co0 = co_now(); poll_commands(); co_add(CO_POLL, co0); }   /* lane 45 */
+    seen82_tick();          /* lane 82, task 82g: the watches' new events to the log */
+    sqjoin_tick();          /* lane 82, task 82h: SQJOIN's new holds to the log */
+    ownhold_tick();         /* lane 82, task 82i: OWNHOLD's holds (and, watching, every call) to the log */
+    fathold_tick();         /* lane 82, task 82l: the host's avgStats over this copy's records (FATHOLD AVG) */
+    fleeend_tick();         /* lane 82, task 82r: FLEEEND's holds, seens and passes to the log */
     fell_hold_tick();       /* lane 88: the FELL HOLD lease */
     amt_tick();             /* lane 88, round 9: the AMT HOLD lease */
     report_tick();          /* lane 61: a finished bug report */
@@ -5233,6 +5337,8 @@ __declspec(dllexport) void __cdecl coop_patch_test_use_module(void *base)
     memset(g_calls_n, 0, sizeof(g_calls_n)); g_calls_failed = 0;
     memset(g_site, 0, sizeof(g_site)); memset(g_hit, 0, sizeof(g_hit)); memset(g_call_ok, 0, sizeof(g_call_ok));
     g_base = NULL; g_text = NULL; g_text_len = 0;
+    SNW[0].stub = SNW[1].stub = NULL; SNW[0].on = SNW[1].on = 0;      /* lane 82, task 82g: a stub is for one module */
+    OH.stub = OH.stubR = OH.stubH = NULL;                           /* lane 82, task 82i: OWNHOLD's stubs too */
 }
 #endif
 

@@ -73,7 +73,36 @@ local function boolSpec(e, base)
 end
 
 -- the building table's fields: name, native spec, decode kind ("i" integer, "f" double)
-local function buildingSpec(b)
+-- (lane 87, round 4: design_goodshash.txt) the goods places' own lists (each Resources entry's list at +3A8h: what the
+-- goods-shown routine distributes the Inventory over and shows): its reflected property when the Resource class has
+-- one at that place (its name logged once), else 3A8h, pinned to the known build (the native table runs on it alone)
+local PL_OFF = 0x3A8
+local function placesOff(b)
+  local off, name = PL_OFF, nil
+  pcall(function()
+    local R = b.Resources
+    for i = 1, #R do
+      local x = un(R[i])
+      if valid(x) then
+        for n, p in pairs(propsOf(x)) do if p.off == PL_OFF then name = n .. " (" .. tostring(p.kind) .. ")" end end
+        break
+      end
+    end
+  end)
+  return off, name
+end
+-- (lane 87, round 4) the goods places' hash, from a DLL that has it (WORKHIT's item: coop_patch 0.9.30 on; an older
+-- DLL would refuse the whole table), while the scene module reads it (its cfg.placesOn and goodsNowOn: report 34 G) or
+-- on the test switch Coop.snap.test.plOn (a block run keeps it asked while it switches the scene's use). It costs the
+-- native table 96 to 321 us a tick
+local function wantPl(st)
+  if not (st and st.items and st.items.WORKHIT ~= nil) then return false end
+  if N.test.plOn then return true end
+  local Q = rawget(C, "scene"); local cf = type(Q) == "table" and Q.cfg
+  return (type(cf) == "table" and cf.placesOn and cf.goodsNowOn) and true or false
+end
+N.wantPl = wantPl
+local function buildingSpec(b, withPl)
   local P = propsOf(b)
   local need = { "Region", "ownerPawn", "buildings", "Resources", "onFire", "Data", "buildingFunction", "upgradesDone", "Inventory", "Carts", "typeBeforeChange", "isBeingUpgraded" }
   for _, n in ipairs(need) do if not P[n] then return nil, "no reflected property " .. n end end
@@ -94,6 +123,13 @@ local function buildingSpec(b)
     { "ups", string.format("a%X:10:%X", P.upgradesDone.off, N.upStride or 1), "a" },   -- element size 1, or 4 after a refusal on it
     { "inv", string.format("g%X:18", P.Inventory.off), "g" },
   }
+  -- (lane 87, round 4) the goods places' hash (field kind w, coop_patch 0.9.30 on: asked only from a DLL that has it,
+  -- an older one would refuse the whole table)
+  if withPl then
+    local off, name = placesOff(b)
+    f[#f + 1] = { "pl", string.format("w%X:%X", P.Resources.off, off) }
+    N.plOff = off; N.plName = name
+  end
   -- (lane 76, task 76e) the three storage counters, read with the goods in the same snapshot: the timing proof dates
   -- the stock the host sends from this table at the snapshot's own moment (coop_world.lua W.proofNote). Optional:
   -- a build without them reads as before.
@@ -737,6 +773,10 @@ local function step(S, clock)
   if N.state == "refused" or N.state == "unavailable" then return end
   local items, st = statusOf()
   if not st or st.state ~= "ready" then return end
+  -- (lane 87, round 4) the places' hash switched on or off: the building table asked again with or without it
+  if (N.state == "check" or N.state == "ok") and wantPl(st) ~= (N.plAsked or false) then
+    N.state = "uoa"; N.tS = clock; log("building table asked again: the goods places' hash %s", wantPl(st) and "on" or "off")
+  end
   local it = items and items.SNAP
   if N.state == "start" then
     if N.sfn == false then N.state = "unavailable"; return end
@@ -758,8 +798,10 @@ local function step(S, clock)
       local b
       pcall(function() local arr = S.eng.buildingArr; for i = 1, #arr do local x = un(arr[i]); if valid(x) then b = x; break end end end)
       if not b then return end
-      local okF, fields, why = pcall(buildingSpec, b)
+      local withPl = wantPl(st); N.plAsked = withPl                    -- (lane 87, round 4: the scene's switch, 0.9.30 on)
+      local okF, fields, why = pcall(buildingSpec, b, withPl)
       if not okF or not fields then N.state = "refused"; log("building table not set up: %s", tostring(okF and why or fields)); return end
+      if withPl then log("building table: the goods places' hash asked (w%X, the places' list %s)", N.plOff or 0, N.plName and ("the reflected " .. N.plName) or "not reflected: 3A8h of the known build") end
       local okE, eo = pcall(function() return propsOf(S.eng).buildingArr.off end)
       if not okE or not eo then N.state = "refused"; log("no reflected buildingArr: %s", tostring(eo)); return end
       local spec = {}; for i, fd in ipairs(fields) do spec[i] = fd[2] end

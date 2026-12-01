@@ -40,6 +40,18 @@
 -- Test switch (console only, friend): Coop.m43off = true gives the "before" (the table emptied, the hook out);
 -- Coop.m43off = "ways" lets walking squads go (items 1 and 3 only).
 -- Research: research/2026-11-10-game-probe/lanes/lane_s21_43/report.txt (round 2: the cost cut to a few calls a squad).
+-- (lane 64, the lead's call on rel-0.2.8-int18: THE HARES; lanes/lane_s21_64/design_hares.txt, sittings l64hr1, l64hr2)
+-- THE WILD SQUADS. The game's wildlife (squad type 5: the hares) has no owner, so no lord's squad list holds it and the
+-- core never followed it: each copy's own game walked its hares about their lair, 22.5 to 23.1 m apart (median) at
+-- speed 1, 4 and 8, 99 % of them over 3 m (l64hr1). The native table holds a hare as it holds a man (l64hr2: a hare
+-- given a place 10 m off walked there in 5 s and stood 0.2 m from it). Host: the wild squads (the squads of the living
+-- units that no lord's list holds, of type 5: found by each unit's own squad, assignedSquadID, once a world, when the
+-- squad component's count of squads changes and every 60 s, and checked every 10 s; l64hw1: a new world's hare squads
+-- are 1523397617 to 1523397621, the test save's 1 to 5; a squad's list read again when its head count changes, sorted by unit id,
+-- with no marks) are watched and sent as WALKING squads every round ("MF": a hare that moved 1 m, with its led point
+-- when the native piece gives one). Friend: held by their index when the head counts are equal, as such men; a wild
+-- squad is never let go at "an order" (its target moving is its own wander). Test switch, either copy: Coop.m64wild =
+-- false (the host sends no wild lines; a friend takes none and lets its hares go).
 
 local C = rawget(_G, "Coop")
 if not (C and C.register and C.api and C.armyApi) then return "coop_x_men: load coop.lua first" end
@@ -69,7 +81,7 @@ local function avail()
   ro = tonumber(ro)
   if ro and ro > (M.roSeen or 0) then
     local was = M.roSeen or 0; M.roSeen = ro
-    if M.diagFn and (M.roSaid or 0) < 200 then M.roSaid = (M.roSaid or 0) + 1; pcall(M.diagFn, rl, ro, was) end
+    if M.diagFn and (M.roSaid or 0) < 200 then local okD, said = pcall(M.diagFn, rl, ro, was); if not okD or said ~= false then M.roSaid = (M.roSaid or 0) + 1 end end
   end
   return M.avOk, M.avState
 end
@@ -79,6 +91,7 @@ local function reset()
   M.ld = {}; M.stopped = {}; M.ldT = {}                                                                                                          -- host (lane 73)
   M.held = {}; M.cache = {}; M.tgt = {}; M.heldT = {}; M.heldK = {}; M.placedT = {}; M.relW = {}; M.farT = {}; M.tokP = {}; M.joinT = {}; M.emptyT = {}  -- friend
   M.heldL = {}                                                                                                                       -- friend (lane 73)
+  M.wild = {}; M.wildT = nil; M.wildLocal = {}; M.wildH = nil; M.wildNS = nil; M.wildHT = nil                                      -- (lane 64) the wild squads
   M.polled = nil; M.pend = nil; M.needTick = nil
 end
 if not M.watch then reset() end
@@ -124,6 +137,59 @@ local function hook(on)
 end
 
 -- ================================================================ host
+-- (lane 64) the wild squads of this world and their lists (see the head of this file)
+-- the squads of the living units that no lord's list holds (each unit's own squad: no range of handles is assumed)
+local function wildHandles(S)
+  local hs = {}
+  pcall(function()
+    local ua = S.eng.unitArr; local n = #ua
+    for i = 1, n do
+      local u = A.un(ua[i])
+      if valid(u) then
+        local okH, h = pcall(function() return (not u.dead) and tonumber(u.assignedSquadID.Value) or nil end)
+        if okH and h and h ~= 0 and not (S.sq and S.sq[h]) then hs[h] = true end
+      end
+    end
+  end)
+  return hs
+end
+local function wildSquads(S, clock)
+  if C.m64wild == false then if next(M.wild or {}) then M.wild = {} end; return end
+  M.wild = M.wild or {}
+  if not M.wildT or clock - M.wildT >= 10.0 then
+    M.wildT = clock
+    local okN, nS = pcall(function() return tonumber(S.sc:GetNumSquads()) end)
+    if not okN then nS = nil end
+    if not M.wildH or nS ~= M.wildNS or clock - (M.wildHT or 0) >= 60.0 then M.wildH = wildHandles(S); M.wildNS = nS; M.wildHT = clock end
+    local seen = {}
+    for h in pairs(M.wildH) do
+      local okV, isV = pcall(function() return S.sc:IsValidSquad({ Value = h }) end)
+      if okV and isV and not (S.sq and S.sq[h]) then
+        local okT, ty = pcall(function() return tonumber(S.sc:GetSquad({ Value = h }).squadType) end)
+        if okT and ty == 5 then seen[h] = true end
+      end
+    end
+    for h in pairs(M.wild) do if not seen[h] then M.wild[h] = nil end end
+    for h in pairs(seen) do if not M.wild[h] then M.wild[h] = { wild = true } end end
+  end
+  for h, K in pairs(M.wild) do
+    local okN, n = pcall(function() return S.sc:GetUnitCount({ Value = h }) end)
+    if not okN or type(n) ~= "number" then M.wild[h] = nil
+    elseif not K.list or K.n ~= n or clock - (K.t or 0) >= 10.0 then
+      local l = {}
+      for _, u in ipairs(R.unitsOf(h)) do
+        local okI, id = pcall(function() return (not u.dead) and u.UniqueID or nil end)
+        if okI and id and valid(u) then l[#l + 1] = { id = id, u = u } end     -- (no mark: a hare is paired by its index)
+      end
+      table.sort(l, function(a, b) return a.id < b.id end)
+      K.list = l; K.n = n; K.t = clock
+    end
+  end
+end
+local function eachSquad(S, fn)
+  for h, K in pairs(S.sq or {}) do fn(h, K) end
+  for h, K in pairs(M.wild or {}) do if K.list and not (S.sq and S.sq[h]) then fn(h, K) end end
+end
 -- the watched men = the men of the core's squad lists (S.sq[h].list, read again by the core the moment a squad's head
 -- count changes). (lane 48) Every round, and only a squad whose list is a new one is gone through (its men's addresses
 -- taken over by id from its last list): the native piece reads the watched men's own places (HERE), so the watch
@@ -134,7 +200,7 @@ local function hostWatch(S)
     local w = M.watch[a]
     if w and w.h == h then M.watch[a] = nil; gone[#gone + 1] = a; M.last[a] = nil; M.asked[a] = nil; M.wp[a] = nil; M.sent[a] = nil; M.here[a] = nil; M.pos[a] = nil; M.ld[a] = nil; M.stopped[a] = nil; if M.ldT then M.ldT[a] = nil end; if M.vel then M.vel[a] = nil end; if M.posT then M.posT[a] = nil end end
   end
-  for h, K in pairs(S.sq or {}) do
+  eachSquad(S, function(h, K)
     now[h] = true
     local W = M.wsq[h]
     if K.list and (not W or W.list ~= K.list) then
@@ -152,7 +218,7 @@ local function hostWatch(S)
       if W then for a in pairs(W.set) do if not set[a] then out(a, h) end end end
       M.wsq[h] = { list = K.list, set = set, ids = ids }
     end
-  end
+  end)
   for h, W in pairs(M.wsq) do if not now[h] then for a in pairs(W.set) do out(a, h) end; M.wsq[h] = nil end end
   sendMen("UNWATCH", gone); sendMen("WATCH", add)
 end
@@ -257,7 +323,7 @@ local function hostStep(S, clock)
   if clock - (M.pollT or 0) < 0.25 then return end
   M.pollT = clock
   -- (lane 48) the watch list of this round (only squads whose list is new are gone through)
-  do local t0 = os.clock(); hostWatch(S); sec(S, "watch", t0) end
+  do local t0 = os.clock(); pcall(wildSquads, S, clock); hostWatch(S); sec(S, "watch", t0) end
   -- (lane 48) the native piece reads the watched men's own places (HERE) once it knows where realPos lies in a man
   if M.hoffOn == nil then
     for _, K in pairs(S.sq or {}) do
@@ -341,14 +407,15 @@ local function hostStep(S, clock)
     end
   end
   local tq = os.clock()
-  for h, K in pairs(S.sq or {}) do
+  eachSquad(S, function(h, K)
     local Q = M.sq[h]; if not Q then Q = { st = -100 }; M.sq[h] = Q end
     -- the state: twice a second; every 2 s only for a camp whose men ask for nothing (fA3: a squad that stood was looked
     -- at every 2 s, so a charge began up to 2 s before it counted as walking, its men held where they had stood)
     local busy = Q.mode ~= "camp" or per[h] ~= nil
     if clock - Q.st >= (busy and 0.5 or 2.0) then
       Q.st = clock
-      local ok, mode = readSquad(S, h, Q, K, clock)
+      local ok, mode
+      if K.wild then ok, mode = true, "walk" else ok, mode = readSquad(S, h, Q, K, clock) end      -- (lane 64) a wild squad always walks
       if not ok then if Q.mode then sendLines(S, "MR", h, 0, { "-" }); stat(S, "m43release") end; M.sq[h] = nil; Q = nil
       elseif mode ~= Q.mode then Q.mode = mode; Q.since = clock; Q.key = nil end
     end
@@ -515,9 +582,9 @@ local function hostStep(S, clock)
         kind = "MF"
         for i, e in ipairs(K.list) do if e.addr and (M.hoffOn or valid(e.u)) then follow(i, e, 100, true, true) end end
       end
-      if #list > 0 then sendLines(S, kind, h, #K.list, list) end
+      if #list > 0 then sendLines(S, kind, h, #K.list, list); if K.wild then stat(S, "m64wildSent", #list) end end
     end
-  end
+  end)
   sec(S, "squads", tq)
   if next(M.stopped) then M.stopped = {} end     -- (lane 73) a stop is this round's word (used above, or the squad's mode has no use for it)
   flushLines(S)
@@ -575,11 +642,13 @@ end
 -- board's "place") nor the pointer sees: put at the host's place outright (realPos and the actor, as the job board's
 -- place does), at most once in 3 s; the GO that follows in the same frame gives him the host's place to walk on from
 -- (lane 52, round 3, second helper) near: the distance from which he is put (cm; 40 m when not given)
-local function placeFar(S, e, x, y, z, clock, near)
+-- (lane 64, the hares) gap: the least time between two puts of one man (3 s when not given); look: the least time
+-- between two looks at his place (1 s when not given)
+local function placeFar(S, e, x, y, z, clock, near, gap, look)
   -- (lane 48) each man looked at once a second at most (a march sends its men every round: a read of each man's place
   -- through the mod loader four times a second was the friend's dearest per-man step)
   M.farT = M.farT or {}
-  if M.farT[e.addr] and clock - M.farT[e.addr] < 1.0 then return end
+  if M.farT[e.addr] and clock - M.farT[e.addr] < (look or 1.0) then return end
   M.farT[e.addr] = clock
   -- (lane 47 round four) e.u comes from the squad's list read up to 10 s ago (listOf): a man the game destroyed since
   -- and an engine clean-up freed would close the game at the first read below (coop_x_jobs fillList, round three)
@@ -587,7 +656,7 @@ local function placeFar(S, e, x, y, z, clock, near)
   local ok, p = pcall(function() local q = e.u.realPos; return { q.X, q.Y } end)
   near = near or 4000
   if not ok or not p or (p[1] - x) ^ 2 + (p[2] - y) ^ 2 < near * near then return end
-  if M.placedT[e.addr] and clock - M.placedT[e.addr] < 3.0 then return end
+  if M.placedT[e.addr] and clock - M.placedT[e.addr] < (gap or 3.0) then return end
   if C.m48place ~= "force" then   -- (test switch, friend console: "force" puts men outright whether seen or not)
     local cam = M.cam
     if not cam or clock - cam.t > 0.2 then
@@ -609,10 +678,23 @@ local function placeFar(S, e, x, y, z, clock, near)
   if okP and C.m48regive ~= false then M.regive = M.regive or {}; M.regive[e.addr] = true end   -- (test switch: Coop.m48regive = false)
 end
 -- MM / MF / MV / MU <host squad> <host's head count> <entries>
+-- (lane 64) whether a squad of this copy is a wild one (squad type 5), read once a squad
+-- (lane 64, the lead's call for 0.2.9: the put gap at speed 4 to the judge's floor) the least time between two puts of
+-- one hare, and between two looks at its place (test switch, friend console: Coop.m64wildPutGap = <s>). l64hr6 (the
+-- new world, speed 4, 16 to 17 readings a gap): over 3 m 17.7 % at 3 s (the gap of before), 11.5 % at 1.5 s, 8.5 % at
+-- 1 s, 13.7 % at 0.5 s; the judge's own floor there 30.2 % (8 readings), the test save's 12.5 % (l64hr3)
+local WILD_PUT_GAP = 1.0
+local function wildHere(S, lh)
+  M.wildLocal = M.wildLocal or {}
+  local v = M.wildLocal[lh]
+  if v == nil then local okT, ty = pcall(function() return tonumber(S.sc:GetSquad({ Value = lh }).squadType) end); v = okT and ty == 5 or false; M.wildLocal[lh] = v end
+  return v
+end
 local function onMM(S, w, kind)
   if C.m43off == true or C.hold then return end
   local lh = A.toLocal(tonumber(w[4])); local n = tonumber(w[5])
   if not (lh and w[6]) then return end
+  if C.m64wild == false and wildHere(S, lh) then return end
   local clock = os.clock()
   -- (lane 73) this player's own order for the squad waits for the host's answer: a host line from before it is not taken
   local o = M.own and M.own[lh]
@@ -684,6 +766,12 @@ local function onMM(S, w, kind)
       if et and clock - et >= 3.0 then M.emptyT[lh] = nil; et = nil end
       if (kind == "MU" or kind == "MG" or C.m48place == "force" or jt or et) and C.m48place ~= "off" then
         placeFar(S, e, x, y, z, clock, (jt or et) and 500 or nil)
+      elseif C.m64wildPut ~= false and C.m48place ~= "off" and wildHere(S, lh) then
+        -- (lane 64, the hares; l64hr3: walking alone, a hare stayed 2.15 m from its twin at the median at speed 1, 31 % of
+        -- them over 3 m, 60 % at speed 4, 80 % at 8) one more than 3 m off and unseen is put there outright, at most
+        -- once in 3 s (test switch, friend console: Coop.m64wildPut = false)
+        local g = tonumber(C.m64wildPutGap) or WILD_PUT_GAP
+        placeFar(S, e, x, y, z, clock, 300, g, math.min(1.0, g))
       end
       -- (lane 52, round 2) ",1": the host's man's OWN place of this round (a walking squad's line), for the native catch-up
       -- Not for another lord's muster (MG, MU): there the core holds the squad's mean speed to the host's through the
@@ -786,7 +874,9 @@ local function friendCheck(S, clock)
       -- from facing 18 to 123 degrees and walked 5 m back for a second while the host's walked on. The new target
       -- is taken as the one to compare with. A squad whose host is silent (it stands) is let go at an order as before.
       local t0 = M.tgt[lh]; local kd = M.heldK[lh]
-      if t0 and not eng and kd ~= "MU" and (x - t0[1]) ^ 2 + (y - t0[2]) ^ 2 > 300 * 300 then
+      local wild = wildHere(S, lh)                                    -- (lane 64) its target moving is its own wander
+      if wild and C.m64wild == false then dropSquad(lh, "order"); t0 = nil end
+      if t0 and not eng and kd ~= "MU" and not wild and (x - t0[1]) ^ 2 + (y - t0[2]) ^ 2 > 300 * 300 then
         -- (lane 73) a squad whose last line carried led points has way for 2 s and more: its lines may come 1 s late and
         -- in bursts (a slow link) without the squad being let go at the mirror's next corrective order
         local fed = (kd == "MV" or kd == "MG" or kd == "MF") and M.heldT[lh] and clock - M.heldT[lh] < (M.heldL[lh] and 2.5 or 1.0)
@@ -820,6 +910,9 @@ M.diagFn = function(rl, ro, was)
   local S = C.s; local w = M.who and M.who[rl]
   if not w then log("MEN RUNOFF %d (+%d): man %s not in the table of host places", ro, ro - was, tostring(rl)); return end
   local lh, clock = w.lh, os.clock()
+  -- (lane 64) a hare's (a wild squad's) run-off is counted, not logged: hares sprint off and stop, and they filled 158
+  -- of the 200 lines in l64hr3, so the soldiers' run-offs this dump is for went unlogged (returns false: not a line)
+  if wildHere(S, lh) then stat(S, "m64wildRunoff"); return false end
   local Mi = S.mir and S.mir[lh]; local st = Mi and Mi.st or {}
   local sq = "?"
   pcall(function() local s = S.sc:GetSquad({ Value = lh }); local t = s.TargetLocation; local c = s.WeightedCenter

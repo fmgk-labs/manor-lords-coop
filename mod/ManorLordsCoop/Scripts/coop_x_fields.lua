@@ -45,10 +45,15 @@ C.fields = P
 P.version = "0.1"
 -- (lane 45) pollEvery 0.4 s, was 0.15 s: each poll is a command to the native piece, its tick and a file read (the
 -- owner's window for what players see is 3 s); a friend looks for field_ask.txt at most every 0.4 s too
-P.cfg = P.cfg or { pollEvery = 0.4, indexEvery = 5.0, checkEvery = 10.0, announceEvery = 5.0, pointsEvery = 30.0, indexPerTick = 12, hostStale = 15.0, logEvery = 60.0 }
+-- (lane 89, round 10: fd, l89s day 406: a rival's new field 36@8120,4220 named on the friend 2.06 to 7.09 s after the
+-- host's game made it) the host names a new field only when an index pass ends: a pass every indexEvery s (was 5.0) of
+-- indexPerTick buildings a tick (was 12: about 470 buildings took 2.6 s at 15 frames a second); a friend looks a named key
+-- up at most every adoptEvery s (was 2.0: a try before its own copy of the building came waited 2 s). Now 1.0 s, 40 a
+-- tick (a pass in about 0.8 s at 15 frames), 0.5 s: a new field named within about 2 s.
+P.cfg = P.cfg or { pollEvery = 0.4, indexEvery = 1.0, checkEvery = 10.0, announceEvery = 5.0, pointsEvery = 30.0, indexPerTick = 40, hostStale = 15.0, logEvery = 60.0 }
 -- lane 71: the field routine's values (host: read every valuesEvery s, valuesPerTick fields a tick; friend: written every
 -- applyEvery s); a key the host names that this copy has not indexed is looked up at most every adoptEvery s
-for k, v in pairs({ valuesEvery = 1.0, valuesPerTick = 12, applyEvery = 0.5, adoptEvery = 2.0 }) do if P.cfg[k] == nil then P.cfg[k] = v end end
+for k, v in pairs({ valuesEvery = 1.0, valuesPerTick = 12, applyEvery = 0.5, adoptEvery = 0.5 }) do if P.cfg[k] == nil then P.cfg[k] = v end end
 local VPROPS = { "fieldOperationMode", "forceHarvest", "plannedHarvest_DaysLeft", "plannedHarvest_PredictedYield", "yield" }
 P.VPROPS = VPROPS
 P.stats = P.stats or {}
@@ -102,10 +107,14 @@ end
 -- one down a place, and the pass lacked a field; worse, the field fell out of P.byA ("once a field"), so one with no
 -- plants yet was not taken in again. Coop.walk (coop_walk.lua): when the list moved since the last batch the pass is
 -- begun again (three times at most); then it is dropped, and P.idx and P.byA stay those of the pass before.
-local function scanReset(sc) sc.i = 1; sc.t = {}; sc.byA = {} end
+local function scanReset(sc) sc.i = 1; sc.t = {}; sc.byA = {}; sc.byN = {} end
+-- (lane 88, round 18; l83r36a's class: an address is not a name) P.byN: address hex -> the field's engine name. "Once a
+-- field" holds only while the address still holds that object: a new building in a removed field's memory is looked
+-- at as any building (else it was indexed under the old field's key at every pass, and its lines went under that key)
+local function nmOf(b) local ok, n = pcall(function() return b:GetFName():ToString() end); return ok and n or nil end
 local function indexStep(S)
   local sc = P.scan
-  if not sc then sc = { i = 1, t = {}, byA = {} }; P.scan = sc end
+  if not sc then sc = { i = 1, t = {}, byA = {}, byN = {} }; P.scan = sc end
   local arr = S.eng.buildingArr
   local K = rawget(C, "walk")
   if K and K.check(sc, arr, scanReset, "fields") == "drop" then P.scan = nil; return false end
@@ -117,13 +126,16 @@ local function indexStep(S)
     pcall(function()
       if not live(b) then return end
       local a = addr(b)
-      local old = P.byA and a and P.byA[string.format("%X", a)]        -- once a field, a field while it stands (all ploughed, none sown: both counts 0)
+      local hx = a and string.format("%X", a)
+      local old = P.byA and hx and P.byA[hx]        -- once a field, a field while it stands (all ploughed, none sown: both counts 0)
+      local nm = nmOf(b)
+      if old and P.byN and P.byN[hx] and nm and P.byN[hx] ~= nm then old = nil; bump("reusedAddr") end   -- (round 18) another object now
       -- (lane 71) the field routine's own marks, any type: ploughed ground, ripe plants, field workers (a grain field all
       -- ploughed and not sown yet has sown 0 and unploughed 0)
       if not old and A.btype(b) ~= 39 and b.field_numSown + b.field_numUnplowed <= 0 and not ((b.field_ploughingPerc or 0) > 0
          or (b.field_numReadyToHarvest or 0) > 0 or (b.fieldWorkersNeeded or 0) > 0) then return end
       local k = old or keyOf(b)
-      if a and not sc.t[k] then sc.t[k] = { b = b, a = a }; sc.byA[string.format("%X", a)] = k end
+      if a and not sc.t[k] then sc.t[k] = { b = b, a = a, nm = nm }; sc.byA[hx] = k; sc.byN[hx] = nm end
     end)
   end
   sc.i = stop + 1
@@ -131,10 +143,14 @@ local function indexStep(S)
   -- (lane 71) the fields the host named and this copy took in (adopt): kept while they stand
   for k, x in pairs(P.adopted or {}) do
     if not sc.t[k] then
-      if live(x.b) and addr(x.b) == x.a then sc.t[k] = { b = x.b, a = x.a }; sc.byA[string.format("%X", x.a)] = k else P.adopted[k] = nil end
+      local nm = live(x.b) and nmOf(x.b) or nil       -- (the name read only once the handle is live in this tick)
+      if live(x.b) and addr(x.b) == x.a and not (x.nm and nm and nm ~= x.nm) then
+        local hx = string.format("%X", x.a)
+        sc.t[k] = { b = x.b, a = x.a, nm = x.nm }; sc.byA[hx] = k; sc.byN[hx] = x.nm
+      else P.adopted[k] = nil end
     end
   end
-  P.idx, P.byA, P.t.index, P.scan = sc.t, sc.byA, os.clock(), nil
+  P.idx, P.byA, P.byN, P.t.index, P.scan = sc.t, sc.byA, sc.byN, os.clock(), nil
   return true
 end
 
@@ -157,9 +173,9 @@ local function adopt(S, k)
   end
   if not b or not live(b) then bump("adoptMiss"); return nil end
   local a = addr(b); if not a then return nil end
-  local e = { b = b, a = a }
-  P.idx = P.idx or {}; P.byA = P.byA or {}; P.adopted = P.adopted or {}
-  P.idx[k] = e; P.byA[string.format("%X", a)] = k; P.adopted[k] = e
+  local e = { b = b, a = a, nm = nmOf(b) }
+  P.idx = P.idx or {}; P.byA = P.byA or {}; P.byN = P.byN or {}; P.adopted = P.adopted or {}
+  P.idx[k] = e; P.byA[string.format("%X", a)] = k; P.byN[string.format("%X", a)] = e.nm; P.adopted[k] = e
   bump("adopted"); log("%s: named by the host, not a field by this copy's own counts: taken into the index", k)
   return e
 end
@@ -426,7 +442,7 @@ local function tick(S, clock)
 end
 
 local function onWorld(S)
-  P.idx, P.byA, P.scan, P.watched, P.held, P.crc, P.sentB = nil, nil, nil, {}, {}, {}, {}
+  P.idx, P.byA, P.byN, P.scan, P.watched, P.held, P.crc, P.sentB = nil, nil, nil, nil, {}, {}, {}, {}
   P.adopted, P.adoptT, P.hv, P.sentV, P.vq, P.wq = {}, {}, {}, {}, nil, nil  -- (lane 71)
   local p = patch()
   if p then if P.hooked then p.send("FIELD HOOK OFF") end; p.send("FIELD FORGET"); p.tick() end

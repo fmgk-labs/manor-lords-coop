@@ -89,6 +89,13 @@ local function makeButton(S, column, like, label)
   return b
 end
 
+-- (round 18) U.keys[address] = the button's action, U.knames[address] = its engine name (the click hook checks both)
+local function ukey(b, k)
+  local a = addr(b); if not a then return end
+  U.keys[a] = k
+  U.knames = U.knames or {}
+  local ok, nm = pcall(function() return b:GetFName():ToString() end); U.knames[a] = ok and nm or nil
+end
 -- the click hook only notes which of our buttons was pressed; the work happens in the tick
 local function ensureHook(clock)
   local H = rawget(_G, "__coop_ui_hook"); if not H then H = {}; _G.__coop_ui_hook = H end
@@ -97,7 +104,11 @@ local function ensureHook(clock)
   local ok, e = pcall(RegisterHook, CLICK, function(self)
     local Ui = rawget(_G, "Coop") and _G.Coop.ui; if not Ui or not Ui.keys then return end
     local a = 0; pcall(function() a = self:get():GetAddress() end)
-    local k = Ui.keys[a]; if k then Ui.clicked = k; Ui.clickT = os.clock() end
+    local k = Ui.keys[a]
+    -- (lane 88, round 18; an address is not a name) our button only: a game button in a freed one's memory is not it
+    local want = k and Ui.knames and Ui.knames[a]
+    if want then local okN, nm = pcall(function() return self:get():GetFName():ToString() end); if okN and nm ~= want then k = nil end end
+    if k then Ui.clicked = k; Ui.clickT = os.clock() end
   end)
   if ok then H.done = true; log("menu click hook registered")
   elseif not H.said then H.said = true; log("menu click hook not registered yet (tried again every 2 s): %s", tostring(e)) end
@@ -212,10 +223,10 @@ local function openPanel(S)
     if not valid(b) then b = makeButton(S, col, quit, w[2]); U.rows[i] = b; if valid(b) then U.rowSet[addr(b)] = true end end
     if valid(b) then
       b:SetButtonText(text(w[2])); b:SetVisibility(VISIBLE); shown[#shown + 1] = b
-      U.keys[addr(b)] = w[1] or "row"
+      ukey(b, w[1] or "row")
     end
   end
-  for i = #want + 1, #U.rows do if valid(U.rows[i]) then U.rows[i]:SetVisibility(COLLAPSED); U.keys[addr(U.rows[i])] = "row" end end
+  for i = #want + 1, #U.rows do if valid(U.rows[i]) then U.rows[i]:SetVisibility(COLLAPSED); ukey(U.rows[i], "row") end end
   U.panel = { saved = saved, rows = shown, t = os.clock(), np = #players(S) }
   U.opened = (U.opened or 0) + 1
   log("co-op panel opened (%d rows, %s)", #shown, S and S.role or "?")
@@ -267,7 +278,7 @@ local function guardTick(S, m, col, quit, clock)
     G = { b = {} }
     for _, k in ipairs({ "gmain", "gquit" }) do
       local b = makeButton(S, col, quit, GUARD_FN[k].label)
-      if valid(b) then U.keys[addr(b)] = k; G.b[k] = b end
+      if valid(b) then ukey(b, k); G.b[k] = b end
     end
     U.guard = G
     log("leave guard: the menu's Main Menu and Quit Game ask first while friends are in (%d now)", n)
@@ -525,10 +536,10 @@ local function menuTick(S, clock)
   local col = quit:GetParent(); if not valid(col) then return end
   if not valid(U.btn) or addr(U.btn:GetParent()) ~= addr(col) then
     -- (re)build: a new menu object, or the first time. Our button goes in, then Quit is moved below it.
-    U.rows = {}; U.rowSet = {}; U.keys = {}; U.panel = nil; U.guard = nil
+    U.rows = {}; U.rowSet = {}; U.keys = {}; U.knames = {}; U.panel = nil; U.guard = nil
     U.btn = makeButton(S, col, quit, "Co-op")
     if not valid(U.btn) then return end
-    U.keys[addr(U.btn)] = "coop"
+    ukey(U.btn, "coop")
     local al = quit.Slot.HorizontalAlignment
     col:RemoveChild(quit); local slot = col:AddChild(quit); pcall(function() slot:SetHorizontalAlignment(al) end)
     pcall(function() m:RebuildNaviGrid() end)
@@ -677,7 +688,7 @@ local function worldKey(S)
   local key = (S and S.eng) and ("w" .. tostring(S.loads)) or "none"     -- S.loads: loaded worlds, not C.setRole's attaches
   if key == U.wKey then return end
   U.wKey = key
-  U.menu = nil; U.menuT = nil; U.btn = nil; U.rows = {}; U.rowSet = {}; U.keys = {}; U.panel = nil; U.pauseLbl = nil; U.holdShown = false
+  U.menu = nil; U.menuT = nil; U.btn = nil; U.rows = {}; U.rowSet = {}; U.keys = {}; U.knames = {}; U.panel = nil; U.pauseLbl = nil; U.holdShown = false
   U.guard = nil; U.leaveKey = nil                           -- (lane 63)
 end
 local M = {}

@@ -61,7 +61,9 @@ local modDir = (here:match("^(.*)/[^/]*/[^/]*$"))
 V.cfg = V.cfg or {}
 for k, v in pairs({ moveEvery = 0.1, standEvery = 1.0, hostEvery = 0.1, fullEvery = 1.0, delay = 0.0, snap = 300,
                     silence = 10.0, old = 2.0, standV = 5, gain = 150, walkMax = 115, runV = 180, sprintV = 420, ring = 200, rings = 10, showUI = true, gameKeys = true, row = true, rowEvery = 2.0, idleFullEvery = 10.0,
-                    nudge = true, nudgeNear = 150, nudgeDirs = 3, camBack = 300, nudgeStep = 200, nudgeRings = 5 }) do
+                    nudge = true, nudgeNear = 150, nudgeDirs = 3, camBack = 300, nudgeStep = 200, nudgeRings = 5,
+                    slowStep = 0.1, rowScanIdle = 60.0, screenEvery = 0.25, screensTold = true, menuNet = 2.0,
+                    catchUp = 0, catchDone = 30, catchMore = 20, catchGain = 1.0, relayOnSend = true }) do
   if V.cfg[k] == nil then V.cfg[k] = v end
 end
 if V.wanted == nil then
@@ -340,9 +342,98 @@ end
 -- address can be used again). V.rowsAdded counts the rows added since the last world.
 V.rowFails = V.rowFails or {}
 V.rowsAdded = V.rowsAdded or 0
-function G.rows(S)
+-- (lane 86, round 8; lane 82's l82off: one host frame of 4.12 s, 4.07 s of it in this module's step, while five other
+-- copies of three lanes stalled in the same step at the same moment: an outside wait inside one of the two calls this
+-- step made every 2 s, the profile file's read and a scan over every object for the settings screens) THE SETTINGS
+-- SCREENS WITHOUT A SCAN ON THE CLOCK. They are found by FindAllOf (over every object) only when new ones can be
+-- there: the first call, a new world (V.rowPaths cleared), the 3 s after the pause menu opened (its screen is made
+-- then), a kept screen that is gone, and in the idle step (the title screen, a solo game) at most every
+-- cfg.rowScanIdle s. Between those, each live screen is found again by its path name (StaticFindObject: a hash
+-- lookup; l86r8a: the same object, 0.0 ms) and checked like a scanned one. Each scan is counted (visit_screenScans).
+local function pathOf(o) local ok, full = pcall(function() return o:GetFullName() end); return ok and type(full) == "string" and full:match("^%S+%s+(.+)$") or nil end
+-- (lane 86, round 9) NEW SETTINGS SCREENS TOLD BY THE ENGINE, NOT LOOKED FOR: once the screen's class is known (read
+-- from a live screen of the first scan), UE4SS's NotifyOnNewObject names each new screen as the engine makes it (r9a,
+-- int4: the pause menu's own at its first opening, then kept and reused at the next; the title screen's at its load;
+-- a new world's HUD), and its path name joins the kept ones at the next look, which comes at once (V.rowT cleared).
+-- So the settings screens are no longer scanned for in the 3 s after the pause menu opens (about 11 scans), every 60
+-- s in the idle step, at a new world, or when a kept one is gone. Left of them: the first look of a run (screens made
+-- before the notice was on), and the net: one scan when no kept screen belongs to a menu (an owner that is not the
+-- HUD's MainUICPP_C) cfg.menuNet s after the pause menu opened (never needed in r9a and r9b). Still scans, per walk-key
+-- press only: the screen check (G.busy, one) and the text-box check (typing, three). The callback takes the new
+-- screen's path name only, no handle. When the notice cannot be registered (said in the log): the round 8 way, scans
+-- in the 3 s after the pause menu opened and every 60 s in the idle step. Switch: cfg.screensTold = false (the round 8
+-- way). Counted: visit_screenScans, visit_screensTold, visit_netScans.
+local SETCLS = "/Game/UI/HUD/quickSettings.quickSettings_C"
+function V.toldOn() local T = rawget(_G, "__coop_visit_told"); return V.cfg.screensTold ~= false and T ~= nil and T.ok == true end
+function G.notice(cls, fn) return NotifyOnNewObject(cls, fn) end
+local function ensureTold(S, live)
+  if V.cfg.screensTold == false then return end
+  local T = rawget(_G, "__coop_visit_told")
+  if T and (T.ok or (T.tries or 0) >= 5) then return end
+  T = T or { tries = 0 }; _G.__coop_visit_told = T
+  local cls
+  for _, q in ipairs(live or {}) do
+    local ok, full = pcall(function() return q:GetClass():GetFullName() end)
+    if ok and type(full) == "string" then cls = full:match("^%S+%s+(.+)$") or full; break end
+  end
+  if not cls then local okC, c = pcall(StaticFindObject, SETCLS); if okC and valid(c) then cls = SETCLS end end
+  if not cls then return end                                    -- the class not loaded yet: tried again at the next scan
+  T.tries = T.tries + 1
+  local ok, err = pcall(G.notice, cls, function(o)
+    local Vm = rawget(_G, "Coop") and _G.Coop.visit; if not Vm then return end
+    local okN, full = pcall(function() return o:GetFullName() end)
+    local pn = okN and type(full) == "string" and full:match("^%S+%s+(.+)$")
+    if pn then local L = Vm.newPaths or {}; if #L < 32 then L[#L + 1] = pn end; Vm.newPaths = L; Vm.toldN = (Vm.toldN or 0) + 1; Vm.rowT = nil end
+  end)
+  T.ok = ok == true; T.cls = cls
+  if T.ok then say("settings screens: told by the engine as they are made (NotifyOnNewObject on %s); no more scans for them", cls)
+  else say("settings screens: the engine's notice could not be registered (%s; try %d of 5): the round 8 way (scans in the 3 s after the pause menu opens, every 60 s in the idle step)", tostring(err), T.tries) end
+end
+V.ensureToldFn = ensureTold                                        -- (desk test)
+-- (round 9) the net's test: is a kept, live screen owned by something other than the HUD (the pause menu's own)?
+function G.menuKept()
+  for _, p in ipairs(V.rowPaths or {}) do
+    local q; pcall(function() q = StaticFindObject(p) end)
+    local owner = valid(q) and treeOwner(q)
+    if owner and cs(owner) ~= "MainUICPP_C" then return true end
+  end
+  return false
+end
+-- scan: nil (the kept ones), true (a scan in the round 8 way: not when the engine tells), "force" (one scan: the net)
+function G.screens(S, scan)
+  local told = V.toldOn()
+  if told and V.rowPaths and V.newPaths and #V.newPaths > 0 then  -- (round 9) the screens told since the last look
+    local seen = {}; for _, p in ipairs(V.rowPaths) do seen[p] = true end
+    local n0 = #V.rowPaths
+    for _, p in ipairs(V.newPaths) do if not seen[p] then V.rowPaths[#V.rowPaths + 1] = p; seen[p] = true end end
+    stat(C.s, "visit_screensTold", #V.rowPaths - n0)
+    V.newPaths = {}
+  end
+  if V.rowPaths and scan ~= "force" and (told or not scan) then
+    local live, keep, lost = {}, {}, false
+    for _, p in ipairs(V.rowPaths) do
+      local q; pcall(function() q = StaticFindObject(p) end)
+      if valid(q) and treeOwner(q) then live[#live + 1] = q; keep[#keep + 1] = p else lost = true end
+    end
+    if told then V.rowPaths = keep; return live end              -- (round 9) a gone screen is dropped: new ones are told
+    if not lost then return live end
+  end
+  stat(C.s, "visit_screenScans")
+  local live, paths, whole = {}, {}, true
+  for _, q in ipairs(FindAllOf("quickSettings_C") or {}) do
+    if valid(q) and treeOwner(q) then                                -- (a class's template tree has no owner)
+      live[#live + 1] = q
+      local p = pathOf(q); if p then paths[#paths + 1] = p else whole = false end
+    end
+  end
+  V.newPaths = {}                                                    -- (round 9) a scan sees them all
+  pcall(ensureTold, S, live)
+  V.rowPaths = (whole or V.toldOn()) and paths or nil                -- (a screen with no path name: scanned again next time, round 8 way)
+  return live
+end
+function G.rows(S, scan)
   local made = 0
-  local qs = FindAllOf("quickSettings_C") or {}
+  local qs = G.screens(S, scan)
   -- a different set of settings screens (a new world, the title screen, a solo game: also in the idle step, where no
   -- world event comes) clears the refusals
   local sigT = {}
@@ -364,6 +455,22 @@ function G.rows(S)
     end
   end
   return made
+end
+-- (round 8, second form) is any kept settings screen on screen now? true or false; nil when none is kept (no path names
+-- yet: nothing is scanned here). Memory only: a lookup by path name and the on-screen walk of each kept screen. A kept
+-- screen that is gone counts as not on screen; when the on-screen walk cannot decide, IsVisible decides (as G.busy).
+function G.anyScreenOn(S)
+  if not V.rowPaths then return nil end
+  local on = false
+  for _, p in ipairs(V.rowPaths) do
+    local q; pcall(function() q = StaticFindObject(p) end)
+    if valid(q) then
+      local v = G.onScreen(q)
+      if v == nil then local okV, iv = pcall(function() return q:IsVisible() end); v = okV and iv == true end
+      if v then on = true end
+    end
+  end
+  return on
 end
 -- the save's lord body (host): 1 when the game's walker body is the lady's
 -- (read from the walker's own mesh: the game's getLordVisitModeSkeletalMesh gives a soft pointer Lua cannot read)
@@ -512,12 +619,37 @@ function G.steer(a, tx, ty, tz, sp, yaw, B)
   if d > V.cfg.snap then a:K2_SetActorLocation({ X = tx, Y = ty, Z = tz + 20 }, false, {}, true); return "snap", d end
   local g = 0
   if (sp or 0) > V.cfg.sprintV then g = 2 elseif (sp or 0) > V.cfg.runV or d > 150 then g = 1 end
+  -- (lane 86, round 10) CATCHING UP. Measured (lag10a, three copies at the bench's 15 frames a second): a body sat 40 to
+  -- 56 cm behind the place it is steered to, and never went faster than its walker while more than 40 cm behind (at
+  -- most 115 cm/s): in the walk gait its top speed is the walker's own, so the d / gain term above can add nothing and
+  -- a body that has fallen behind (a corner, a late line) stays behind. Now, while the walker walks, a body more than
+  -- cfg.catchUp cm behind may run (the game's own gait; the speed then follows the scale below, the walker's speed plus
+  -- the distance, and the game's animation follows the speed) until it is within cfg.catchDone cm, then walks again
+  -- (no flip at one distance). cfg.catchDone (30) stays above the 20 cm under which a body gets no input at all, so a
+  -- body that has caught up walks on beside its walker instead of stopping. cfg.catchUp = 0: the old way.
+  -- (second form, after ab10a) GENTLY: while catching up the body goes at most cfg.catchMore cm/s faster than its walker
+  -- (cfg.catchGain cm/s for each cm past cfg.catchDone). ab10a's first form let the run gait's whole speed through (250
+  -- to 340 cm/s): at a friend's 6 to 10 frames a second a body passed its target by 30 to 50 cm in one frame, turned
+  -- back and stood (311 stands while its walker walked, against 67 the old way; of the 214 that could be matched to a
+  -- target line, half were ahead of it). At 20 cm/s a frame of 0.3 s closes 6 cm, under the 10 cm between
+  -- cfg.catchDone and the 20 cm without input. OFF BY DEFAULT (cfg.catchUp 0): in ab10b the gentle form closed the
+  -- friend pairs' gap (47.6 / 44.4 cm against 54.0 / 55.0) but its bodies still stood more often while their walker
+  -- walked (108 against 44 the old way), most of them about 30 cm from the target, where it hands back to the walk.
+  local cu = tonumber(V.cfg.catchUp) or 0
+  if B and (cu <= 0 or g ~= 0 or (sp or 0) <= V.cfg.standV) then B.catching = nil end
+  if g == 0 and cu > 0 and (sp or 0) > V.cfg.standV and (d > cu or (B and B.catching and d > (tonumber(V.cfg.catchDone) or 30))) then
+    g = 1; if B and not B.catching then B.catching = true; B.catches = (B.catches or 0) + 1 end
+  elseif B and B.catching and g == 0 then B.catching = nil end
   if B and B.gait ~= g then B.gait = g; pcall(function() a.DesiredGait = g end) end
   local maxv = V.cfg.walkMax
   pcall(function() maxv = math.max(V.cfg.walkMax, a.CharacterMovement.MaxWalkSpeed) end)
   if d > 20 then
     local scale = math.min(1.0, math.max(0.15, (sp or maxv) / maxv + d / V.cfg.gain))
     if d < 40 and (sp or 0) < 10 then scale = scale * d / 40 end
+    if B and B.catching then
+      local more = math.min(tonumber(V.cfg.catchMore) or 20, (tonumber(V.cfg.catchGain) or 1.0) * (d - (tonumber(V.cfg.catchDone) or 30)))
+      scale = math.min(1.0, math.max(0.15, ((sp or 0) + math.max(0, more)) / maxv))
+    end
     a:AddMovementInput({ X = dx / d, Y = dy / d, Z = 0 }, scale, true)
   elseif (sp or 0) < 10 and yaw then a:K2_SetActorRotation({ Pitch = 0, Yaw = yaw, Roll = 0 }, false) end
   return nil, d
@@ -686,26 +818,76 @@ function G.profileText()
 end
 local MODKEYS = { shift = { "LeftShift", "RightShift" }, ctrl = { "LeftControl", "RightControl" }, alt = { "LeftAlt", "RightAlt" }, cmd = { "LeftCommand", "RightCommand" } }
 local MODWORD = { { "ctrl", "Ctrl" }, { "shift", "Shift" }, { "alt", "Alt" }, { "cmd", "Cmd" } }
+-- (lane 86, round 8) THE PROFILE FILE IS READ ONLY WHEN A BINDING CAN HAVE CHANGED, never on a clock (lane 82's l82off:
+-- this read every 2 s was one of the two calls of the step six copies of three lanes stalled in at the same moment).
+-- A binding changes at a load (onWorld), when the plugin's own answer changes (key, or "a modifier is set": UE4SS reads
+-- the plugin's packed flags as all set when one is), or in a settings screen (our row's key box, a reset): read once
+-- when a kept settings screen leaves the screen (screenWatch below; that catches the modifier alone changed, Ctrl+N to
+-- Shift+N, which the plugin's answer does not show). NO HOOK ON THE PLUGIN (the first form of this fix, b98f62e9, hooked
+-- its capture and preset functions flag-only): this form watches what the game shows, not how the plugin calls its own
+-- functions (in r8b its manager functions never reached a hook: native calls go past UE4SS hooks, so a reset or a
+-- preset could pass unseen), and it registers nothing on the plugin. (A Ctrl chord in the key box taken as Left Ctrl
+-- alone now and then, r8b and r8c, is the game's own with the tests' synthetic keys: it came with this module inert
+-- too, r8c arm B; report.txt, round 8.) THE HOLES: the same
+-- key with another modifier set by none of those ways (an edit of the file while the game runs) is seen at the next load
+-- or settings close; a settings screen open and closed again between two looks (cfg.screenEvery, 0.25 s; a rebind takes
+-- a click, a key and a close) is not seen. Every read is counted (visit_profileReads), every close (visit_screenCloses).
+local function screenWatch(S)
+  local on = (V.game.anyScreenOn or G.anyScreenOn)(S)
+  if on == nil then V.setOn = nil; return end
+  if V.setOn and not on then
+    V.ovNeed = true; V.ovWhy = "a settings screen closed"; V.akT = nil          -- read at this tick's key step
+    stat(S, "visit_screenCloses")
+  end
+  V.setOn = on
+end
+V.screenWatchFn = screenWatch                                      -- (desk test)
+-- the plugin's answer for a mapping group: the key, and whether a modifier is set (any)
+local function asAnswer(M, pc, grp)
+  local ok, k, anyMod = pcall(function()
+    local mp = M:GetPlayerActionMappingStatic(pc, FName(V.ACTION), grp)
+    local key = mp.Key.KeyName:ToString()
+    local am = false
+    pcall(function() am = (mp.bShift or mp.bCtrl or mp.bAlt or mp.bCmd) and true or false end)
+    return key, am
+  end)
+  if ok and type(k) == "string" then return k, anyMod end
+end
+V.asAnswerFn = asAnswer                                            -- (desk test)
 local function actionKey(S, pc)
   if os.clock() - (V.akT or -10) < 2.0 then return end
   V.akT = os.clock()
   local inSettings = V.ensureAction()
   local M = StaticFindObject("/Script/AutoSettingsInput.Default__InputMappingManager")
   if not valid(M) then return end
-  local binds, answered = {}, false
-  local ov
+  local got, answered = {}, false
   for _, grp in ipairs({ 0, 1 }) do
-    local ok, k = pcall(function() return M:GetPlayerActionMappingStatic(pc, FName(V.ACTION), grp).Key.KeyName:ToString() end)
-    if ok and type(k) == "string" then
-      answered = true
-      if k ~= "" and k ~= "None" then
-        if ov == nil then local okP, t = pcall(V.game.profileText or G.profileText); ov = V.parseOverrides(okP and t or nil) end
-        local o = ov[grp]
-        binds[#binds + 1] = { key = k, mods = (o and o.key == k) and { shift = o.shift, ctrl = o.ctrl, alt = o.alt, cmd = o.cmd } or {} }
-      end
-    end
+    local k, am = (V.game.asAnswer or asAnswer)(M, pc, grp)
+    if k then answered = true; got[#got + 1] = { grp = grp, key = k, anyMod = am } end
   end
   if not answered then return end
+  local parts, bound = {}, false
+  for _, g in ipairs(got) do
+    parts[#parts + 1] = g.grp .. "=" .. g.key .. (g.anyMod and "+mod" or "")
+    if g.key ~= "" and g.key ~= "None" then bound = true end
+  end
+  local asig = table.concat(parts, ",")
+  if bound and (V.ovNeed or V.ovCache == nil or asig ~= V.ovSig) then
+    local why = V.ovNeed and (V.ovWhy or "a load") or (V.ovCache == nil and "the first answer" or "the plugin's answer changed")
+    V.ovNeed = false; V.ovWhy = nil; V.ovSig = asig
+    local okP, t = pcall(V.game.profileText or G.profileText)
+    V.ovCache = V.parseOverrides(okP and t or nil)
+    stat(S, "visit_profileReads"); V.ovReads = (V.ovReads or 0) + 1
+    if V.ovReads <= 20 then say("the key settings read from the profile file (%s)", why) end
+  end
+  local ov = V.ovCache or {}
+  local binds = {}
+  for _, g in ipairs(got) do
+    if g.key ~= "" and g.key ~= "None" then
+      local o = ov[g.grp]
+      binds[#binds + 1] = { key = g.key, mods = (o and o.key == g.key) and { shift = o.shift, ctrl = o.ctrl, alt = o.alt, cmd = o.cmd } or {} }
+    end
+  end
   local fromCfg = false
   if #binds == 0 and not inSettings then binds = { { key = V.key, mods = {} } }; fromCfg = true end      -- not our action's None: the coop.cfg key stays
   V.keyFromCfg = fromCfg
@@ -900,11 +1082,17 @@ function V.hostEntries(all, t, known)
   return out
 end
 local function hostLines(S, t)
+  -- (round 10) THE RELAY'S GAP COUNTS FROM THE LAST LINE SENT (cfg.relayOnSend; false: the old way, from the last
+  -- look), so a window that opened with nothing new does not hold a friend's next place back for a whole window: the
+  -- case of a host that does not walk while friends walk (not measured). A walking host marks its own place new every
+  -- cfg.moveEvery * 0.9 s, the window's own gap, so then nothing changes: in ab10a and ab10b (all three walking) a
+  -- friend's place reached the other friend 85 to 127 ms after it reached the host with the old way and with this one
+  -- alike (tools/ab_relay.py). Still at most one line in cfg.hostEvery * 0.9 s (the 8 walkers' bound).
   if t - V.hT >= V.cfg.hostEvery * 0.9 then
-    V.hT = t
+    if V.cfg.relayOnSend == false then V.hT = t end
     local dirty = false
     for _, W in pairs(V.W) do if W.dirty then dirty = true; break end end
-    if dirty and t - V.fT < V.cfg.fullEvery then local e = V.hostEntries(false, t); if #e > 0 then send("VH " .. table.concat(e, " ")) end end
+    if dirty and t - V.fT < V.cfg.fullEvery then local e = V.hostEntries(false, t); if #e > 0 then send("VH " .. table.concat(e, " ")); V.hT = t end end
   end
   -- the full list every second while anybody walks (and 5 s after the last one stopped); with nobody walking only
   -- every cfg.idleFullEvery s, for the looks (lane 86, l86m0: nobody walking should cost the session next to nothing)
@@ -946,26 +1134,46 @@ local function ownWalker(S, t, gd)
   end
 end
 
+-- (round 8) A STEP OF THIS TICK OVER cfg.slowStep s SAYS WHICH (at most one line in 10 s; every one counted:
+-- visit_slowSteps), so a frame this module holds names its part
+local function slowStep(S, name, c)
+  local ms = (os.clock() - c) * 1000
+  if ms < (V.cfg.slowStep or 0.1) * 1000 then return end
+  stat(S, "visit_slowSteps")
+  if os.clock() - (V.slowSaidT or -1e9) >= 10.0 then V.slowSaidT = os.clock(); say("a slow step of this module: %s took %.0f ms", name, ms) end
+end
+V.slowStepFn = slowStep                                            -- (desk test)
 local function tick(S, clock)
   if not V.wanted then return end
   if not (S.on and valid(S.p1)) then return end
   local c0 = os.clock()
   local t = A.now()
   local gd = V.game.dilation(S)
+  -- (round 8, second form) a kept settings screen leaving the screen: the key setting is read in the key step below
+  if V.cfg.gameKeys and c0 - (V.scrT or -1e9) >= (V.cfg.screenEvery or 0.25) then V.scrT = c0; pcall(screenWatch, S) end
   if keyPressed(S) then
     local inText, box = typing()
     if inText then stat(S, "visit_keyInText"); pcall(sayInText, S, box)
     else local ok, r = pcall(V.toggle, "key"); say("key %s: %s", tostring(V.keyFrom or V.key), tostring(ok and r or ("error " .. tostring(r)))) end
   end
+  slowStep(S, "the key (the plugin's answer every 2 s, a settings screen's close, a press)", c0)
   -- (step 8) our row in every live settings screen, looked after every cfg.rowEvery s, and every 0.25 s for 3 s after
   -- the pause menu opened (its screens are made then, partly after a load of their classes: the row is in before a
   -- player can reach its Controls tab)
   local Fo = rawget(C, "focus"); local lo = Fo and type(Fo.last) == "table" and Fo.last.openMenu
-  if lo and lo ~= V.rowOpenSeen then V.rowOpenSeen = lo; V.rowBurst = os.clock() + 3.0 end
-  local every = (V.rowBurst and os.clock() < V.rowBurst) and 0.25 or V.cfg.rowEvery
-  if V.cfg.row and V.game.rows and os.clock() - (V.rowT or -1e9) >= every then V.rowT = os.clock(); pcall(V.game.rows, S) end
+  if lo and lo ~= V.rowOpenSeen then V.rowOpenSeen = lo; V.rowBurst = os.clock() + 3.0; V.menuNetT = os.clock() + (V.cfg.menuNet or 2.0) end
+  local burst = V.rowBurst and os.clock() < V.rowBurst
+  local every = burst and 0.25 or V.cfg.rowEvery
+  local c1 = os.clock()
+  local scan = burst                                             -- (round 8) a scan only in the burst; (round 9) none when told
+  if V.menuNetT and c1 >= V.menuNetT then V.menuNetT = nil; if V.toldOn() and not (V.game.menuKept or G.menuKept)() then scan = "force"; V.rowT = nil; stat(S, "visit_netScans") end end
+  if V.cfg.row and V.game.rows and c1 - (V.rowT or -1e9) >= every then V.rowT = c1; pcall(V.game.rows, S, scan) end
+  slowStep(S, "the rows in the settings screens", c1)
+  local c2 = os.clock()
   ownWalker(S, t, gd)
+  slowStep(S, "this copy's walker", c2)
   if S.role == "host" then
+    local c3 = os.clock()
     for who, W in pairs(V.W) do
       if who ~= "host" and W.on and t - (W.t or t) > V.cfg.silence then W.on = false; W.dirty = true; say("walker of %s silent 10 s: removed", who) end
     end
@@ -973,8 +1181,11 @@ local function tick(S, clock)
       if who ~= "host" then if W.on then V.feed(who, W.look, W.t, W.x, W.y, W.z, W.yaw, W.v) elseif V.B[who] then V.drop(who, "off") end end
     end
     hostLines(S, t)
+    slowStep(S, "the host's walker lines", c3)
   end
+  local c4 = os.clock()
   drawBodies(S, t, gd)
+  slowStep(S, "the bodies", c4)
   local ms = (os.clock() - c0) * 1000
   if next(V.B) or V.me.was then local K = V.cost; K.n = K.n + 1; K.ms = K.ms + ms; if ms > K.max then K.max = ms end end
 end
@@ -1021,6 +1232,9 @@ local function onWorld(S)
   V.hostLook = nil
   if S and S.role == "host" then for who, W in pairs(V.W) do if W.on and who == "host" then W.on = false; W.dirty = true end end end
   V.rowFails = {}; V.rowsAdded = 0; V.rowT = nil                -- new screens come with the new world: look again at once
+  if not V.toldOn() then V.rowPaths = nil end                  -- (round 8) and find them by a scan, once; (round 9) told
+  V.ovNeed = true; V.ovWhy = "a world load"                     -- (round 8) a load can bring another profile: read it once
+  V.setOn = nil                                                -- (round 8) the screens' last state went with the old world
 end
 
 function V.status()
@@ -1048,13 +1262,24 @@ end
 -- and our row are put in the same way, so the row is in every Controls screen the game shows.
 local function idle(S, clock)
   if not (V.wanted and V.cfg.row and V.game.rows) then return end
-  if os.clock() - (V.rowT or -1e9) < V.cfg.rowEvery then return end
+  -- (round 8) the same as the tick: a scan in the 3 s after the pause menu opened (a solo game's), when a kept screen
+  -- is gone (the title screen's go with its world), and at most every cfg.rowScanIdle s (a screen the title screen
+  -- makes later); between those the kept screens by their path names
+  local Fo = rawget(C, "focus"); local lo = Fo and type(Fo.last) == "table" and Fo.last.openMenu
+  if lo and lo ~= V.rowOpenSeen then V.rowOpenSeen = lo; V.rowBurst = os.clock() + 3.0; V.menuNetT = os.clock() + (V.cfg.menuNet or 2.0) end
+  local burst = V.rowBurst and os.clock() < V.rowBurst
+  local net = false
+  if V.menuNetT and os.clock() >= V.menuNetT then V.menuNetT = nil; if V.toldOn() and not (V.game.menuKept or G.menuKept)() then net = true; V.rowT = nil; stat(S, "visit_netScans") end end
+  if os.clock() - (V.rowT or -1e9) < (burst and 0.25 or V.cfg.rowEvery) then return end
   V.rowT = os.clock()
+  local scan = burst or os.clock() - (V.rowScanT or -1e9) >= (V.cfg.rowScanIdle or 60.0)   -- (round 9) ignored when told
+  if net then scan = "force" end
+  if scan then V.rowScanT = os.clock() end
   pcall(V.ensureAction)
-  pcall(V.game.rows, S)
+  pcall(V.game.rows, S, scan)
 end
 if V.wanted then C.register("visit", { tick = tick, onMessage = onMessage, onWorld = onWorld, idle = idle }) end
-V.tickFn, V.msgFn, V.worldFn = tick, onMessage, onWorld        -- (desk test)
+V.tickFn, V.msgFn, V.worldFn, V.idleFn = tick, onMessage, onWorld, idle   -- (desk test)
 V.realGame = G                                                 -- (desk test: the game side's own checks, onScreen and busy)
 V.keyFn = keyPressed                                           -- (desk test: the key read back from the game's key system)
 return "coop visit module loaded (" .. (V.wanted and ("on, key " .. V.key) or "off: coop.cfg has visit = off") .. ")"

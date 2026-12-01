@@ -235,15 +235,175 @@ print("13: (the sender's side, l88B6) the game's build event came before the bui
 do
   local K = build("friend", "friend1"); helper2(K)
   local D = K.T.defs.BUILD
-  local rec = { k = "BUILD", late = true, bt = 18, x = 96154, y = -84178, n0 = 0, t = K.T.vt or 0 }
+  local rec = { k = "BUILD", late = true, bt = 18, x = 96154, y = -84178, before = {}, t = K.T.vt or 0 }
   local r1 = D.ready(K.S, rec)
   check(r1 == "wait", "no building yet: wait (" .. tostring(r1) .. ")")
   K.S.eng.buildingArr[1] = obj2(18, 96154, -84178)
   local r2 = D.ready(K.S, rec)
   check(type(r2) == "string" and r2:find("^18,96154") ~= nil and K.S.stats.t_buildLate == 1, "the building came: its line (" .. tostring(r2) .. ")")
-  local rec2 = { k = "BUILD", late = true, bt = 18, x = 50000, y = 50000, n0 = 1, t = (K.T.vt or 0) - 2.0 }
+  local rec2 = { k = "BUILD", late = true, bt = 18, x = 50000, y = 50000, before = {}, t = (K.T.vt or 0) - 7.0 }
   local r3, why = D.ready(K.S, rec2)
   check(r3 == nil and tostring(why):find("none came", 1, true) ~= nil, "none came within the wait: not sent, said so")
+end
+print("14: (round 14) a late build while another building leaves the list: still found (by address, not by index)")
+do
+  local K = build("friend", "friend1"); helper2(K)
+  local D = K.T.defs.BUILD
+  local p1, p2 = obj2(88, 1000, 1000), obj2(88, 2000, 2000)
+  K.S.eng.buildingArr = { p1, p2 }
+  local rec = { k = "BUILD", late = true, bt = 18, x = 96154, y = -84178, before = { [p1:GetAddress()] = true, [p2:GetAddress()] = true }, t = K.T.vt or 0 }
+  K.S.eng.buildingArr = { p1, obj2(18, 96154, -84178) }                 -- p2 left, the new one took its place
+  local r = D.ready(K.S, rec)
+  check(type(r) == "string" and r:find("^18,96154") ~= nil, "found although the list's length did not grow (" .. tostring(r) .. ")")
+end
+print("15: (round 14) a MOVE whose event came before its copy: the copy found (never the old building), sent")
+do
+  local K = build("friend", "friend1"); helper2(K)
+  local D = K.T.defs.MOVE
+  local old = obj2(18, 96154, -84178)
+  K.S.eng.buildingArr = { old }
+  local rec = { k = "MOVE", late = true, bt = 18, x = 96154 + 300, y = -84178, before = { [old:GetAddress()] = true }, oldA = old:GetAddress(),
+                old = { t = 18, x = 96154, y = -84178, z = 0, yaw = 0 }, t = K.T.vt or 0 }
+  local r1 = D.ready(K.S, rec)
+  check(r1 == "wait", "the old building 3 m off is not taken for the copy: wait (" .. tostring(r1) .. ")")
+  K.S.eng.buildingArr = { obj2(18, 96154 + 300, -84178) }
+  local r2 = D.ready(K.S, rec)
+  check(type(r2) == "string" and r2:find("^18,96154,%-84178,0 18,96454") ~= nil and K.S.stats.t_moveLate == 1, "the copy came: the move's line, old then new (" .. tostring(r2) .. ")")
+end
+print("16: (round 14) cfg.forceLate: the look must find the building the game's event named")
+do
+  local K = build("friend", "friend1"); helper2(K)
+  local D = K.T.defs.BUILD
+  local nb = obj2(18, 96154, -84178)
+  K.S.eng.buildingArr = { nb }
+  local rec = { k = "BUILD", late = true, bt = 18, x = 96154, y = -84178, before = {}, expect = nb:GetAddress(), t = K.T.vt or 0 }
+  D.ready(K.S, rec)
+  check(K.S.stats.t_lateSame == 1 and not K.S.stats.t_lateMismatch, "the same building (t_lateSame)")
+end
+print("17: (round 16) cfg.forceLateDelay: the event's own building hidden 4.5 s: the 6 s look catches it")
+do
+  local K = build("friend", "friend1"); helper2(K)
+  local D = K.T.defs.BUILD
+  local nb = obj2(18, 96154, -84178)
+  K.S.eng.buildingArr = { nb }
+  local t0 = K.T.vt or 0
+  local rec = { k = "BUILD", late = true, bt = 18, x = 96154, y = -84178, before = {}, expect = nb:GetAddress(), hideUntil = t0 + 4.5, t = t0 }
+  local r1 = D.ready(K.S, rec)
+  K.ticks(4.6)
+  local r2 = D.ready(K.S, rec)
+  check(r1 == "wait" and type(r2) == "string" and K.S.stats.t_lateAfter1s5 == 1 and K.S.stats.t_lateSame == 1, "hidden: wait; after 4.5 s found, counted late (" .. tostring(r1) .. ", " .. tostring(r2) .. ")")
+end
+-- ---------------------------------------------------------------- round 18: an address is not a name (lane 83's l83r36a)
+local function objAt(t, x, y, a, nm)        -- a building at a GIVEN address (the engine reuses freed memory) with its name
+  local o = obj2(t, x, y)
+  o.GetAddress = function() return a end
+  o.GetFName = function() return { ToString = function() return nm end } end
+  o.Data = { bType = t }
+  return o
+end
+print("18: a late build whose building took the address of a pile that left: found (the name differs), sent")
+do
+  local K = build("friend", "friend1"); helper2(K)
+  local D = K.T.defs.BUILD
+  local pile = objAt(88, 95000, 77600, 0xBEEF0, "Pile_C_41")
+  K.S.eng.buildingArr = { pile }
+  local rec = { k = "BUILD", late = true, bt = 89, x = 103454, y = -90378, before = K.T.marksOf(K.S.eng.buildingArr), t = K.T.vt or 0 }
+  check(rec.before[0xBEEF0] == "Pile_C_41", "the mark is the pile's name (" .. tostring(rec.before[0xBEEF0]) .. ")")
+  K.S.eng.buildingArr = { objAt(89, 103454, -90378, 0xBEEF0, "Lodge_C_7") }   -- the pile went, the lodge took its memory
+  local r = D.ready(K.S, rec)
+  check(type(r) == "string" and r:find("^89,103454") ~= nil and K.S.stats.t_lateReused == 1, "found and sent, counted as a reused address (" .. tostring(r) .. ")")
+end
+print("19: the same address with the same name is the old building: not taken (as before)")
+do
+  local K = build("friend", "friend1"); helper2(K)
+  local D = K.T.defs.BUILD
+  local old = objAt(89, 103454, -90378, 0xBEEF0, "Lodge_C_6")
+  K.S.eng.buildingArr = { old }
+  local rec = { k = "BUILD", late = true, bt = 89, x = 103454, y = -90378, before = K.T.marksOf(K.S.eng.buildingArr), t = K.T.vt or 0 }
+  check(D.ready(K.S, rec) == "wait", "the old lodge is not taken for the new one: wait")
+  old.GetFName = function() error("no name") end           -- (the name unreadable now: the old one, as before)
+  check(D.ready(K.S, rec) == "wait", "a name that cannot be read now: still the old one")
+end
+print("20: the hook: hitBuilding is the new building but valid() says no (the kept-handle guard at a reused address): its own address is never taken as old")
+do
+  local K = build("host", "host"); helper2(K)
+  local lord = K.S.p1
+  local lodge = objAt(89, 103454, -90378, 0xBEEF0, "Lodge_C_7")
+  lodge.dead = true                                         -- valid() false at the event (the guard), in the list already
+  K.S.eng.buildingArr = { objAt(18, 1000, 1000, 0xC0000, "House_C_1"), lodge }
+  lord.inPlanningMode = false; lord.hitBuilding = lodge; lord.placeBuilding = 89; lord.movedBuilding = nil
+  lord.bbox = { RelativeLocation = { X = 103454, Y = -90378, Z = 0 }, RelativeRotation = { Yaw = 0 } }
+  K.T.onHook("/Game/CPP_BP/MyPawnCPP_BP3.MyPawnCPP_BP3_C:playBuildEffects", { get = function() return lord end }, { get = function() return { X = 103454, Y = -90378, Z = 0 } end })
+  K.tick(0.05)
+  check(not has(K, " BUILD 89,"), "not sent while valid() says no")
+  lodge.dead = nil                                          -- the guard's entry taken out (the address is in the list again)
+  K.ticks(0.5)
+  check(has(K, " BUILD 89,103454"), "sent once valid() answers (sent: " .. tostring(K.last()) .. ")")
+  check((K.S.stats.t_lateOwnAddr or 0) == 1, "counted: the event's own address kept out of the set")
+end
+print("20b: the same with cfg.addrOnly (the control: the rule before round 18): never sent, 'none came' (l83r36a)")
+do
+  local K = build("host", "host"); helper2(K)
+  K.T.cfg.addrOnly = true
+  local lord = K.S.p1
+  local lodge = objAt(89, 103454, -90378, 0xBEEF0, "Lodge_C_7")
+  lodge.dead = true
+  K.S.eng.buildingArr = { lodge }
+  lord.inPlanningMode = false; lord.hitBuilding = lodge; lord.placeBuilding = 89; lord.movedBuilding = nil
+  lord.bbox = { RelativeLocation = { X = 103454, Y = -90378, Z = 0 }, RelativeRotation = { Yaw = 0 } }
+  K.T.onHook("/Game/CPP_BP/MyPawnCPP_BP3.MyPawnCPP_BP3_C:playBuildEffects", { get = function() return lord end }, { get = function() return { X = 103454, Y = -90378, Z = 0 } end })
+  K.tick(0.05); lodge.dead = nil; K.ticks(7)
+  check(not has(K, " BUILD 89,"), "the control: not sent (the fault reproduced)")
+end
+print("21: a road whose new road took a removed road's address: found")
+do
+  local K = build("friend", "friend1"); helper2(K)
+  local D = K.T.defs.ROAD
+  local pts = { { X = 0, Y = 0, Z = 0 }, { X = 1000, Y = 0, Z = 0 } }
+  local oldR = robj(pts); local a = oldR:GetAddress()
+  K.S.eng.roads = { oldR }
+  local rec = { k = "ROAD", before = K.T.marksOf(K.S.eng.roads), t = K.T.vt or 0 }
+  check(D.ready(K.S, rec) == "wait", "the old road alone: wait")
+  local nr = robj({ { X = 5000, Y = 0, Z = 0 }, { X = 7000, Y = 0, Z = 0 } }); nr.GetAddress = function() return a end
+  nr.GetFName = function() return { ToString = function() return "Road_new" end } end
+  K.S.eng.roads = { nr }
+  local r = D.ready(K.S, rec)
+  check(type(r) == "table" and #r == 1, "the new road at the old address is sent (" .. tostring(type(r) == "table" and r[1] or r) .. ")")
+end
+print("22: a demolish of a new building at a just-removed building's address is not 'already gone'")
+do
+  local K = build("host", "host"); helper2(K)
+  local old = objAt(18, 96154, -84178, 0xD0000, "Old_C_1")
+  K.T.demNote(old)
+  check(K.T.demRecent(old, 5) == true, "the same object: just removed")
+  local nb = objAt(18, 96154, -84178, 0xD0000, "New_C_2")
+  check(K.T.demRecent(nb, 5) == false, "another object at that address: not just removed")
+  K.T.recentDem[0xD0000] = os.clock()                       -- (the older number form, as lane 81's test writes it)
+  check(K.T.demRecent(nb, 5) == true, "the number form: by address, as before")
+end
+print("23: an echo of a replay's value is not another object's (same address, other name)")
+do
+  local K = build("host", "host"); helper2(K)
+  local o1 = objAt(18, 1, 1, 0xE0000, "A_C_1"); local o2 = objAt(18, 1, 1, 0xE0000, "B_C_2")
+  local d = K.T.defs.MAINT
+  K.T.api.touch(o1, d, "7")                                -- a replay set o1's value 7
+  check(K.T.isEcho("MAINT", 0xE0000, "7", o1) == true, "the same object, the same value: its echo")
+  K.T.api.touch(o1, d, "7")
+  check(K.T.isEcho("MAINT", 0xE0000, "7", o2) == false, "another object at the address, the same value: the player's own, sent")
+  K.T.api.touch(o1, d, "7")
+  check(K.T.isEcho("MAINT", 0xE0000, "7") == true, "no object given: by address, as before")
+end
+print("24: a field committed while a building left the list in the same moment (the new one below n0): found by the marks")
+do
+  local K = build("friend", "friend1"); helper2(K)
+  local p1, p2 = obj2(88, 1000, 1000), obj2(88, 2000, 2000)
+  K.S.eng.buildingArr = { p1, p2 }
+  local n0 = #K.S.eng.buildingArr; local m0 = K.T.marksOf(K.S.eng.buildingArr)
+  local f = obj2(5, 50000, 50000)
+  K.S.eng.buildingArr = { p1, f }                          -- p2 left, the field is entry 2 (not after n0 = 2)
+  local findNew = K.T.place.findNew
+  check(findNew(K.S, 5, 50000, 50000, n0) == nil, "by position alone it is missed (the old rule)")
+  check(findNew(K.S, 5, 50000, 50000, n0, m0) == f and K.S.stats.t_newBelowN0 == 1, "with the marks it is found")
 end
 print(string.format("RESULT %d passed, %d failed", pass, fail))
 if fail > 0 then error("FAIL") end

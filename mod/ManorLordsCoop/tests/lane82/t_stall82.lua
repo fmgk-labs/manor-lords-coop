@@ -318,6 +318,35 @@ do
   h1()
   check(#mkP.freeStallTransforms == 0 and (P.stats.stallHoldStale or 0) >= 1, "world 2 now: the old hold dropped untouched, counted")
   mkP.freeStallTransforms = tlist({ tr(93140, -76030) }); Coop.s.loads = nil; S.loads = nil
+  -- (int29 item 2) a PASSIVE hold (the reassign's) gives way to any other hold or rule call in its region
+  local passiveBack; local yields = 0
+  P.onPassiveRelease = function() yields = yields + 1; local f = passiveBack; passiveBack = nil; if f then f() end end
+  passiveBack = P.stallHold(S, wpH, {}, true)
+  check(passiveBack ~= nil and #mkP.freeStallTransforms == 0 and P.passiveRa ~= nil, "the passive hold holds (free 0)")
+  local other = P.stallHold(S, wpH, {})
+  check(yields == 1 and other ~= nil and P.passiveRa == nil and #mkP.freeStallTransforms == 0, "another hold in its region: the passive one gave way first, the other holds itself")
+  other()
+  check(#mkP.freeStallTransforms == 1, "the other hold put back: free 1")
+  passiveBack = P.stallHold(S, wpH, {}, true)
+  check(P.regionHeld(S, wpH) == false and yields == 2 and #mkP.freeStallTransforms == 1, "the rule's call asks: the passive hold gives way, the region is not held")
+  P.onPassiveRelease = nil
+  if passiveBack then passiveBack(); passiveBack = nil end
+  -- (int2 item 3) the hold that the passive one gave way to takes it again in its own put-back (no 0.5 s gap)
+  local retakes = 0
+  P.onPassiveRelease = function() local f = passiveBack; passiveBack = nil; if f then f() end end
+  P.onPassiveRetake = function() retakes = retakes + 1; passiveBack = P.stallHold(S, wpH, {}, true) end
+  passiveBack = P.stallHold(S, wpH, {}, true)
+  local o2 = P.stallHold(S, wpH, {})
+  check(retakes == 0 and passiveBack == nil, "while the other hold holds: the passive one is put back")
+  o2()
+  check(retakes == 1 and passiveBack ~= nil and P.passiveRa ~= nil and #mkP.freeStallTransforms == 0, "the other hold's put-back: the passive hold taken again at once (free 0)")
+  P.onPassiveRetake = nil; P.onPassiveRelease = nil; passiveBack(); passiveBack = nil
+  -- (int29) a place that came into the list during a hold is kept by the put-back
+  local nFree = #mkP.freeStallTransforms
+  local hb = P.stallHold(S, wpH, {}, true)
+  mkP.freeStallTransforms[1] = tr(95000, -77000)                     -- the game added a place meanwhile
+  hb()
+  check(#mkP.freeStallTransforms == nFree + 1 and (P.stats.stallHoldNewPlace or 0) >= 1, "a place added during the hold is kept by the put-back (" .. #mkP.freeStallTransforms .. ")")
   Coop.api.btype = btype0
 end
 print(string.format("RESULT: %d passed, %d failed", pass, fail))

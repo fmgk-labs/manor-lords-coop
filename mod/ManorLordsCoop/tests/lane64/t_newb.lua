@@ -235,5 +235,21 @@ local p16 = piece16.buildPriority
 T = T + 0.02; friendTick(S, T)
 check(p16 == 4 and piece16.buildPriority == 1, "Coop.facts.on.tailAgain = false: as before, the piece waits for the next tick (4, then " .. tostring(piece16.buildPriority) .. ")")
 F.on.tailAgain = nil
+-- (lane 88, round 18; l83r36a's class: an address is not a name) the host: a rival's site freed and a new one put into
+-- its memory: the new building is a new entry under its own name, not the old entry's line
+setup("host")
+local s1 = newOne(91, 92490, 74030, rival, 2); s1.GetFName = function() return { ToString = function() return "SMBuildingMaster_100" end } end
+CH = { [s1.GetAddress()] = true }; T = T + 0.02; hostFast(S, T)
+check(F.idx.map["91@9249,7403"] ~= nil and F.idx.map["91@9249,7403"].nm == "SMBuildingMaster_100", "reuse: the first site is in the list with its engine name")
+local a1 = s1.GetAddress()
+local s2 = building(93, 95000, 71000, rival, true, 3); s2.GetAddress = function() return a1 end
+s2.GetFName = function() return { ToString = function() return "SMBuildingMaster_99" end } end
+for i = #arr, 1, -1 do if arr[i] == s1 then table.remove(arr, i) end end
+arr[#arr + 1] = s2; recs[a1] = { a = a1, b = s2 }
+s1.GetFName = s2.GetFName; s1.type = 93; s1.x = 95000; s1.y = 71000          -- (the old handle now reads the new object)
+CH = { [a1] = true }; sent = {}; T = T + 0.02; hostFast(S, T)
+check(F.idx.map["93@9500,7100"] ~= nil and (F.stats.reusedAddr or 0) == 1 and all():find("93@9500,7100!|", 1, true) ~= nil,
+  "reuse: the new building at the old address is a new entry, sent whole under its own name (" .. all() .. ")")
+check(not all():find("91@9249,7403|", 1, true), "reuse: nothing sent under the old site's name")
 print(string.format("RESULT: %d passed, %d failed", pass, fail))
 return fail == 0

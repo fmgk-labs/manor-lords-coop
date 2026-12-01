@@ -75,7 +75,8 @@ enum { S_TSR = 0, S_REFORM, S_P1, S_P2, S_P3A, S_P3B, S_NF1, S_NF2, S_JG /* lane
        S_MKTADD /* lane 83 (MKTHOLD) */, S_MKTDRIFT /* lane 83 */,
        S_FELLTREE /* lane 88, round 8 (FELL NOW) */, S_FORESTEDGE, S_FALLSITE /* lane 88 */,
        S_TAKEANY /* lane 88, round 9 (AMT) */, S_REGROW10, S_REGROWDAY, S_STORCACHE /* lane 88 */,
-       S_TLADD /* lane 83 (TLHOLD) */, S_UNEQALL /* lane 88, round 13 (KEEPCART) */, S_CONVPART, S_FOLLOWOX, S_FOLLOWGD, S_RETPART, S_DLL_COUNT };
+       S_TLADD /* lane 83 (TLHOLD) */, S_UNEQALL /* lane 88, round 13 (KEEPCART) */, S_CONVPART, S_FOLLOWOX, S_FOLLOWGD, S_RETPART,
+       S_WORKHIT /* lane 87, round 4 (WORKHIT, a count) */, S_WHRECOUNT /* lane 87 */, S_UNEQUIP /* lane 88, round 16 (UNEQSEEN) */, S_RETCART /* lane 88, round 16 (RETKEEP) */, S_OXRETCART, S_FAMRETCART /* lane 88, round 18 (RETKEEP SKIP2, 0.9.32) */, S_JOINSQ /* lane 82, task 82g (JOINSEEN, 0.9.34) */, S_DLL_COUNT };
 #define HOLD_GATES 10                   /* lane 31: S_HAPPR .. S_HPREM and S_HPRMALL are hooked at their entry; S_HWMON is a store site; lane 36: S_HEMIG */
 #define TOTALS_SITES 6
 #define S_PATCH_LAST S_NB      /* the patch sites are S_P1..S_PATCH_LAST */
@@ -763,6 +764,40 @@ static const sig_def SIGS[] = {
     { "RETINUE_PARTNER", "a retinue member's conversation partner's unequipAllTools call in 4e148b0 (KEEPCART's self-start site)",
       "49 8B CE E8 ?? ?? ?? ?? F2 0F 10 46 10 48 8D 55 B0 0F 10 16 88 9D A8 00 00 00",
       K_SITE, 3, 0, {0}, {0}, S_UNEQALL, 0x4e14f9f, 1 },
+    /* ---- lane 87, round 4 (WORKHIT, a count only; design_goodshash.txt): WORKHIT = goods made at a work hit (4db43c0,
+     * rcx = the unit; its building at the unit's +98h; for a work of type D8h it takes the work's goods out of the
+     * goods places near the worker, 4db5295 to 4db53cc), hooked by WORKHIT ON; WHRECOUNT = its own recountStorage call
+     * (4db552e), where the count reads the places again. Both: exactly one hit in this build. */
+    { "WORKHIT", "goods made at a work hit (entry; hooked by WORKHIT ON, a count only)",
+      "48 8B C4 44 88 48 20 4C 89 40 18 48 89 50 10 48 89 48 08 55 53 56 57 41 55 41 57 48 8D A8 28 FE FF FF 48 81 EC A8 02 00 00 48 8D 99 98 08 00 00",
+      K_ENTRY, -1, 0, {0}, {0}, -1, 0x4db43c0, 1 },
+    { "WHRECOUNT", "the work hit's own recountStorage call (WORKHIT reads the places again there)",
+      "F2 0F 11 4C 24 50 E8 ?? ?? ?? ?? B2 01 49 8B CD E8 ?? ?? ?? ?? 48 8B 03 48 8B CB FF 50 10",
+      K_SITE, 6, 0, {0}, {0}, S_RECOUNT, 0x4db5528, 1 },
+    /* ---- lane 88, round 16 (UNEQSEEN): SMUnit::unequip (4e26b30, rcx = the unit, dl = the slot), hooked count-only */
+    { "UNEQUIP", "SMUnit::unequip (entry; hooked count-only by UNEQSEEN ON)",
+      "40 55 53 57 41 57 48 8D AC 24 D8 FE FF FF 48 81 EC 28 02 00 00 48 8B 05 ?? ?? ?? ?? 48 33 C4 48 89 45 60 48 83 B9 18 03 00 00 00 48 8B F9 44 0F B6 FA",
+      K_ENTRY, -1, 0, {0}, {0}, -1, 0x4e26b30, 1 },
+    /* ---- lane 88, round 16 (RETKEEP): SMUnit::newTask_returnCart (4e15910, rcx = the unit; hooked by RETKEEP ON) and
+     * the ox's own new-task routine's call of it (4de15d5, in 4de0230: the friend's ox's in-place timber-cart drop) */
+    { "RETCART", "SMUnit::newTask_returnCart (entry; hooked by RETKEEP ON)",
+      "48 89 7C 24 10 55 48 8D 6C 24 A0 48 81 EC 60 01 00 00 48 8B F9 48 8D 15 ?? ?? ?? ?? 48 8D 4C 24 20 E8 ?? ?? ?? ?? 48 8B 4C 24 20 48 85 C9 74 05 E8 ?? ?? ?? ?? 48 83 BF C0 0C 00 00 00 0F 84",
+      K_ENTRY, -1, 0, {0}, {0}, -1, 0x4e15910, 1 },
+    { "OXRETCART", "the ox's own newTask_returnCart call (RETKEEP's skip site)",
+      "BA 6D 00 00 00 48 8B CE E8 ?? ?? ?? ?? 84 C0 75 11 BA 59 01 00 00 48 8B CE E8 ?? ?? ?? ?? 84 C0 74 35 48 8D 15 ?? ?? ?? ?? 48 8D 4C 24 60 E8 ?? ?? ?? ?? 48 8B 4C 24 60 48 85 C9 74 05 E8 ?? ?? ?? ?? 48 8B CE E8 ?? ?? ?? ?? 83 BE A0 08 00 00 00 0F 8F",
+      K_SITE, 69, 0, {0}, {0}, S_RETCART, 0x4de1590, 1 },
+    /* ---- lane 88, round 18 (0.9.32, RETKEEP SKIP2; lane 64's design_assignkeep.txt): Region::assignFamily's call of
+     * newTask_returnCart for a member holding the hand cart (isEquipped(unit, 218); dropsTo +CC0h not the building):
+     * mov edx,0DAh; mov rcx,rsi; call isEquipped; test al,al; je; cmp [rsi+CC0h],r15; je; mov rcx,rsi; call (4c5b372) */
+    { "FAMRETCART", "Region::assignFamily's newTask_returnCart call (RETKEEP SKIP2's site)",
+      "83 BE A0 08 00 00 00 75 22 BA DA 00 00 00 48 8B CE E8 ?? ?? ?? ?? 84 C0 74 11 4C 39 BE C0 0C 00 00 74 08 48 8B CE E8 ?? ?? ?? ??",
+      K_SITE, 38, 0, {0}, {0}, S_RETCART, 0x4c5b34c, 1 },
+    /* ---- lane 82, task 82g (JOINSEEN, 0.9.34): SMUnit::turnToSoldierJoinSquad (4e26820, rcx = the unit, edx = the squad
+     * id), hooked count-only; its two direct calls are the kit path's (4df90b7, in equipMilitaryEquipment) and the
+     * reflected thunk's (4afd67e). Its first 78 bytes: exactly one hit in this build (so are its first 22). */
+    { "JOINSQ", "SMUnit::turnToSoldierJoinSquad (entry; hooked count-only by JOINSEEN ON)",
+      "48 89 5C 24 18 57 48 83 EC 30 8B DA 48 8B F9 48 8D 15 ?? ?? ?? ?? 48 8D 4C 24 20 E8 ?? ?? ?? ?? 48 8B 4C 24 20 48 85 C9 74 05 E8 ?? ?? ?? ?? 48 8B 8F 28 03 00 00 48 85 C9 74 08 48 8B D7 E8 ?? ?? ?? ?? 48 8B 8F 18 03 00 00 48 8B D7 E8",
+      K_ENTRY, -1, 0, {0}, {0}, -1, 0x4e26820, 1 },
 
     /* ---- below: only checked by the offline tool (sigs5.txt lists them; the DLL does not use them) ---- */
     { "ALT-A", "arrows pass avoidKilling=1 (updateProj)",

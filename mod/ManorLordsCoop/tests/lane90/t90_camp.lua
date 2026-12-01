@@ -42,6 +42,13 @@ local function world(o)
     if o.unreadable then setmetatable(bandit, nil); bandit.commandedSquads = list end
     for _ = 1, (o.squads or 1) do nextH = nextH + 1; squads[nextH] = { unitArr = {}, WeightedCenter = { X = 0, Y = 0 } }; bandit.commandedSquads[#bandit.commandedSquads + 1] = { Value = nextH } end
     if o.tie then S.l2h[nextH] = 77 end
+    -- (lane 83, round 17) the try's camp, held by its new squad, not yet in the building list (l83r22a, run 35p)
+    if o.campHeld then
+      local at = { X = 5000, Y = 6000, Z = 0 }
+      local camp = obj({ type = 100, ownerPawn = bandit, GetType = function(c) return c.type end, K2_GetActorLocation = function() return at end,
+                         K2_SetActorLocation = function(c, p) at = { X = p.X, Y = p.Y, Z = p.Z } end })
+      squads[nextH].camp = camp; HELD = camp
+    end
     if o.camp then
       local camp = obj({ type = 100, ownerPawn = bandit, GetType = function(c) return c.type end, K2_GetActorLocation = function() return { X = 1000, Y = 2000, Z = 0 } end, K2_SetActorLocation = function() end })
       self.buildingArr[#self.buildingArr + 1] = camp
@@ -75,6 +82,11 @@ ok(h == nil and #asked == 0 and why:find("not read before", 1, true), "the list 
 -- 5. the item off
 h, why = try({ offSwitch = true })
 ok(h == nil and #asked == 0 and why:find("campLeftover is off", 1, true), "item campLeftover off: the squad is left (" .. why .. ")")
+-- 7. (lane 83, round 17) no new camp in the list, but the try's one new squad holds its camp: the camp taken through
+-- its squad and moved to the host's place, the squad is the host's squad, nothing asked away
+h, why = try({ campHeld = true })
+ok(h == nextH and #asked == 0 and why:find("camp made at 100@100,200", 1, true) and HELD.K2_GetActorLocation().X == 1000,
+   "the try's camp not in the list but held by its squad: taken through the squad, moved to the host's place, no squad asked away (" .. why .. ")")
 -- 6. a camp that is found: the path of before, its squad becomes the host's squad
 h, why = try({ camp = true })
 ok(h == nextH and #asked == 0 and why:find("camp made at", 1, true), "a camp that is found keeps the path of before (" .. why .. ")")

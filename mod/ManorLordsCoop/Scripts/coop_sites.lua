@@ -211,6 +211,9 @@ local function hostPoll(S, clock)
     local o = {}
     for k, st in pairs(is) do o[#o + 1] = k .. "=" .. st end
     table.sort(o)
+    -- (lane 89, round 17, item 2) the host's cart look goes out before the word that a site is built (Q.cartsNow)
+    local built = false; for _, st in pairs(is) do if st == "b" then built = true end end
+    if built then local Qs = rawget(C, "scene"); if Qs and Qs.cartsNow then pcall(Qs.cartsNow, "B IS") end end
     A.send("B IS " .. table.concat(o, ";")); B.stats.told = B.stats.told + #o
   end
 end
@@ -257,8 +260,9 @@ local function finishHere(clock, k, b)
       B.done[k] = nil; B.retry[k] = nil
       -- (lane 87) the facts module's level writer: this copy's level is the host's new one now (coop_facts.lua)
       local Fm = rawget(C, "facts"); if Fm and Fm.finishedHere then pcall(Fm.finishedHere, k) end
-      -- (lane 87, round 3) the scene module reads it first in the next frame (its pieces revealed by the finish)
-      local Qs = rawget(C, "scene"); if Qs and Qs.changedHere then pcall(Qs.changedHere, b) end
+      -- (lane 87, round 3) the scene module reads it first in the next frame (its pieces revealed by the finish);
+      -- (round 3, the finish read) and, its pieces shown by the finish in this very call, now too (true)
+      local Qs = rawget(C, "scene"); if Qs and Qs.changedHere then pcall(Qs.changedHere, b, true) end
       local h = B.held[k]
       log("sites: %s is finished on the host: finished here%s", k, h and string.format(" (it waited %.0f s, %s)", clock - h.t, h.how) or "")
       B.held[k] = nil

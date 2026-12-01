@@ -34,15 +34,18 @@
 #define KC_SITES    4           /* the self-start calls: the conversation partner, the ox's guide (2 sites), a retinue member's partner */
 static const uint8_t KC_ORIG[KC_LEN] = { 0x40, 0x53, 0x48, 0x83, 0xEC, 0x30 };
 typedef struct { uint32_t rva; uint8_t holds; unsigned n; } kc_seen;
+#define KC_LOG 32
+typedef struct { uint64_t ms, unit; uint32_t rva; char what; } kc_ev;   /* (round 14) the last qualifying calls */
 static struct {
     int avail; char why[160];
     uint8_t *entry, *stub; uint8_t jmp[KC_LEN];
     uint64_t ret[KC_SITES];     /* the self-start calls' return addresses (0 = not found): CONVPART, FOLLOW_OX, FOLLOW_GUIDE, RETINUE_PARTNER */
     volatile LONG on, skip;
     int n; uint64_t unit[KC_MAX];
-    unsigned long long calls, cart, skipped, other, faults;
-    unsigned bad;
+    unsigned long long calls, cart, skipped, would, other, faults;
+    unsigned bad; int latchSaid;
     int nseen; kc_seen seen[KC_SEEN_MAX];
+    int nlog, ilog; kc_ev log[KC_LOG];
 } KC;
 
 static int keepcart_status(char *buf, size_t len)
@@ -50,9 +53,9 @@ static int keepcart_status(char *buf, size_t len)
     int n = 0, i, j, top[8], nt = 0;
     if (g_off) return _snprintf(buf, len, "KEEPCART unavailable dll is off\r\n");
     if (!KC.avail) return _snprintf(buf, len, "KEEPCART unavailable %s\r\n", KC.why);
-    n += _snprintf(buf + n, len - (size_t)n, "KEEPCART %s skip=%s sites=%d listed=%d calls=%llu cart=%llu skipped=%llu other=%llu faults=%llu bad=%u\r\nKCSEEN",
+    n += _snprintf(buf + n, len - (size_t)n, "KEEPCART %s skip=%s sites=%d listed=%d calls=%llu cart=%llu skipped=%llu would=%llu other=%llu faults=%llu bad=%u\r\nKCSEEN",
                    !KC.on ? "off" : KC.skip ? "on" : "count", KC.skip ? "on" : "off", (KC.ret[0] != 0) + (KC.ret[1] != 0) + (KC.ret[2] != 0) + (KC.ret[3] != 0), KC.n,
-                   KC.calls, KC.cart, KC.skipped, KC.other, KC.faults, KC.bad);
+                   KC.calls, KC.cart, KC.skipped, KC.would, KC.other, KC.faults, KC.bad);
     for (i = 0; i < KC.nseen && nt < 8; i++) {          /* the 8 most frequent, most first (a small selection) */
         int best = -1;
         for (j = 0; j < KC.nseen; j++) {
@@ -64,6 +67,13 @@ static int keepcart_status(char *buf, size_t len)
         if (best < 0) break;
         top[nt++] = best;
         n += _snprintf(buf + n, len - (size_t)n, " %X/%ux%u", KC.seen[best].rva, KC.seen[best].holds, KC.seen[best].n);
+    }
+    /* (round 14) the last KC_LOG qualifying calls, oldest first: <unix ms>/<unit>/<return rva>/<S skipped|W would skip>
+     * (the DLL's log file is capped and turns over: this line is what a probe reads) */
+    n += _snprintf(buf + n, len - (size_t)n, "\r\nKCLOG");
+    for (i = 0; i < KC.nlog; i++) {
+        const kc_ev *v = &KC.log[(KC.ilog - KC.nlog + i + KC_LOG) % KC_LOG];
+        n += _snprintf(buf + n, len - (size_t)n, " %llu/%llX/%X/%c", v->ms, v->unit, v->rva, v->what);
     }
     n += _snprintf(buf + n, len - (size_t)n, "\r\n");
     return n < 0 ? 0 : n;
@@ -117,10 +127,20 @@ static int kc_event(uint8_t *unit, uint64_t *frame)
     if (holds) KC.cart++;
     kc_note((uint32_t)(frame[4] - (uint64_t)(uintptr_t)g_base), holds);
     for (i = 0; i < KC_SITES; i++) if (KC.ret[i] && frame[4] == KC.ret[i]) site = 1;
-    if (!KC.skip || !holds || !site) return 0;
+    if (!holds || !site) return 0;
     for (i = 0; i < KC.n; i++) if (KC.unit[i] == (uint64_t)(uintptr_t)unit) { listed = 1; break; }
     if (!listed) return 0;
-    KC.skipped++; g_dirty = 1;
+    /* (round 14) every qualifying call is logged in both modes (the per-event proof: "would skip" must be followed by
+     * the cart module's loss of that carrier, "skipped" by none) */
+    g_dirty = 1;
+    {   FILETIME ft; ULARGE_INTEGER u; kc_ev *v = &KC.log[KC.ilog];
+        GetSystemTimeAsFileTime(&ft); u.LowPart = ft.dwLowDateTime; u.HighPart = ft.dwHighDateTime;
+        v->ms = (u.QuadPart - 116444736000000000ull) / 10000ull; v->unit = (uint64_t)(uintptr_t)unit;
+        v->rva = (uint32_t)(frame[4] - (uint64_t)(uintptr_t)g_base); v->what = KC.skip ? 'S' : 'W';
+        KC.ilog = (KC.ilog + 1) % KC_LOG; if (KC.nlog < KC_LOG) KC.nlog++; }
+    if (!KC.skip) { KC.would++; log_line("KEEPCART would skip unit %llX site %X", (unsigned long long)(uintptr_t)unit, (unsigned)(frame[4] - (uint64_t)(uintptr_t)g_base)); return 0; }
+    KC.skipped++;
+    log_line("KEEPCART skipped unit %llX site %X", (unsigned long long)(uintptr_t)unit, (unsigned)(frame[4] - (uint64_t)(uintptr_t)g_base));
     return 1;
 }
 static int kc_hook(uint8_t *unit, uint64_t *frame)
@@ -192,8 +212,10 @@ static void keepcart_cmd(int argc, char **argv)
     }
     if (argc == 3 && _stricmp(argv[1], "SKIP") == 0 && on_off(argv[2], &v)) {
         if (v && !KC.ret[0] && !KC.ret[1] && !KC.ret[2] && !KC.ret[3]) { KC.bad++; log_line("KEEPCART SKIP ON refused: no self-start call was found"); return; }
+        /* (round 14) a fault in the hook turned skipping off for good: a resent SKIP ON does not turn it on again */
+        if (v && KC.faults) { if (KC.skip == 0 && !KC.latchSaid) { KC.latchSaid = 1; log_line("KEEPCART SKIP ON refused: the hook faulted (%llu), skipping stays off", KC.faults); } return; }
+        if ((KC.skip != 0) != (v != 0)) log_line("KEEPCART SKIP %s", v ? "on" : "off");     /* only a change is logged */
         InterlockedExchange(&KC.skip, v ? 1 : 0);
-        log_line("KEEPCART SKIP %s", v ? "on" : "off");
         return;
     }
     if (argc == 3 && _stricmp(argv[1], "SET") == 0) {
